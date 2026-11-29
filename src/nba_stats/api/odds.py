@@ -66,9 +66,9 @@ PREFERRED_BOOKMAKERS: tuple[str, ...] = (
 
 # Minimum |edge| per stat required to auto-register a pick
 DEFAULT_MIN_EDGE_BY_STAT: dict[str, float] = {
-    "pra": 2.5,
-    "pr": 2.0,
-    "pa": 2.0,
+    "pra": 3.5,
+    "pr": 2.5,
+    "pa": 2.8,
     "pts": 1.8,
     "ra": 1.5,
     "reb": 1.2,
@@ -77,6 +77,9 @@ DEFAULT_MIN_EDGE_BY_STAT: dict[str, float] = {
     "blk": 0.4,
     "tov": 0.5,
 }
+
+# Stats excluded from automated paper-trading tracking (non-ML heuristic or high-noise low-volume)
+AUTO_TRACK_EXCLUDED_STATS: frozenset[str] = frozenset({"fg3m", "blk"})
 
 
 class OddsService:
@@ -555,20 +558,10 @@ class OddsService:
                     scen = row["scenario"]
                     for ln in p_lines:
                         stat = ln["stat"]
+                        if stat in AUTO_TRACK_EXCLUDED_STATS:
+                            continue
                         if hasattr(scen, stat):
                             proj_val = float(getattr(scen, stat))
-                        elif stat == "fg3m":
-                            ch = self.get_player_chart_data(
-                                player_id=int(row["player_id"]),
-                                stat="fg3m",
-                                line=float(ln["line"]),
-                                side="OVER",
-                                limit=10,
-                            )
-                            avg_m10 = float(ch["l10"]["avg_min"] or 0.0)
-                            avg_3m10 = float(ch["l10"]["avg"] or 0.0)
-                            scale = (float(scen.min) / avg_m10) if avg_m10 > 0 else 1.0
-                            proj_val = max(0.0, avg_3m10 * scale)
                         else:
                             continue
                         line_val = float(ln["line"])
