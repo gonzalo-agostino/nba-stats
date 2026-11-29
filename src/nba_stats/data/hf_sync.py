@@ -66,7 +66,7 @@ class HFStorageSync:
             return False
 
     def push_db(self, commit_message: str = "Sync nba.duckdb") -> bool:
-        """Upload a clean snapshot of `nba.duckdb` to the HF Dataset repo."""
+        """Flush DuckDB WAL (FORCE CHECKPOINT) and upload a clean snapshot of `nba.duckdb`."""
         if not self.enabled:
             return False
         db_path = self.settings.duckdb_path
@@ -74,8 +74,12 @@ class HFStorageSync:
             return False
 
         try:
-            # Copy to a temp file so DuckDB isn't modified mid-upload
+            import duckdb
+
+            # Flush any pending WAL writes into nba.duckdb before copying the single file
             with self._lock, tempfile.TemporaryDirectory() as tmpdir:
+                with duckdb.connect(str(db_path)) as con:
+                    con.execute("FORCE CHECKPOINT")
                 snap_path = Path(tmpdir) / "nba.duckdb"
                 shutil.copy2(db_path, snap_path)
                 api = self._get_api()
