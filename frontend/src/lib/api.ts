@@ -428,6 +428,7 @@ export interface PerformanceBucket {
 }
 
 export interface PerformanceSummaryResponse {
+  selected_date?: string | null;
   overall: PerformanceBucket;
   by_stat: PerformanceBucket[];
   by_edge_bucket: PerformanceBucket[];
@@ -447,8 +448,13 @@ export interface PropsSnapshotResponse {
   requests_used: number | null;
 }
 
-export function fetchPropsPerformance(limit = 150): Promise<PerformanceSummaryResponse> {
-  return requestJson<PerformanceSummaryResponse>(`/api/v1/props/performance?limit=${limit}`);
+export function fetchPropsPerformance(
+  limit = 150,
+  gameDate?: string
+): Promise<PerformanceSummaryResponse> {
+  const sp = new URLSearchParams({ limit: String(limit) });
+  if (gameDate) sp.set("game_date", gameDate);
+  return requestJson<PerformanceSummaryResponse>(`/api/v1/props/performance?${sp.toString()}`);
 }
 
 export function snapshotDailyProps(
@@ -466,14 +472,22 @@ export function snapshotDailyProps(
   });
 }
 
-export function gradeTrackedPicks(): Promise<{
+export function gradeTrackedPicks(
+  forceRegrade = false,
+  gameDate?: string
+): Promise<{
   graded: number;
   wins: number;
   losses: number;
   pushes: number;
   voids: number;
+  reset_to_pending?: number;
 }> {
-  return requestJson(`/api/v1/props/grade`, { method: "POST" });
+  const sp = new URLSearchParams();
+  if (forceRegrade) sp.set("force_regrade", "true");
+  if (gameDate) sp.set("game_date", gameDate);
+  const qs = sp.toString() ? `?${sp.toString()}` : "";
+  return requestJson(`/api/v1/props/grade${qs}`, { method: "POST" });
 }
 
 export interface HitRateSummary {

@@ -292,14 +292,24 @@ def create_app(
             raise HTTPException(status_code=500, detail=f"Error capturando líneas: {exc}") from exc
 
     @app.post("/api/v1/props/grade")
-    def grade_picks() -> dict[str, Any]:
-        """Grade all PENDING tracked picks and parlays against actual NBA game logs in DuckDB."""
+    def grade_picks(
+        force_regrade: bool = Query(default=False, description="Re-verificar todos los picks contra boxscores exactos."),
+        game_date: str | None = Query(default=None, description="Fecha opcional YYYY-MM-DD a verificar."),
+    ) -> dict[str, Any]:
+        """Grade PENDING tracked picks & parlays (or re-verify all when force_regrade=true)."""
         svc: OddsService = state["odds_service"]
         parlay_svc: ParlayService = state["parlay_service"]
-        res = svc.grade_pending_picks()
-        parlay_res = parlay_svc.grade_pending_parlays()
-        if res.get("graded", 0) > 0 or parlay_res.get("graded", 0) > 0:
-            hf_sync.push_db(commit_message=f"API grade ({res['graded']} picks, {parlay_res['graded']} parlays)")
+        res = svc.grade_pending_picks(force_regrade=force_regrade, game_date_str=game_date)
+        parlay_res = parlay_svc.grade_pending_parlays(force_regrade=force_regrade, game_date_str=game_date)
+        if (
+            res.get("graded", 0) > 0
+            or res.get("reset_to_pending", 0) > 0
+            or parlay_res.get("graded", 0) > 0
+            or force_regrade
+        ):
+            hf_sync.push_db(
+                commit_message=f"API {'regrade' if force_regrade else 'grade'} ({res['graded']} picks, {parlay_res['graded']} parlays)"
+            )
         return {**res, "parlays": parlay_res}
 
     @app.post("/api/v1/props/build-parlay")
@@ -356,10 +366,11 @@ def create_app(
     @app.get("/api/v1/props/performance")
     def get_props_performance(
         limit: int = Query(default=150, ge=10, le=500),
+        game_date: str | None = Query(default=None, description="Filtrar historial y KPIs por fecha YYYY-MM-DD."),
     ) -> dict[str, Any]:
         """Return live Win Rate, ROI, net units, breakdowns, and tracked pick history."""
         svc: OddsService = state["odds_service"]
-        return svc.get_performance_summary(limit=limit)
+        return svc.get_performance_summary(limit=limit, game_date_str=game_date)
 
     @app.get("/api/v1/props/board")
     def get_props_board(

@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { CheckCircle2, Layers, Loader2, RefreshCw, Trash2, TrendingUp } from "lucide-react";
+import { Calendar, CheckCircle2, Layers, Loader2, RefreshCw, ShieldCheck, Trash2, TrendingUp } from "lucide-react";
 import {
   deleteTrackedParlay,
   fetchPropsPerformance,
@@ -29,13 +29,15 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
   const [statusFilter, setStatusFilter] = useState<"ALL" | "PENDING" | "GRADED">("ALL");
   const [sideFilter, setSideFilter] = useState<"ALL" | "OVER" | "UNDER">("ALL");
   const [statFilter, setStatFilter] = useState<string>("ALL");
+  const [selectedDate, setSelectedDate] = useState<string>("ALL");
 
-  async function loadPerformance() {
+  async function loadPerformance(dateOverride?: string) {
     setLoading(true);
     setError(null);
+    const effDate = dateOverride ?? selectedDate;
     try {
       const [res, parlays] = await Promise.all([
-        fetchPropsPerformance(200),
+        fetchPropsPerformance(300, effDate === "ALL" ? undefined : effDate),
         fetchTrackedParlays(100),
       ]);
       setData(res);
@@ -57,8 +59,9 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
   }
 
   useEffect(() => {
-    void loadPerformance();
-  }, []);
+    void loadPerformance(selectedDate);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedDate]);
 
   async function handleSnapshot(forceRefresh = false) {
     if (snapLoading) return;
@@ -83,15 +86,22 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
     }
   }
 
-  async function handleGrade() {
+  async function handleGrade(forceRegrade = false) {
     if (gradeLoading) return;
     setGradeLoading(true);
     setError(null);
     setBanner(null);
     try {
-      const res = await gradeTrackedPicks();
+      const res = await gradeTrackedPicks(
+        forceRegrade,
+        selectedDate === "ALL" ? undefined : selectedDate
+      );
+      const resetTxt =
+        res.reset_to_pending && res.reset_to_pending > 0
+          ? ` · ${res.reset_to_pending} devueltos a PENDIENTE (partido aún sin boxscore)`
+          : "";
       setBanner(
-        `Calificación completada: ${res.graded} picks actualizados (${res.wins}G - ${res.losses}P - ${res.pushes}E - ${res.voids} anulados).`
+        `${forceRegrade ? "Re-verificación" : "Calificación"} completada: ${res.graded} picks verificados (${res.wins}G - ${res.losses}P - ${res.pushes}E - ${res.voids} anulados)${resetTxt}.`
       );
       await loadPerformance();
     } catch (err) {
@@ -159,7 +169,7 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
           <button
             type="button"
             disabled={gradeLoading}
-            onClick={() => void handleGrade()}
+            onClick={() => void handleGrade(false)}
             className="inline-flex h-8 items-center gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
           >
             {gradeLoading ? (
@@ -168,6 +178,17 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
               <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
             )}
             Calificar pendientes
+          </button>
+
+          <button
+            type="button"
+            disabled={gradeLoading}
+            onClick={() => void handleGrade(true)}
+            title="Vuelve a verificar TODOS los picks contra los boxscores oficiales exactos de DuckDB"
+            className="inline-flex h-8 items-center gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--text-primary)] hover:border-amber-500 disabled:opacity-50 cursor-pointer"
+          >
+            <ShieldCheck className="h-3.5 w-3.5 text-amber-500" />
+            Re-verificar{selectedDate !== "ALL" ? ` (${selectedDate.slice(5)})` : ""}
           </button>
 
           <button
@@ -193,8 +214,8 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
         </div>
       ) : null}
 
-      {/* Sub-tab Switcher: Picks Individuales vs Combinadas */}
-      <div className="flex items-center gap-2">
+      {/* Sub-tab Switcher: Picks Individuales vs Combinadas + Date Filter */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex h-8 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-0.5 text-xs">
           <button
             type="button"
@@ -222,6 +243,37 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
             Combinadas ({parlayData?.overall.total ?? 0})
           </button>
         </div>
+
+        {subTab === "singles" && data?.by_date && data.by_date.length > 0 ? (
+          <div className="flex items-center gap-1.5">
+            <Calendar className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+            <select
+              aria-label="Filtrar historial por fecha"
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+              className="h-8 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 text-xs font-medium text-[var(--text-primary)]"
+            >
+              <option value="ALL">
+                Todas las fechas (Total acumulado)
+              </option>
+              {data.by_date.map((d) => (
+                <option key={d.label} value={d.label}>
+                  {d.label} ({d.total} picks · {d.wins}-{d.losses}
+                  {d.pending > 0 ? ` · ${d.pending} pend.` : ""})
+                </option>
+              ))}
+            </select>
+            {selectedDate !== "ALL" ? (
+              <button
+                type="button"
+                onClick={() => setSelectedDate("ALL")}
+                className="h-8 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-[11px] font-medium text-amber-500 hover:border-amber-500 cursor-pointer"
+              >
+                Ver total
+              </button>
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       {subTab === "parlays" ? (
@@ -612,9 +664,25 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)] num">
-                {data.by_date.map((b) => (
-                  <tr key={b.label}>
-                    <td className="py-1.5 font-sans font-medium">{b.label}</td>
+                {data.by_date.map((b) => {
+                  const isRowSelected = selectedDate === b.label;
+                  return (
+                  <tr
+                    key={b.label}
+                    onClick={() => setSelectedDate(isRowSelected ? "ALL" : (b.label ?? "ALL"))}
+                    className={cn(
+                      "cursor-pointer transition-colors hover:bg-[var(--bg-subtle)]",
+                      isRowSelected && "bg-amber-500/10"
+                    )}
+                  >
+                    <td className="py-1.5 font-sans font-medium">
+                      {b.label}
+                      {isRowSelected ? (
+                        <span className="ml-1.5 rounded bg-amber-500/20 px-1 py-px text-[9px] font-semibold text-amber-500">
+                          Filtrado
+                        </span>
+                      ) : null}
+                    </td>
                     <td className="py-1.5 text-right text-[var(--text-muted)]">{b.total}</td>
                     <td className="py-1.5 text-right">
                       {b.wins}-{b.losses}
@@ -646,7 +714,8 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
                       {b.roi_pct !== null ? `${formatSigned(b.roi_pct, 1)}%` : "—"}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

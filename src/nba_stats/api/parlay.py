@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import uuid
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -411,21 +411,36 @@ class ParlayService:
             con.execute("DELETE FROM tracked_parlays WHERE parlay_id = ?", [parlay_id])
             return True
 
-    def grade_pending_parlays(self) -> dict[str, Any]:
-        """Grade all PENDING parlays leg-by-leg against actual boxscores in player_game_logs."""
+    def grade_pending_parlays(
+        self,
+        force_regrade: bool = False,
+        game_date_str: str | None = None,
+    ) -> dict[str, Any]:
+        """Grade PENDING parlays (or re-verify all when force_regrade=True) against exact NBA boxscores."""
         now_ts = datetime.now(UTC).replace(tzinfo=None)
         graded = 0
         wins = 0
         losses = 0
         voids = 0
+        target_date = date.fromisoformat(game_date_str[:10]) if game_date_str else None
 
         with self._connect_rw() as con:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if not force_regrade:
+                clauses.append("status = 'PENDING'")
+            if target_date is not None:
+                clauses.append("game_date = ?")
+                params.append(target_date)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
             pending_rows = con.execute(
-                """
+                f"""
                 SELECT parlay_id, game_date, stake_units, legs_json
                 FROM tracked_parlays
-                WHERE status = 'PENDING'
-                """
+                {where_sql}
+                """,
+                params,
             ).fetchall()
 
             for parlay_id, gdate, stake_units, legs_json in pending_rows:
@@ -433,24 +448,36 @@ class ParlayService:
                 any_changed = False
 
                 for lg in legs:
-                    if lg.get("status") not in (None, "PENDING"):
+                    if not force_regrade and lg.get("status") not in (None, "PENDING"):
                         continue
                     pid = int(lg["player_id"])
                     stat = str(lg["stat"])
                     line = float(lg["line"])
                     side = str(lg["side"]).upper()
 
-                    log_rows = con.execute(
-                        """
-                        SELECT min, pts, reb, ast, stl, blk, tov, fg3m
-                        FROM player_game_logs
-                        WHERE player_id = ?
-                          AND game_date BETWEEN ? AND ?
-                        ORDER BY ABS(DATEDIFF('day', game_date, ?)) ASC
-                        LIMIT 1
-                        """,
-                        [pid, gdate - timedelta(days=1), gdate + timedelta(days=1), gdate],
-                    ).fetchall()
+                    gid = str(lg.get("game_id") or "").strip()
+                    if gid:
+                        log_rows = con.execute(
+                            """
+                            SELECT min, pts, reb, ast, stl, blk, tov, fg3m
+                            FROM player_game_logs
+                            WHERE player_id = ?
+                              AND game_id = ?
+                            LIMIT 1
+                            """,
+                            [pid, gid],
+                        ).fetchall()
+                    else:
+                        log_rows = con.execute(
+                            """
+                            SELECT min, pts, reb, ast, stl, blk, tov, fg3m
+                            FROM player_game_logs
+                            WHERE player_id = ?
+                              AND game_date = ?
+                            LIMIT 1
+                            """,
+                            [pid, gdate],
+                        ).fetchall()
 
                     if not log_rows:
                         day_games = int(
@@ -461,6 +488,10 @@ class ParlayService:
                         )
                         if day_games > 0 and gdate < date.today():
                             lg["status"] = "VOID"
+                            lg["actual_value"] = None
+                            any_changed = True
+                        elif force_regrade:
+                            lg["status"] = "PENDING"
                             lg["actual_value"] = None
                             any_changed = True
                         continue

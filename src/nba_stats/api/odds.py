@@ -640,25 +640,43 @@ class OddsService:
             "requests_used": self.requests_used,
         }
 
-    def grade_pending_picks(self) -> dict[str, Any]:
-        """Automatically grade PENDING picks against actual NBA boxscores in player_game_logs."""
+    def grade_pending_picks(
+        self,
+        force_regrade: bool = False,
+        game_date_str: str | None = None,
+    ) -> dict[str, Any]:
+        """Automatically grade PENDING picks (or re-verify all when force_regrade=True)
+        against exact NBA boxscores in player_game_logs.
+        """
         now_ts = datetime.now(UTC).replace(tzinfo=None)
         graded = 0
         wins = 0
         losses = 0
         pushes = 0
         voids = 0
+        reset_to_pending = 0
+        target_date = date.fromisoformat(game_date_str[:10]) if game_date_str else None
 
         with self._connect_rw() as con:
+            clauses: list[str] = []
+            params: list[Any] = []
+            if not force_regrade:
+                clauses.append("status = 'PENDING'")
+            if target_date is not None:
+                clauses.append("game_date = ?")
+                params.append(target_date)
+            where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
             pending = con.execute(
-                """
-                SELECT pick_id, game_date, game_id, player_id, stat, line, side, odds_decimal
+                f"""
+                SELECT pick_id, game_date, game_id, player_id, stat, line, side, odds_decimal, status
                 FROM tracked_picks
-                WHERE status = 'PENDING'
-                """
+                {where_sql}
+                """,
+                params,
             ).fetchall()
 
-            for pick_id, gdate, game_id, pid, stat, line, side, odds in pending:
+            for pick_id, gdate, game_id, pid, stat, line, side, odds, prev_status in pending:
                 # Match exact game_id when available, otherwise exact game_date.
                 # Never use a +/- 1 day window: back-to-back games would grade
                 # today's unplayed pick with yesterday's boxscore.
@@ -714,6 +732,16 @@ class OddsService:
                         )
                         graded += 1
                         voids += 1
+                    elif force_regrade and prev_status != "PENDING":
+                        con.execute(
+                            """
+                            UPDATE tracked_picks
+                            SET status = 'PENDING', actual_value = NULL, profit_units = NULL, graded_at = NULL
+                            WHERE pick_id = ?
+                            """,
+                            [pick_id],
+                        )
+                        reset_to_pending += 1
                     continue
 
                 m_min, pts, reb, ast, stl, blk, tov, fg3m = [float(x or 0.0) for x in log_rows[0]]
@@ -777,10 +805,15 @@ class OddsService:
             "losses": losses,
             "pushes": pushes,
             "voids": voids,
+            "reset_to_pending": reset_to_pending,
         }
 
-    def get_performance_summary(self, limit: int = 150) -> dict[str, Any]:
-        """Compute live Win Rate, ROI, net units, and breakdowns across ALL tracked picks."""
+    def get_performance_summary(
+        self,
+        limit: int = 150,
+        game_date_str: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute live Win Rate, ROI, net units, and breakdowns across ALL tracked picks (or a specific date)."""
         with self._connect_rw() as con:
             rows = con.execute(
                 """
@@ -840,11 +873,23 @@ class OddsService:
                 "net_units": net_units,
             }
 
-        overall = _summarize(all_picks)
+        by_date: list[dict[str, Any]] = []
+        for dt in sorted({p["game_date"] for p in all_picks}, reverse=True):
+            sub = [p for p in all_picks if p["game_date"] == dt]
+            by_date.append({"label": dt, **_summarize(sub)})
+
+        selected_date = game_date_str.strip()[:10] if game_date_str and game_date_str.strip() else None
+        scoped_picks = (
+            [p for p in all_picks if p["game_date"] == selected_date]
+            if selected_date
+            else all_picks
+        )
+
+        overall = _summarize(scoped_picks)
 
         by_stat: list[dict[str, Any]] = []
-        for st in sorted({p["stat"] for p in all_picks}):
-            sub = [p for p in all_picks if p["stat"] == st]
+        for st in sorted({p["stat"] for p in scoped_picks}):
+            sub = [p for p in scoped_picks if p["stat"] == st]
             by_stat.append({"label": st.upper(), **_summarize(sub)})
         by_stat.sort(
             key=lambda b: (
@@ -855,11 +900,6 @@ class OddsService:
             reverse=True,
         )
 
-        by_date: list[dict[str, Any]] = []
-        for dt in sorted({p["game_date"] for p in all_picks}, reverse=True):
-            sub = [p for p in all_picks if p["game_date"] == dt]
-            by_date.append({"label": dt, **_summarize(sub)})
-
         buckets = [
             ("Edge < 1.0", lambda e: abs(e) < 1.0),
             ("Edge 1.0 – 2.5", lambda e: 1.0 <= abs(e) < 2.5),
@@ -868,17 +908,18 @@ class OddsService:
         ]
         by_edge_bucket: list[dict[str, Any]] = []
         for label, pred in buckets:
-            sub = [p for p in all_picks if pred(float(p["edge"]))]
+            sub = [p for p in scoped_picks if pred(float(p["edge"]))]
             if sub:
                 by_edge_bucket.append({"label": label, **_summarize(sub)})
 
         return {
+            "selected_date": selected_date,
             "overall": overall,
             "by_stat": by_stat,
             "by_edge_bucket": by_edge_bucket,
             "by_date": by_date,
             "requests_remaining": self.requests_remaining,
-            "picks": all_picks[:limit],
+            "picks": scoped_picks[:limit],
         }
 
     @staticmethod
