@@ -1141,36 +1141,53 @@ class WhatIfSimulator:
         top_k: int = 3,
         apply_team_minutes_budget: bool = False,
     ) -> tuple[list[StatProjection], list[list[ShapDriver]]]:
-        """Vectorized batch inference for N players in a single LightGBM call per target."""
+        """Vectorized batch inference for N players using raw NumPy arrays (zero pandas overhead)."""
         if not rows:
             return [], []
 
-        x1 = pd.DataFrame(
-            [{c: r.get(c, np.nan) for c in self.stage1_features} for r in rows],
-            columns=self.stage1_features,
+        n = len(rows)
+        x1_np = np.empty((n, len(self.stage1_features)), dtype=np.float64)
+        for i, r in enumerate(rows):
+            for j, c in enumerate(self.stage1_features):
+                v = r.get(c, np.nan)
+                x1_np[i, j] = np.nan if v is None else float(v)
+
+        min_booster = getattr(self.min_model, "booster_", None)
+        raw_mins = (
+            min_booster.predict(x1_np) if min_booster is not None else self.min_model.predict(x1_np)
         )
-        pred_mins = np.clip(self.min_model.predict(x1), 0.0, 48.0)
+        pred_mins = np.clip(np.asarray(raw_mins, dtype=float), 0.0, 48.0)
         if apply_team_minutes_budget:
             pred_mins = self._apply_team_minutes_budget(pred_mins)
 
-        x2 = x1.copy()
-        x2["pred_min"] = pred_mins
-        x2 = x2[self.stage2_features]
+        s1_idx = {c: j for j, c in enumerate(self.stage1_features)}
+        s2_idx = {c: j for j, c in enumerate(self.stage2_features)}
+        x2_np = np.empty((n, len(self.stage2_features)), dtype=np.float64)
+        for j, c in enumerate(self.stage2_features):
+            if c == "pred_min":
+                x2_np[:, j] = pred_mins
+            elif c in s1_idx:
+                x2_np[:, j] = x1_np[:, s1_idx[c]]
+            else:
+                x2_np[:, j] = np.nan
 
         stage2_preds: dict[str, np.ndarray] = {}
         for target in ["pts", "reb", "ast", "stl", "blk", "tov", "pf", "fga", "ftm"]:
             model = self.stage2_models.get(target)
             if model is not None:
-                raw_arr = np.asarray(model.predict(x2), dtype=float)
+                booster = getattr(model, "booster_", None)
+                raw_pred = booster.predict(x2_np) if booster is not None else model.predict(x2_np)
+                raw_arr = np.asarray(raw_pred, dtype=float)
                 anchor_col = self.residual_anchors.get(target)
-                if anchor_col and anchor_col in x2.columns:
-                    raw_arr = raw_arr + x2[anchor_col].fillna(0.0).to_numpy(dtype=float)
+                if anchor_col and anchor_col in s2_idx:
+                    anchor_vals = np.nan_to_num(x2_np[:, s2_idx[anchor_col]], nan=0.0)
+                    raw_arr = raw_arr + anchor_vals
                 stage2_preds[target] = np.clip(raw_arr, 0.0, None)
             else:
-                stage2_preds[target] = np.zeros(len(rows), dtype=float)
+                stage2_preds[target] = np.zeros(n, dtype=float)
 
         projections: list[StatProjection] = []
-        for i in range(len(rows)):
+        for i in range(n):
             p: dict[str, float] = {"min": round(float(pred_mins[i]), 2)}
             for target, arr in stage2_preds.items():
                 p[target] = round(float(arr[i]), 2)
@@ -1180,22 +1197,28 @@ class WhatIfSimulator:
             p["ra"] = round(p["reb"] + p["ast"], 2)
             projections.append(StatProjection(**p))
 
-        drivers_batch: list[list[ShapDriver]] = [[] for _ in range(len(rows))]
+        drivers_batch: list[list[ShapDriver]] = [[] for _ in range(n)]
         if with_pts_shap:
             pts_model = self.stage2_models.get("pts", self.min_model)
-            x_shap = x2 if pts_model is not self.min_model else x1
-            contribs = np.asarray(pts_model.predict(x_shap, pred_contrib=True))
-            feature_names = list(x_shap.columns)
-            for i in range(len(rows)):
+            is_s2 = pts_model is not self.min_model
+            x_shap_np = x2_np if is_s2 else x1_np
+            feature_names = self.stage2_features if is_s2 else self.stage1_features
+            booster = getattr(pts_model, "booster_", None)
+            contribs = np.asarray(
+                booster.predict(x_shap_np, pred_contrib=True)
+                if booster is not None
+                else pts_model.predict(x_shap_np, pred_contrib=True)
+            )
+            for i in range(n):
                 contrib = contribs[i, :-1]
                 order = np.argsort(np.abs(contrib))[::-1][:top_k]
-                row_vals = x_shap.iloc[i]
                 row_drivers: list[ShapDriver] = []
                 for idx in order:
-                    fname = feature_names[int(idx)]
-                    sv = float(contrib[int(idx)])
-                    raw_val = row_vals[fname]
-                    val = None if pd.isna(raw_val) else round(float(raw_val), 4)
+                    col_i = int(idx)
+                    fname = feature_names[col_i]
+                    sv = float(contrib[col_i])
+                    raw_val = x_shap_np[i, col_i]
+                    val = None if np.isnan(raw_val) else round(float(raw_val), 4)
                     row_drivers.append(
                         ShapDriver(
                             feature=fname,

@@ -4,6 +4,7 @@ import {
   Check,
   CheckCircle2,
   ChevronLeft,
+  ChevronRight,
   Layers,
   Loader2,
   Minus,
@@ -56,16 +57,47 @@ function hitRateColor(pct: number): string {
   return "bg-rose-500/15 text-rose-600 dark:text-rose-400 border-rose-500/30";
 }
 
+const PROPS_CACHE_KEY = "nba_props_board_v1";
+
+function shiftIsoDate(isoDate: string, deltaDays: number): string {
+  const base = isoDate ? new Date(`${isoDate}T12:00:00`) : new Date();
+  base.setDate(base.getDate() + deltaDays);
+  return base.toISOString().slice(0, 10);
+}
+
+function readCachedBoard(targetDate?: string): PropBoardResponse | null {
+  try {
+    const raw = localStorage.getItem(PROPS_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as PropBoardResponse;
+    if (!parsed || !Array.isArray(parsed.items)) return null;
+    if (targetDate && parsed.game_date !== targetDate) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedBoard(board: PropBoardResponse): void {
+  try {
+    localStorage.setItem(PROPS_CACHE_KEY, JSON.stringify(board));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 interface PropsBoardViewProps {
   activeDate?: string;
   isActive?: boolean;
   syncVersion?: number;
+  onDateChange?: (isoDate: string) => void;
 }
 
 export function PropsBoardView({
   activeDate,
   isActive = true,
   syncVersion = 0,
+  onDateChange,
 }: PropsBoardViewProps) {
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [lockedPickIds, setLockedPickIds] = useState<string[]>([]);
@@ -76,8 +108,10 @@ export function PropsBoardView({
       prev.includes(pickId) ? prev.filter((id) => id !== pickId) : [...prev, pickId]
     );
   }
-  const [board, setBoard] = useState<PropBoardResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const initialCached = readCachedBoard(activeDate);
+  const [board, setBoard] = useState<PropBoardResponse | null>(initialCached);
+  const [loading, setLoading] = useState(!initialCached);
+  const [visiblePropsCount, setVisiblePropsCount] = useState(50);
   const [capturing, setCapturing] = useState(false);
   const [captureMode, setCaptureMode] = useState<"saver" | "full">("saver");
   const [error, setError] = useState<string | null>(null);
@@ -90,7 +124,7 @@ export function PropsBoardView({
   const [sortBy, setSortBy] = useState<"conviction" | "l10" | "edge">("conviction");
 
   // Selected Prop & Interactive Evidence State
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialCached?.items[0]?.id ?? null);
   const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   const [windowSize, setWindowSize] = useState<5 | 10 | 15 | 20>(10);
   const [customLine, setCustomLine] = useState<number | null>(null);
@@ -115,6 +149,7 @@ export function PropsBoardView({
       const res = await fetchPropBoard(targetDate);
       lastLoadedDateRef.current = res.game_date;
       setBoard(res);
+      writeCachedBoard(res);
       if (res.items.length > 0) {
         setSelectedId((prev) =>
           prev && res.items.some((i) => i.id === prev) ? prev : res.items[0].id
@@ -134,11 +169,19 @@ export function PropsBoardView({
   }
 
   useEffect(() => {
+    setVisiblePropsCount(50);
     if (activeDate && lastLoadedDateRef.current === activeDate) {
       return;
     }
-    void loadBoard(activeDate);
+    // If we already have cached data for the same date, revalidate silently in background (0ms perceived load)
+    const hasWarm = Boolean(board && (!activeDate || board.game_date === activeDate));
+    void loadBoard(activeDate, hasWarm);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDate]);
+
+  useEffect(() => {
+    setVisiblePropsCount(50);
+  }, [statFilter, sideFilter, gameFilter, teamFilter, sortBy]);
 
   useEffect(() => {
     if (syncVersion > 0) {
@@ -307,14 +350,50 @@ export function PropsBoardView({
   const effectiveGames = customChart?.games ?? selected?.games ?? [];
   const effectiveEdge = selected ? round1(selected.ml_projection - effectiveLine) : 0;
 
+  const displayDate = activeDate || board?.game_date || "";
+  const visibleItems = filteredItems.slice(0, visiblePropsCount);
+  const hasMoreItems = filteredItems.length > visibleItems.length;
+
   return (
     <div className="space-y-3">
-      {/* Top Filter & Capture Bar (Clean mobile grid + sleek desktop bar) */}
+      {/* Top Filter & Capture Bar (Date selector + Clean mobile grid + sleek desktop bar) */}
       <div className="ui-card space-y-2.5 p-3 sm:p-3.5">
-        {/* Row 1: Stat chips + Primary actions */}
+        {/* Row 1: Date selector + Stat chips + Primary actions */}
         <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
-          {/* Stat filter chips (horizontally scrollable on mobile) */}
-          <div className="ui-pill-group max-w-full overflow-x-auto no-scrollbar">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Inline Date Picker directly in Props */}
+            {onDateChange ? (
+              <div className="inline-flex h-9 shrink-0 items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1 sm:h-8">
+                <button
+                  type="button"
+                  aria-label="Día anterior"
+                  onClick={() => onDateChange(shiftIsoDate(displayDate, -1))}
+                  className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <input
+                  type="date"
+                  aria-label="Fecha de props"
+                  value={displayDate}
+                  onChange={(e) => {
+                    if (e.target.value) onDateChange(e.target.value);
+                  }}
+                  className="num h-full bg-transparent px-1 text-xs font-semibold text-[var(--text-primary)] focus:outline-none cursor-pointer"
+                />
+                <button
+                  type="button"
+                  aria-label="Día siguiente"
+                  onClick={() => onDateChange(shiftIsoDate(displayDate, 1))}
+                  className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] cursor-pointer"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
+            ) : null}
+
+            {/* Stat filter chips (horizontally scrollable on mobile) */}
+            <div className="ui-pill-group max-w-full overflow-x-auto no-scrollbar">
             <button
               type="button"
               onClick={() => setStatFilter("ALL")}
@@ -342,6 +421,7 @@ export function PropsBoardView({
                 {statLabel(st)}
               </button>
             ))}
+          </div>
           </div>
 
           {/* Primary Actions: clean grid on mobile, inline on desktop */}
@@ -524,7 +604,8 @@ export function PropsBoardView({
                 Ningún prop coincide con estos filtros.
               </div>
             ) : (
-              filteredItems.map((item) => {
+              <>
+              {visibleItems.map((item) => {
                 const isSelected = selected?.id === item.id;
                 return (
                   <button
@@ -638,7 +719,19 @@ export function PropsBoardView({
                     </div>
                   </button>
                 );
-              })
+              })}
+              {hasMoreItems ? (
+                <div className="flex items-center justify-center gap-2 p-3 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setVisiblePropsCount((c) => c + 50)}
+                    className="inline-flex h-8 items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--text-primary)] hover:border-amber-500 cursor-pointer"
+                  >
+                    Mostrar 50 más ({filteredItems.length - visibleItems.length} restantes)
+                  </button>
+                </div>
+              ) : null}
+              </>
             )}
           </div>
 

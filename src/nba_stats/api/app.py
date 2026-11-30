@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import duckdb
 from fastapi import FastAPI, HTTPException, Query
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 
 logger = logging.getLogger(__name__)
 
@@ -228,16 +229,36 @@ def create_app(
 
             await asyncio.sleep(30 * 60)
 
+    async def _warm_caches_on_startup() -> None:
+        """Pre-warm simulator, slate, and today's Prop Board in background so user requests are instant."""
+        try:
+            await asyncio.sleep(0.5)
+            await asyncio.to_thread(
+                state["odds_service"].build_prop_board,
+                _get_simulator(),
+                state["slate_service"],
+                state["injury_service"],
+                None,
+            )
+            logger.info("Startup warmup: today's Prop Board cache is warm.")
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Startup warmup skipped: %s", exc)
+
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
         if hf_sync.enabled:
             await asyncio.to_thread(hf_sync.pull_on_startup)
         task: asyncio.Task[None] | None = None
-        if enable_scheduler and cfg.auto_sync_enabled:
-            task = asyncio.create_task(_auto_scheduler_loop())
+        warm_task: asyncio.Task[None] | None = None
+        if enable_scheduler:
+            warm_task = asyncio.create_task(_warm_caches_on_startup())
+            if cfg.auto_sync_enabled:
+                task = asyncio.create_task(_auto_scheduler_loop())
         try:
             yield
         finally:
+            if warm_task is not None:
+                warm_task.cancel()
             if task is not None:
                 task.cancel()
 
@@ -260,6 +281,7 @@ def create_app(
         "http://127.0.0.1:4173",
         *extra_origins,
     ]
+    app.add_middleware(GZipMiddleware, minimum_size=1000)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,

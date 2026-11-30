@@ -735,6 +735,7 @@ export function App() {
             activeDate={slateDate || undefined}
             isActive={activeTab === "props"}
             syncVersion={syncVersion}
+            onDateChange={(d) => void loadSlateForDate(d)}
           />
         </div>
 

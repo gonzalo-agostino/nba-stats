@@ -1165,7 +1165,7 @@ class OddsService:
         """Build the visual Outlier-style Prop Board using cached lines, game logs, Spread/Total, and ML."""
         cache_key = (game_date_str or "today").strip()[:10]
         cached = self._board_cache.get(cache_key)
-        if cached is not None and (time.monotonic() - cached[0]) < 300.0:
+        if cached is not None and (time.monotonic() - cached[0]) < 1800.0:
             return cached[1]
 
         slate = slate_service.get_today_slate(game_date=game_date_str)

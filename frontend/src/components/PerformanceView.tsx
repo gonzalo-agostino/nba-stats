@@ -13,6 +13,31 @@ import {
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { cn, formatSigned } from "@/lib/utils";
 
+const PERF_CACHE_KEY = "nba_perf_summary_v1";
+
+function readCachedPerf(): {
+  data: PerformanceSummaryResponse;
+  parlays: ParlayHistoryResponse;
+} | null {
+  try {
+    const raw = localStorage.getItem(PERF_CACHE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    if (!parsed?.data?.overall || !parsed?.parlays?.overall) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedPerf(data: PerformanceSummaryResponse, parlays: ParlayHistoryResponse): void {
+  try {
+    localStorage.setItem(PERF_CACHE_KEY, JSON.stringify({ data, parlays }));
+  } catch {
+    // ignore quota errors
+  }
+}
+
 interface PerformanceViewProps {
   activeDate?: string;
   syncVersion?: number;
@@ -24,10 +49,13 @@ export function PerformanceView({
   syncVersion = 0,
   onLatestGameDateChange,
 }: PerformanceViewProps) {
+  const initialCached = readCachedPerf();
   const [subTab, setSubTab] = useState<"singles" | "parlays">("singles");
-  const [data, setData] = useState<PerformanceSummaryResponse | null>(null);
-  const [parlayData, setParlayData] = useState<ParlayHistoryResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const [data, setData] = useState<PerformanceSummaryResponse | null>(initialCached?.data ?? null);
+  const [parlayData, setParlayData] = useState<ParlayHistoryResponse | null>(
+    initialCached?.parlays ?? null
+  );
+  const [loading, setLoading] = useState(!initialCached);
   const [snapLoading, setSnapLoading] = useState(false);
   const [gradeLoading, setGradeLoading] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
@@ -51,6 +79,9 @@ export function PerformanceView({
       ]);
       setData(res);
       setParlayData(parlays);
+      if (effDate === "ALL") {
+        writeCachedPerf(res, parlays);
+      }
     } catch (err) {
       if (!silent) {
         setError(err instanceof Error ? err.message : "Error cargando historial de Win Rate.");
@@ -73,7 +104,8 @@ export function PerformanceView({
 
   useEffect(() => {
     setVisibleCount(100);
-    void loadPerformance(selectedDate);
+    const hasWarm = Boolean(data && selectedDate === "ALL");
+    void loadPerformance(selectedDate, hasWarm);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDate]);
 
