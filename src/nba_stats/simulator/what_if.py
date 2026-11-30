@@ -1208,6 +1208,93 @@ class WhatIfSimulator:
 
         return projections, drivers_batch
 
+    def get_team_roster(
+        self,
+        team_id: int,
+        limit: int = 10,
+        con: duckdb.DuckDBPyConnection | None = None,
+    ) -> list[tuple[int, str, str, float]]:
+        """Return cached (player_id, player_name, pos_group, ewma_min) for a team's active rotation."""
+        roster_key = (team_id, limit)
+        cached = self._roster_cache.get(roster_key)
+        if cached is not None:
+            return cached
+
+        def _query(conn: duckdb.DuckDBPyConnection) -> list[tuple[int, str, str, float]]:
+            raw_roster = conn.execute(
+                """
+                WITH team_latest_season AS (
+                    SELECT MAX(season) AS max_season
+                    FROM team_game_logs
+                    WHERE team_id = ?
+                ),
+                latest_player_team AS (
+                    SELECT
+                        player_id,
+                        player_name,
+                        team_id,
+                        season,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY player_id
+                            ORDER BY game_date DESC, game_id DESC
+                        ) AS rn
+                    FROM player_game_logs
+                ),
+                active_on_team AS (
+                    SELECT l.player_id, l.player_name
+                    FROM latest_player_team l
+                    CROSS JOIN team_latest_season tls
+                    WHERE l.rn = 1
+                      AND l.team_id = ?
+                      AND (tls.max_season IS NULL OR l.season = tls.max_season)
+                ),
+                recent_logs AS (
+                    SELECT
+                        p.player_id,
+                        a.player_name,
+                        p.min,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY p.player_id
+                            ORDER BY p.game_date DESC, p.game_id DESC
+                        ) AS g_rn
+                    FROM player_game_logs p
+                    JOIN active_on_team a
+                      ON p.player_id = a.player_id
+                     AND p.team_id = ?
+                ),
+                weighted AS (
+                    SELECT
+                        player_id,
+                        player_name,
+                        SUM(min * POWER(0.85, g_rn - 1)) / NULLIF(SUM(POWER(0.85, g_rn - 1)), 0) AS ewma_min
+                    FROM recent_logs
+                    WHERE g_rn <= 15
+                    GROUP BY player_id, player_name
+                )
+                SELECT
+                    w.player_id,
+                    w.player_name,
+                    COALESCE(pl.pos_group, 'UNK') AS pos_group,
+                    COALESCE(w.ewma_min, 0.0) AS ewma_min
+                FROM weighted w
+                LEFT JOIN players pl ON w.player_id = pl.player_id
+                ORDER BY w.ewma_min DESC
+                LIMIT ?
+                """,
+                [team_id, team_id, team_id, limit],
+            ).fetchall()
+            return [
+                (int(r[0]), str(r[1]), str(r[2]), round(float(r[3]), 1)) for r in raw_roster
+            ]
+
+        if con is not None:
+            roster_rows = _query(con)
+        else:
+            with self._connect() as own_con:
+                roster_rows = _query(own_con)
+        self._roster_cache[roster_key] = roster_rows
+        return roster_rows
+
     def simulate_team(
         self,
         team_id: int,
@@ -1253,75 +1340,7 @@ class WhatIfSimulator:
                     opp_abbr = str(opp_rows[0][0])
                     self._team_abbr_cache[opponent_team_id] = opp_abbr
 
-            roster_key = (team_id, limit)
-            roster_rows = self._roster_cache.get(roster_key)
-            if roster_rows is None:
-                raw_roster = con.execute(
-                    """
-                    WITH team_latest_season AS (
-                        SELECT MAX(season) AS max_season
-                        FROM team_game_logs
-                        WHERE team_id = ?
-                    ),
-                    latest_player_team AS (
-                        SELECT
-                            player_id,
-                            player_name,
-                            team_id,
-                            season,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY player_id
-                                ORDER BY game_date DESC, game_id DESC
-                            ) AS rn
-                        FROM player_game_logs
-                    ),
-                    active_on_team AS (
-                        SELECT l.player_id, l.player_name
-                        FROM latest_player_team l
-                        CROSS JOIN team_latest_season tls
-                        WHERE l.rn = 1
-                          AND l.team_id = ?
-                          AND (tls.max_season IS NULL OR l.season = tls.max_season)
-                    ),
-                    recent_logs AS (
-                        SELECT
-                            p.player_id,
-                            a.player_name,
-                            p.min,
-                            ROW_NUMBER() OVER (
-                                PARTITION BY p.player_id
-                                ORDER BY p.game_date DESC, p.game_id DESC
-                            ) AS g_rn
-                        FROM player_game_logs p
-                        JOIN active_on_team a
-                          ON p.player_id = a.player_id
-                         AND p.team_id = ?
-                    ),
-                    weighted AS (
-                        SELECT
-                            player_id,
-                            player_name,
-                            SUM(min * POWER(0.85, g_rn - 1)) / NULLIF(SUM(POWER(0.85, g_rn - 1)), 0) AS ewma_min
-                        FROM recent_logs
-                        WHERE g_rn <= 15
-                        GROUP BY player_id, player_name
-                    )
-                    SELECT
-                        w.player_id,
-                        w.player_name,
-                        COALESCE(pl.pos_group, 'UNK') AS pos_group,
-                        COALESCE(w.ewma_min, 0.0) AS ewma_min
-                    FROM weighted w
-                    LEFT JOIN players pl ON w.player_id = pl.player_id
-                    ORDER BY w.ewma_min DESC
-                    LIMIT ?
-                    """,
-                    [team_id, team_id, team_id, limit],
-                ).fetchall()
-                roster_rows = [
-                    (int(r[0]), str(r[1]), str(r[2]), round(float(r[3]), 1)) for r in raw_roster
-                ]
-                self._roster_cache[roster_key] = roster_rows
+            roster_rows = self.get_team_roster(team_id=team_id, limit=limit, con=con)
 
             # Precompute out player profiles once per team (cached by player_id)
             own_out_profiles: list[tuple[int, str, str, float, float]] = []

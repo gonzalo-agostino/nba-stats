@@ -6,8 +6,9 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import duckdb
 from fastapi import FastAPI, HTTPException, Query
@@ -108,42 +109,85 @@ def create_app(
             return None
         return None
 
+    def _now_nba_et() -> datetime:
+        """Return current time in US Eastern (NBA schedule timezone), safe on Windows & Linux."""
+        try:
+            return datetime.now(ZoneInfo("America/New_York"))
+        except ZoneInfoNotFoundError:
+            return datetime.now(timezone(timedelta(hours=-5)))
+
+    def _run_incremental_sync() -> dict[str, Any]:
+        """Run incremental NBA boxscore ingestion for active season and clear all caches."""
+        ing_cfg = load_ingestion_config(cfg)
+        report = run_ingestion(
+            seasons=[ing_cfg.active_season],
+            force=False,
+            settings=cfg,
+            config=ing_cfg,
+        )
+        if state["simulator"] is not None:
+            state["simulator"].clear_caches()
+        state["slate_service"]._cache.clear()
+        state["odds_service"]._board_cache.clear()
+        summary = report.seasons[0] if report.seasons else None
+        return {
+            "season": ing_cfg.active_season,
+            "games_ingested": summary.games_rows if summary else 0,
+            "player_logs_ingested": summary.player_logs_rows if summary else 0,
+            "latest_game_date": _get_latest_game_date(),
+        }
+
+    def _has_ungraded_recent_picks() -> bool:
+        """Return True if there are PENDING picks or parlays whose date >= latest_game_date."""
+        if not cfg.duckdb_path.exists():
+            return False
+        latest = _get_latest_game_date()
+        today_et = _now_nba_et().date()
+        try:
+            with _connect_db() as con:
+                row = con.execute(
+                    """
+                    SELECT MAX(game_date)
+                    FROM tracked_picks
+                    WHERE status = 'PENDING'
+                      AND game_date <= ?
+                    """,
+                    [today_et],
+                ).fetchone()
+            if row and row[0] is not None:
+                max_pending = str(row[0])[:10]
+                return latest is None or max_pending >= latest
+        except duckdb.Error:
+            return False
+        return False
+
     async def _auto_scheduler_loop() -> None:
         """Zero-dependency background loop for daily sync/grading and pre-game prop snapshots."""
-        last_sync_day: date | None = None
+        last_morning_sync_day: date | None = None
+        last_night_sync_day: date | None = None
         last_snapshot_day: date | None = None
 
         while True:
             try:
-                now_local = datetime.now()
-                today = now_local.date()
+                now_et = _now_nba_et()
+                today = now_et.date()
 
-                # 1. Morning auto-sync & auto-grade (after 09:00 local, once per day)
-                if now_local.hour >= 9 and last_sync_day != today:
+                # 1. Morning auto-sync & auto-grade (after 06:00 ET, once per day)
+                if now_et.hour >= 6 and last_morning_sync_day != today:
                     latest = _get_latest_game_date()
                     yesterday_iso = (today - timedelta(days=1)).isoformat()
                     if latest is None or latest < yesterday_iso:
-                        logger.info("Auto-scheduler: running daily incremental sync & pick grading...")
-                        ing_cfg = load_ingestion_config(cfg)
-                        await asyncio.to_thread(
-                            run_ingestion,
-                            seasons=[ing_cfg.active_season],
-                            force=False,
-                            settings=cfg,
-                            config=ing_cfg,
-                        )
-                        if state["simulator"] is not None:
-                            state["simulator"].clear_caches()
-                        state["slate_service"]._cache.clear()
+                        logger.info("Auto-scheduler: running morning incremental sync & pick grading...")
+                        await asyncio.to_thread(_run_incremental_sync)
                     grade_res = await asyncio.to_thread(state["odds_service"].grade_pending_picks)
                     await asyncio.to_thread(state["parlay_service"].grade_pending_parlays)
                     if grade_res.get("graded", 0) > 0:
                         logger.info("Auto-scheduler: graded %d pending picks.", grade_res["graded"])
                     await asyncio.to_thread(hf_sync.push_db, f"Auto-sync & grade ({today})")
-                    last_sync_day = today
+                    last_morning_sync_day = today
 
-                # 2. Pre-game auto-snapshot (between 18:00 and 22:00 local, once per day, 0 duplicate credits)
-                if 18 <= now_local.hour <= 22 and last_snapshot_day != today and cfg.the_odds_api_key:
+                # 2. Pre-game auto-snapshot (between 15:00 and 20:00 ET, once per day, 0 duplicate credits)
+                if 15 <= now_et.hour <= 20 and last_snapshot_day != today and cfg.the_odds_api_key:
                     slate = await asyncio.to_thread(
                         state["slate_service"].get_today_slate,
                         today.isoformat(),
@@ -166,6 +210,16 @@ def create_app(
                         )
                         await asyncio.to_thread(hf_sync.push_db, f"Auto-snapshot ({today})")
                     last_snapshot_day = today
+
+                # 3. Late-night auto-sync & grade (after 23:00 ET) for finished early games
+                if now_et.hour >= 23 and last_night_sync_day != today and _has_ungraded_recent_picks():
+                    logger.info("Auto-scheduler: running late-night sync & grading for finished games...")
+                    await asyncio.to_thread(_run_incremental_sync)
+                    grade_res = await asyncio.to_thread(state["odds_service"].grade_pending_picks)
+                    parlay_res = await asyncio.to_thread(state["parlay_service"].grade_pending_parlays)
+                    if grade_res.get("graded", 0) > 0 or parlay_res.get("graded", 0) > 0:
+                        await asyncio.to_thread(hf_sync.push_db, f"Late-night auto-grade ({today})")
+                    last_night_sync_day = today
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Auto-scheduler tick error: %s", exc)
 
@@ -219,32 +273,19 @@ def create_app(
     @app.post("/api/v1/sync")
     def sync_warehouse() -> dict[str, Any]:
         """Run incremental ingestion for the active season and invalidate in-memory caches."""
-        ing_cfg = load_ingestion_config(cfg)
         try:
-            report = run_ingestion(
-                seasons=[ing_cfg.active_season],
-                force=False,
-                settings=cfg,
-                config=ing_cfg,
-            )
+            sync_info = _run_incremental_sync()
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Error sincronizando datos: {exc}") from exc
 
-        if state["simulator"] is not None:
-            state["simulator"].clear_caches()
-        state["slate_service"]._cache.clear()
         state["injury_service"].get_injuries(force_refresh=True)
         grade_summary = state["odds_service"].grade_pending_picks()
         parlay_grade_summary = state["parlay_service"].grade_pending_parlays()
         hf_sync.push_db(commit_message="API sync & grade")
 
-        summary = report.seasons[0] if report.seasons else None
         return {
             "status": "ok",
-            "season": ing_cfg.active_season,
-            "games_ingested": summary.games_rows if summary else 0,
-            "player_logs_ingested": summary.player_logs_rows if summary else 0,
-            "latest_game_date": _get_latest_game_date(),
+            **sync_info,
             "graded_picks": grade_summary,
             "graded_parlays": parlay_grade_summary,
         }
@@ -295,14 +336,27 @@ def create_app(
     def grade_picks(
         force_regrade: bool = Query(default=False, description="Re-verificar todos los picks contra boxscores exactos."),
         game_date: str | None = Query(default=None, description="Fecha opcional YYYY-MM-DD a verificar."),
+        sync_boxscores: bool = Query(default=True, description="Sincronizar boxscores nuevos de NBA antes de calificar."),
     ) -> dict[str, Any]:
-        """Grade PENDING tracked picks & parlays (or re-verify all when force_regrade=true)."""
+        """Sync latest NBA boxscores (when needed) and grade PENDING tracked picks & parlays."""
         svc: OddsService = state["odds_service"]
         parlay_svc: ParlayService = state["parlay_service"]
+        synced_logs = 0
+        sync_error: str | None = None
+
+        if sync_boxscores and (_has_ungraded_recent_picks() or force_regrade):
+            try:
+                sync_info = _run_incremental_sync()
+                synced_logs = int(sync_info.get("player_logs_ingested", 0))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Pre-grade boxscore sync failed (continuing with local DB): %s", exc)
+                sync_error = str(exc)
+
         res = svc.grade_pending_picks(force_regrade=force_regrade, game_date_str=game_date)
         parlay_res = parlay_svc.grade_pending_parlays(force_regrade=force_regrade, game_date_str=game_date)
         if (
-            res.get("graded", 0) > 0
+            synced_logs > 0
+            or res.get("graded", 0) > 0
             or res.get("reset_to_pending", 0) > 0
             or parlay_res.get("graded", 0) > 0
             or force_regrade
@@ -310,7 +364,13 @@ def create_app(
             hf_sync.push_db(
                 commit_message=f"API {'regrade' if force_regrade else 'grade'} ({res['graded']} picks, {parlay_res['graded']} parlays)"
             )
-        return {**res, "parlays": parlay_res}
+        return {
+            **res,
+            "parlays": parlay_res,
+            "synced_logs": synced_logs,
+            "latest_game_date": _get_latest_game_date(),
+            "sync_error": sync_error,
+        }
 
     @app.post("/api/v1/props/build-parlay")
     def build_parlay(request: ParlayBuildRequest) -> dict[str, Any]:
@@ -365,7 +425,7 @@ def create_app(
 
     @app.get("/api/v1/props/performance")
     def get_props_performance(
-        limit: int = Query(default=150, ge=10, le=500),
+        limit: int = Query(default=1000, ge=10, le=5000),
         game_date: str | None = Query(default=None, description="Filtrar historial y KPIs por fecha YYYY-MM-DD."),
     ) -> dict[str, Any]:
         """Return live Win Rate, ROI, net units, breakdowns, and tracked pick history."""

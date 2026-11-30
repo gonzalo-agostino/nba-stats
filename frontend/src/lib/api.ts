@@ -449,7 +449,7 @@ export interface PropsSnapshotResponse {
 }
 
 export function fetchPropsPerformance(
-  limit = 150,
+  limit = 1500,
   gameDate?: string
 ): Promise<PerformanceSummaryResponse> {
   const sp = new URLSearchParams({ limit: String(limit) });
@@ -482,6 +482,9 @@ export function gradeTrackedPicks(
   pushes: number;
   voids: number;
   reset_to_pending?: number;
+  synced_logs?: number;
+  latest_game_date?: string | null;
+  sync_error?: string | null;
 }> {
   const sp = new URLSearchParams();
   if (forceRegrade) sp.set("force_regrade", "true");

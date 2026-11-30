@@ -52,7 +52,7 @@ function shiftIsoDate(isoDate: string, deltaDays: number): string {
 export function App() {
   const [darkMode, setDarkMode] = useState(true);
   const [activeTab, setActiveTab] = useState<"props" | "games" | "performance" | "chat">("props");
-  const [perfMounted, setPerfMounted] = useState(false);
+  const [syncVersion, setSyncVersion] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<
     (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null
   >(null);
@@ -103,10 +103,6 @@ export function App() {
   const [aiLoadingId, setAiLoadingId] = useState<number | null>(null);
   const [aiByPlayer, setAiByPlayer] = useState<Record<number, ExplainResponse>>({});
   const [aiError, setAiError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (activeTab === "performance") setPerfMounted(true);
-  }, [activeTab]);
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", darkMode);
@@ -220,6 +216,7 @@ export function App() {
     try {
       const res = await syncWarehouse();
       setLatestGameDate(res.latest_game_date);
+      setSyncVersion((v) => v + 1);
       await loadSlateForDate(slateDate || undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error sincronizando datos.");
@@ -247,42 +244,75 @@ export function App() {
     return () => clearTimeout(timer);
   }, [topInput, searchMode]);
 
-  // Simulate full game (Away + Home with cross-team absences & optional official injury pre-load)
+  // Background auto-refresh: keep data fresh when app stays open or returns from background
+  const lastRefreshAtRef = useRef<number>(Date.now());
+  useEffect(() => {
+    const triggerBackgroundRefresh = () => {
+      const now = Date.now();
+      if (now - lastRefreshAtRef.current < 3 * 60 * 1000) return;
+      lastRefreshAtRef.current = now;
+      void fetchHealth()
+        .then((h) => setLatestGameDate(h.latest_game_date))
+        .catch(() => {});
+      setSyncVersion((v) => v + 1);
+    };
+
+    const intervalId = window.setInterval(triggerBackgroundRefresh, 5 * 60 * 1000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        triggerBackgroundRefresh();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
+
+  // Simulate full game (runs immediately on Boxscore tab, or preloads in background after 450ms)
   useEffect(() => {
     if (awayTeamId === null || homeTeamId === null || awayTeamId === homeTeamId) return;
     let cancelled = false;
-    setLoading(true);
-    setError(null);
+    const delayMs = activeTab === "games" ? 0 : 450;
 
-    void simulateGame({
-      away_team_id: awayTeamId,
-      home_team_id: homeTeamId,
-      away_out_player_ids: awayOutIds,
-      home_out_player_ids: homeOutIds,
-      auto_apply_injuries: autoApplyInjuries,
-      away_b2b: awayB2B,
-      home_b2b: homeB2B,
-      limit: 10,
-    })
-      .then((res) => {
-        if (!cancelled) {
-          setGameData(res);
-          // Sync resolved auto-injuries into controlled state so user toggles work seamlessly
-          if (awayOutIds === null) setAwayOutIds(res.away_out_player_ids);
-          if (homeOutIds === null) setHomeOutIds(res.home_out_player_ids);
-          if (autoApplyInjuries) setAutoApplyInjuries(false);
-        }
+    const timer = window.setTimeout(() => {
+      if (cancelled) return;
+      setLoading(true);
+      setError(null);
+
+      void simulateGame({
+        away_team_id: awayTeamId,
+        home_team_id: homeTeamId,
+        away_out_player_ids: awayOutIds,
+        home_out_player_ids: homeOutIds,
+        auto_apply_injuries: autoApplyInjuries,
+        away_b2b: awayB2B,
+        home_b2b: homeB2B,
+        limit: 10,
       })
-      .catch((err: Error) => {
-        if (!cancelled) setError(err.message);
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
+        .then((res) => {
+          if (!cancelled) {
+            setGameData(res);
+            // Sync resolved auto-injuries into controlled state so user toggles work seamlessly
+            if (awayOutIds === null) setAwayOutIds(res.away_out_player_ids);
+            if (homeOutIds === null) setHomeOutIds(res.home_out_player_ids);
+            if (autoApplyInjuries) setAutoApplyInjuries(false);
+          }
+        })
+        .catch((err: Error) => {
+          if (!cancelled) setError(err.message);
+        })
+        .finally(() => {
+          if (!cancelled) setLoading(false);
+        });
+    }, delayMs);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timer);
     };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [awayTeamId, homeTeamId, awayOutIds, homeOutIds, autoApplyInjuries, awayB2B, homeB2B]);
 
   function handleSelectPlayerFromSearch(player: PlayerSearchItem) {
@@ -538,9 +568,9 @@ export function App() {
               </button>
             </div>
 
-            {/* Search row: full width on mobile, inline on desktop */}
-            <div className="flex w-full items-center gap-1.5 sm:w-auto sm:flex-1 sm:gap-2">
-              <div className="inline-flex h-9 shrink-0 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-0.5 text-xs">
+            {/* Search row: clean mobile-first height & rounded-xl styling */}
+            <div className="flex w-full items-center gap-2 sm:w-auto sm:flex-1">
+              <div className="inline-flex h-10 shrink-0 items-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-1 text-xs sm:h-9">
                 <button
                   type="button"
                   onClick={() => {
@@ -548,7 +578,7 @@ export function App() {
                     setGlobalAiError(null);
                   }}
                   className={cn(
-                    "rounded px-2 font-medium transition-colors sm:px-2.5 cursor-pointer",
+                    "h-full rounded-lg px-2.5 font-medium transition-colors cursor-pointer",
                     searchMode === "player"
                       ? "bg-[var(--accent)] text-white"
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -563,13 +593,13 @@ export function App() {
                     setDropdownOpen(false);
                   }}
                   className={cn(
-                    "inline-flex items-center gap-1 rounded px-2 font-medium transition-colors sm:px-2.5 cursor-pointer",
+                    "inline-flex h-full items-center gap-1 rounded-lg px-2.5 font-medium transition-colors cursor-pointer",
                     searchMode === "ai"
                       ? "bg-[var(--accent)] text-white"
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   )}
                 >
-                  <Sparkles className="h-3 w-3" />
+                  <Sparkles className="h-3.5 w-3.5" />
                   <span className="sm:hidden">IA</span>
                   <span className="hidden sm:inline">Consultar IA</span>
                 </button>
@@ -577,12 +607,12 @@ export function App() {
 
               <form
                 onSubmit={handleTopFormSubmit}
-                className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 focus-within:border-[var(--accent)]"
+                className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 focus-within:border-amber-500/70 focus-within:ring-2 focus-within:ring-amber-500/15 sm:h-9"
               >
                 {searchMode === "player" ? (
-                  <Search className="h-3.5 w-3.5 shrink-0 text-[var(--text-muted)]" />
+                  <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
                 ) : (
-                  <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent)]" />
+                  <Sparkles className="h-4 w-4 shrink-0 text-[var(--accent)]" />
                 )}
                 <input
                   type="text"
@@ -595,9 +625,9 @@ export function App() {
                   placeholder={
                     searchMode === "player"
                       ? "Buscar jugador (ej. Jokic, Brunson)..."
-                      : "Consultar IA (ej. Murray vs LAL sin Jokic)..."
+                      : "Consultar IA (ej. Murray sin Jokic)..."
                   }
-                  className="h-full min-w-0 flex-1 bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                  className="h-full min-w-0 flex-1 bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs"
                 />
                 {topInput ? (
                   <button
@@ -728,141 +758,165 @@ export function App() {
           ) : null}
         </div>
 
-        {/* Main Content: Keep Props & Performance mounted for instant tab switching without re-fetching */}
+        {/* Main Content: Keep Props & Performance preloaded and mounted for instant tab switching */}
         <div className={activeTab === "props" ? "" : "hidden"}>
-          <PropsBoardView activeDate={slateDate || undefined} isActive={activeTab === "props"} />
+          <PropsBoardView
+            activeDate={slateDate || undefined}
+            isActive={activeTab === "props"}
+            syncVersion={syncVersion}
+          />
         </div>
 
-        {perfMounted ? (
-          <div className={activeTab === "performance" ? "" : "hidden"}>
-            <PerformanceView activeDate={slateDate || undefined} />
-          </div>
-        ) : null}
+        <div className={activeTab === "performance" ? "" : "hidden"}>
+          <PerformanceView
+            activeDate={slateDate || undefined}
+            syncVersion={syncVersion}
+            onLatestGameDateChange={(d) => {
+              if (d) setLatestGameDate(d);
+            }}
+          />
+        </div>
 
         {activeTab === "games" ? (
         <>
         {/* 2. Date Picker + Slate Games Strip */}
-        <section className="mb-4 flex items-center gap-2 overflow-x-auto pb-1">
-          <div className="inline-flex h-7 shrink-0 items-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)]">
+        <section className="mb-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="inline-flex h-9 shrink-0 items-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1 sm:h-8">
+              <button
+                type="button"
+                aria-label="Día anterior"
+                onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, -1))}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <input
+                type="date"
+                aria-label="Fecha de partidos"
+                value={slateDate}
+                onChange={(e) => {
+                  if (e.target.value) void loadSlateForDate(e.target.value);
+                }}
+                className="num h-full bg-transparent px-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none cursor-pointer"
+              />
+              <button
+                type="button"
+                aria-label="Día siguiente"
+                onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, 1))}
+                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+
             <button
               type="button"
-              aria-label="Día anterior"
-              onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, -1))}
-              className="flex h-full w-6 items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-            >
-              <ChevronLeft className="h-3.5 w-3.5" />
-            </button>
-            <input
-              type="date"
-              aria-label="Fecha de partidos"
-              value={slateDate}
-              onChange={(e) => {
-                if (e.target.value) void loadSlateForDate(e.target.value);
+              onClick={() => {
+                setManualMode(true);
+                setSelectedGameId(null);
               }}
-              className="num h-full bg-transparent px-1 text-[11px] font-medium text-[var(--text-primary)] focus:outline-none cursor-pointer"
-            />
-            <button
-              type="button"
-              aria-label="Día siguiente"
-              onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, 1))}
-              className="flex h-full w-6 items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
+              className={cn(
+                "inline-flex h-9 shrink-0 items-center rounded-xl border px-3 text-xs font-semibold transition-colors sm:h-8 cursor-pointer",
+                manualMode
+                  ? "border-amber-500 bg-amber-500/15 text-amber-500"
+                  : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              )}
             >
-              <ChevronRight className="h-3.5 w-3.5" />
+              Simulación manual
             </button>
           </div>
 
-          {slateLoading ? (
-            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-[var(--accent)]" />
-          ) : slateGames.length === 0 ? (
-            <span className="shrink-0 text-[11px] text-[var(--text-muted)]">
-              Sin partidos programados
-            </span>
-          ) : (
-            slateGames.map((g) => {
-              const isActive = !manualMode && selectedGameId === g.game_id;
-              const hasB2B = g.away_b2b || g.home_b2b;
-              return (
-                <button
-                  key={g.game_id}
-                  type="button"
-                  title={g.game_status}
-                  onClick={() => selectSlateGame(g)}
-                  className={cn(
-                    "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer",
-                    isActive
-                      ? "border-amber-500 bg-amber-500/12 text-amber-600 dark:text-amber-400"
-                      : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  )}
-                >
-                  <span className="num font-semibold">
-                    {g.away_abbr} @ {g.home_abbr}
-                  </span>
-                  {isActive && loading ? (
-                    <Loader2 className="h-3 w-3 animate-spin text-amber-500" />
-                  ) : hasB2B ? (
-                    <span className="rounded bg-amber-500/15 px-1 text-[9px] font-semibold text-amber-500">
-                      B2B
+          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+            {slateLoading ? (
+              <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)] py-1">
+                <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
+                Cargando partidos...
+              </span>
+            ) : slateGames.length === 0 ? (
+              <span className="shrink-0 text-xs text-[var(--text-muted)] py-1">
+                Sin partidos programados para esta fecha
+              </span>
+            ) : (
+              slateGames.map((g) => {
+                const isActive = !manualMode && selectedGameId === g.game_id;
+                const hasB2B = g.away_b2b || g.home_b2b;
+                return (
+                  <button
+                    key={g.game_id}
+                    type="button"
+                    title={g.game_status}
+                    onClick={() => selectSlateGame(g)}
+                    className={cn(
+                      "inline-flex shrink-0 flex-col items-start rounded-xl border px-3 py-1.5 text-left transition-colors cursor-pointer",
+                      isActive
+                        ? "border-amber-500 bg-amber-500/12 text-amber-500"
+                        : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-primary)] hover:border-[var(--text-muted)]"
+                    )}
+                  >
+                    <div className="flex items-center gap-1.5">
+                      <span className="num text-xs font-bold">
+                        {g.away_abbr} @ {g.home_abbr}
+                      </span>
+                      {isActive && loading ? (
+                        <Loader2 className="h-3 w-3 animate-spin text-amber-500" />
+                      ) : hasB2B ? (
+                        <span className="rounded bg-amber-500/15 px-1 text-[9px] font-bold text-amber-500">
+                          B2B
+                        </span>
+                      ) : null}
+                    </div>
+                    <span className="num text-[10px] text-[var(--text-muted)]">
+                      {g.game_status}
                     </span>
-                  ) : null}
-                </button>
-              );
-            })
-          )}
-
-          <button
-            type="button"
-            onClick={() => {
-              setManualMode(true);
-              setSelectedGameId(null);
-            }}
-            className={cn(
-              "inline-flex h-7 shrink-0 items-center rounded-md border px-2.5 text-xs font-medium transition-colors cursor-pointer",
-              manualMode
-                ? "border-amber-500 bg-amber-500/12 text-amber-600 dark:text-amber-400"
-                : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  </button>
+                );
+              })
             )}
-          >
-            Manual
-          </button>
+          </div>
         </section>
 
         {/* Manual Matchup Selector (only when Manual is active) */}
         {manualMode ? (
-          <div className="mb-3 flex flex-wrap items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2 text-xs">
-            <span className="text-[var(--text-muted)]">Visitante:</span>
-            <select
-              value={awayTeamId ?? ""}
-              onChange={(e) => {
-                setAwayTeamId(Number(e.target.value));
-                setAwayOutIds(null);
-                setAutoApplyInjuries(true);
-              }}
-              className="h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 font-medium text-[var(--text-primary)]"
-            >
-              {teams.map((t) => (
-                <option key={t.team_id} value={t.team_id}>
-                  {t.abbreviation} — {t.full_name}
-                </option>
-              ))}
-            </select>
-            <span className="text-[var(--text-muted)]">@ Local:</span>
-            <select
-              value={homeTeamId ?? ""}
-              onChange={(e) => {
-                setHomeTeamId(Number(e.target.value));
-                setHomeOutIds(null);
-                setAutoApplyInjuries(true);
-              }}
-              className="h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 font-medium text-[var(--text-primary)]"
-            >
-              {teams
-                .filter((t) => t.team_id !== awayTeamId)
-                .map((t) => (
+          <div className="ui-card mb-3 grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-2">
+            <label className="flex flex-col gap-1 text-[11px] font-medium text-[var(--text-muted)]">
+              <span>Visitante</span>
+              <select
+                value={awayTeamId ?? ""}
+                onChange={(e) => {
+                  setAwayTeamId(Number(e.target.value));
+                  setAwayOutIds(null);
+                  setAutoApplyInjuries(true);
+                }}
+                className="ui-select w-full"
+              >
+                {teams.map((t) => (
                   <option key={t.team_id} value={t.team_id}>
                     {t.abbreviation} — {t.full_name}
                   </option>
                 ))}
-            </select>
+              </select>
+            </label>
+            <label className="flex flex-col gap-1 text-[11px] font-medium text-[var(--text-muted)]">
+              <span>Local</span>
+              <select
+                value={homeTeamId ?? ""}
+                onChange={(e) => {
+                  setHomeTeamId(Number(e.target.value));
+                  setHomeOutIds(null);
+                  setAutoApplyInjuries(true);
+                }}
+                className="ui-select w-full"
+              >
+                {teams
+                  .filter((t) => t.team_id !== awayTeamId)
+                  .map((t) => (
+                    <option key={t.team_id} value={t.team_id}>
+                      {t.abbreviation} — {t.full_name}
+                    </option>
+                  ))}
+              </select>
+            </label>
           </div>
         ) : null}
 

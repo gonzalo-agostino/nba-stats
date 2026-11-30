@@ -15,9 +15,15 @@ import { cn, formatSigned } from "@/lib/utils";
 
 interface PerformanceViewProps {
   activeDate?: string;
+  syncVersion?: number;
+  onLatestGameDateChange?: (latestGameDate: string | null) => void;
 }
 
-export function PerformanceView({ activeDate }: PerformanceViewProps) {
+export function PerformanceView({
+  activeDate,
+  syncVersion = 0,
+  onLatestGameDateChange,
+}: PerformanceViewProps) {
   const [subTab, setSubTab] = useState<"singles" | "parlays">("singles");
   const [data, setData] = useState<PerformanceSummaryResponse | null>(null);
   const [parlayData, setParlayData] = useState<ParlayHistoryResponse | null>(null);
@@ -30,22 +36,29 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
   const [sideFilter, setSideFilter] = useState<"ALL" | "OVER" | "UNDER">("ALL");
   const [statFilter, setStatFilter] = useState<string>("ALL");
   const [selectedDate, setSelectedDate] = useState<string>("ALL");
+  const [visibleCount, setVisibleCount] = useState<number>(100);
 
-  async function loadPerformance(dateOverride?: string) {
-    setLoading(true);
-    setError(null);
+  async function loadPerformance(dateOverride?: string, silent = false) {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     const effDate = dateOverride ?? selectedDate;
     try {
       const [res, parlays] = await Promise.all([
-        fetchPropsPerformance(300, effDate === "ALL" ? undefined : effDate),
-        fetchTrackedParlays(100),
+        fetchPropsPerformance(2000, effDate === "ALL" ? undefined : effDate),
+        fetchTrackedParlays(200),
       ]);
       setData(res);
       setParlayData(parlays);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Error cargando historial de Win Rate.");
+      if (!silent) {
+        setError(err instanceof Error ? err.message : "Error cargando historial de Win Rate.");
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }
 
@@ -59,9 +72,21 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
   }
 
   useEffect(() => {
+    setVisibleCount(100);
     void loadPerformance(selectedDate);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDate]);
+
+  useEffect(() => {
+    if (syncVersion > 0) {
+      void loadPerformance(selectedDate, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncVersion]);
+
+  useEffect(() => {
+    setVisibleCount(100);
+  }, [statusFilter, sideFilter, statFilter]);
 
   async function handleSnapshot(forceRefresh = false) {
     if (snapLoading) return;
@@ -96,12 +121,20 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
         forceRegrade,
         selectedDate === "ALL" ? undefined : selectedDate
       );
+      if (res.latest_game_date) {
+        onLatestGameDateChange?.(res.latest_game_date);
+      }
+      const syncTxt =
+        res.synced_logs && res.synced_logs > 0
+          ? ` (${res.synced_logs} boxscores sincronizados al ${res.latest_game_date ?? "hoy"})`
+          : "";
       const resetTxt =
         res.reset_to_pending && res.reset_to_pending > 0
           ? ` · ${res.reset_to_pending} devueltos a PENDIENTE (partido aún sin boxscore)`
           : "";
+      const syncErrTxt = res.sync_error ? ` · Aviso sync NBA: ${res.sync_error}` : "";
       setBanner(
-        `${forceRegrade ? "Re-verificación" : "Calificación"} completada: ${res.graded} picks verificados (${res.wins}G - ${res.losses}P - ${res.pushes}E - ${res.voids} anulados)${resetTxt}.`
+        `${forceRegrade ? "Re-verificación" : "Calificación"} completada${syncTxt}: ${res.graded} picks verificados (${res.wins}G - ${res.losses}P - ${res.pushes}E - ${res.voids} anulados)${resetTxt}${syncErrTxt}.`
       );
       await loadPerformance();
     } catch (err) {
@@ -130,75 +163,81 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
       if (statFilter !== "ALL" && p.stat !== statFilter) return false;
       return true;
     })
-    .sort((a, b) => Math.abs(b.edge) - Math.abs(a.edge));
+    .sort((a, b) => b.game_date.localeCompare(a.game_date) || Math.abs(b.edge) - Math.abs(a.edge));
+
+  const visiblePicks = filteredPicks.slice(0, visibleCount);
+  const hasMorePicks = filteredPicks.length > visiblePicks.length;
 
   return (
     <div className="space-y-4">
       {/* Action Header */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-3">
-        <div>
-          <h2 className="text-sm font-bold text-[var(--text-primary)]">
-            Paper Trading Automático · Win Rate & ROI
-          </h2>
+      <div className="ui-card space-y-3 p-3.5 sm:flex sm:flex-wrap sm:items-center sm:justify-between sm:space-y-0 sm:gap-3">
+        <div className="space-y-0.5">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 className="text-sm font-bold text-[var(--text-primary)]">
+              Paper Trading · Win Rate & ROI
+            </h2>
+            {data?.requests_remaining !== null && data?.requests_remaining !== undefined ? (
+              <span className="num rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
+                Créditos: <strong className="text-[var(--text-primary)]">{data.requests_remaining}</strong>
+              </span>
+            ) : null}
+          </div>
           <p className="text-xs text-[var(--text-muted)]">
-            Descarga líneas reales de casas (The Odds API), registra picks con Edge automáticamente y los califica contra los boxscores reales de la NBA.
+            Registra picks con Edge y los califica contra los boxscores oficiales de la NBA.
           </p>
         </div>
 
-        <div className="flex flex-wrap items-center gap-2">
-          {data?.requests_remaining !== null && data?.requests_remaining !== undefined ? (
-            <span className="num rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-1 text-[11px] text-[var(--text-muted)]">
-              Créditos Odds API: <strong className="text-[var(--text-primary)]">{data.requests_remaining}</strong>
-            </span>
-          ) : null}
-
+        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
           <button
             type="button"
             disabled={snapLoading}
             onClick={() => void handleSnapshot(false)}
-            className="inline-flex h-8 items-center gap-1.5 rounded bg-[var(--accent)] px-3 text-xs font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 sm:h-8 cursor-pointer"
           >
             {snapLoading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <TrendingUp className="h-3.5 w-3.5" />
             )}
-            Capturar líneas y picks{activeDate ? ` (${activeDate.slice(5)})` : ""}
+            <span>Capturar{activeDate ? ` (${activeDate.slice(5)})` : ""}</span>
           </button>
 
           <button
             type="button"
             disabled={gradeLoading}
             onClick={() => void handleGrade(false)}
-            className="inline-flex h-8 items-center gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] disabled:opacity-50 cursor-pointer"
+            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-emerald-500 disabled:opacity-50 sm:h-8 cursor-pointer"
           >
             {gradeLoading ? (
               <Loader2 className="h-3.5 w-3.5 animate-spin" />
             ) : (
               <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
             )}
-            Calificar pendientes
+            <span>Calificar</span>
           </button>
 
-          <button
-            type="button"
-            disabled={gradeLoading}
-            onClick={() => void handleGrade(true)}
-            title="Vuelve a verificar TODOS los picks contra los boxscores oficiales exactos de DuckDB"
-            className="inline-flex h-8 items-center gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--text-primary)] hover:border-amber-500 disabled:opacity-50 cursor-pointer"
-          >
-            <ShieldCheck className="h-3.5 w-3.5 text-amber-500" />
-            Re-verificar{selectedDate !== "ALL" ? ` (${selectedDate.slice(5)})` : ""}
-          </button>
+          <div className="col-span-2 flex items-center gap-2 sm:col-span-1">
+            <button
+              type="button"
+              disabled={gradeLoading}
+              onClick={() => void handleGrade(true)}
+              title="Sincroniza boxscores y vuelve a verificar TODOS los picks contra DuckDB"
+              className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--text-primary)] hover:border-amber-500 disabled:opacity-50 sm:h-8 sm:flex-none cursor-pointer"
+            >
+              <ShieldCheck className="h-3.5 w-3.5 text-amber-500" />
+              <span>Re-verificar{selectedDate !== "ALL" ? ` (${selectedDate.slice(5)})` : ""}</span>
+            </button>
 
-          <button
-            type="button"
-            onClick={() => void loadPerformance()}
-            aria-label="Recargar"
-            className="inline-flex h-8 w-8 items-center justify-center rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-          >
-            <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-          </button>
+            <button
+              type="button"
+              onClick={() => void loadPerformance()}
+              aria-label="Recargar"
+              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] sm:h-8 sm:w-8 cursor-pointer"
+            >
+              <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+            </button>
+          </div>
         </div>
       </div>
 
@@ -215,25 +254,25 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
       ) : null}
 
       {/* Sub-tab Switcher: Picks Individuales vs Combinadas + Date Filter */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="inline-flex h-8 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-0.5 text-xs">
+      <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between">
+        <div className="ui-pill-group grid grid-cols-2 sm:inline-flex">
           <button
             type="button"
             onClick={() => setSubTab("singles")}
             className={cn(
-              "rounded px-3 font-medium transition-colors cursor-pointer",
+              "h-8 rounded-md px-3 text-xs font-medium transition-colors sm:h-7 cursor-pointer",
               subTab === "singles"
                 ? "bg-amber-500 text-slate-950 font-semibold"
                 : "text-[var(--text-secondary)]"
             )}
           >
-            Picks Individuales ({overall?.total ?? 0})
+            Picks ({overall?.total ?? 0})
           </button>
           <button
             type="button"
             onClick={() => setSubTab("parlays")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded px-3 font-medium transition-colors cursor-pointer",
+              "inline-flex h-8 items-center justify-center gap-1.5 rounded-md px-3 text-xs font-medium transition-colors sm:h-7 cursor-pointer",
               subTab === "parlays"
                 ? "bg-amber-500 text-slate-950 font-semibold"
                 : "text-[var(--text-secondary)]"
@@ -245,13 +284,13 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
         </div>
 
         {subTab === "singles" && data?.by_date && data.by_date.length > 0 ? (
-          <div className="flex items-center gap-1.5">
-            <Calendar className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+          <div className="flex items-center gap-2">
+            <Calendar className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
             <select
               aria-label="Filtrar historial por fecha"
               value={selectedDate}
               onChange={(e) => setSelectedDate(e.target.value)}
-              className="h-8 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 text-xs font-medium text-[var(--text-primary)]"
+              className="ui-select flex-1 sm:w-auto"
             >
               <option value="ALL">
                 Todas las fechas (Total acumulado)
@@ -267,7 +306,7 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
               <button
                 type="button"
                 onClick={() => setSelectedDate("ALL")}
-                className="h-8 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-[11px] font-medium text-amber-500 hover:border-amber-500 cursor-pointer"
+                className="h-9 shrink-0 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-xs font-medium text-amber-500 hover:border-amber-500 sm:h-8 cursor-pointer"
               >
                 Ver total
               </button>
@@ -723,25 +762,25 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
       ) : null}
 
       {/* Picks Table */}
-      <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)]">
-        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-hairline)] px-4 py-2.5">
+      <div className="ui-card overflow-hidden">
+        <div className="space-y-2.5 border-b border-[var(--border-hairline)] px-3.5 py-3 sm:flex sm:flex-wrap sm:items-center sm:justify-between sm:space-y-0 sm:gap-2">
           <h3 className="text-xs font-semibold text-[var(--text-secondary)]">
-            Top oportunidades por mayor Edge ({filteredPicks.length}
+            Historial de picks ({filteredPicks.length}
             {overall && overall.total > allPicks.length
               ? ` · mostrando últimos ${allPicks.length} de ${overall.total}`
               : ""}
             )
           </h3>
-          <div className="flex w-full flex-wrap items-center gap-2 sm:w-auto">
+          <div className="flex w-full flex-col gap-2 sm:w-auto sm:flex-row sm:flex-wrap sm:items-center">
             {availableStats.length > 1 ? (
-              <div className="flex max-w-full overflow-x-auto no-scrollbar h-6 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10px]">
+              <div className="ui-pill-group max-w-full overflow-x-auto no-scrollbar">
                 <button
                   type="button"
                   onClick={() => setStatFilter("ALL")}
                   className={cn(
-                    "rounded px-2 font-medium cursor-pointer",
+                    "h-7 shrink-0 rounded-md px-2.5 text-[11px] font-medium sm:h-6 sm:text-[10px] cursor-pointer",
                     statFilter === "ALL"
-                      ? "bg-[var(--accent)] text-white"
+                      ? "bg-[var(--accent)] text-white font-semibold"
                       : "text-[var(--text-secondary)]"
                   )}
                 >
@@ -753,9 +792,9 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
                     type="button"
                     onClick={() => setStatFilter(st)}
                     className={cn(
-                      "rounded px-1.5 font-medium uppercase cursor-pointer",
+                      "h-7 shrink-0 rounded-md px-2 text-[11px] font-medium uppercase sm:h-6 sm:text-[10px] cursor-pointer",
                       statFilter === st
-                        ? "bg-[var(--accent)] text-white"
+                        ? "bg-[var(--accent)] text-white font-semibold"
                         : "text-[var(--text-secondary)]"
                     )}
                   >
@@ -764,7 +803,7 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
                 ))}
               </div>
             ) : null}
-            <div className="inline-flex h-6 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10px]">
+            <div className="ui-pill-group grid grid-cols-3 sm:inline-flex">
               {(
                 [
                   { id: "ALL", label: "Over + Under" },
@@ -777,13 +816,13 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
                   type="button"
                   onClick={() => setSideFilter(f.id)}
                   className={cn(
-                    "rounded px-2 font-medium cursor-pointer",
+                    "h-7 rounded-md px-2 text-[11px] font-medium sm:h-6 sm:text-[10px] cursor-pointer",
                     sideFilter === f.id
                       ? f.id === "OVER"
-                        ? "bg-emerald-600 text-white"
+                        ? "bg-emerald-600 text-white font-semibold"
                         : f.id === "UNDER"
-                        ? "bg-sky-600 text-white"
-                        : "bg-[var(--accent)] text-white"
+                        ? "bg-sky-600 text-white font-semibold"
+                        : "bg-[var(--accent)] text-white font-semibold"
                       : "text-[var(--text-secondary)]"
                   )}
                 >
@@ -792,7 +831,7 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
               ))}
             </div>
 
-            <div className="inline-flex h-6 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10px]">
+            <div className="ui-pill-group grid grid-cols-3 sm:inline-flex">
               {(
                 [
                   { id: "ALL", label: "Todos" },
@@ -805,9 +844,9 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
                   type="button"
                   onClick={() => setStatusFilter(f.id)}
                   className={cn(
-                    "rounded px-2 font-medium cursor-pointer",
+                    "h-7 rounded-md px-2 text-[11px] font-medium sm:h-6 sm:text-[10px] cursor-pointer",
                     statusFilter === f.id
-                      ? "bg-[var(--accent)] text-white"
+                      ? "bg-[var(--accent)] text-white font-semibold"
                       : "text-[var(--text-secondary)]"
                   )}
                 >
@@ -827,7 +866,7 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
           <>
             {/* Mobile Pick Cards (< md) */}
             <div className="divide-y divide-[var(--border-hairline)] md:hidden">
-              {filteredPicks.map((p) => (
+              {visiblePicks.map((p) => (
                 <div key={p.pick_id} className="space-y-2 px-3.5 py-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
@@ -925,7 +964,7 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)] num">
-                {filteredPicks.map((p) => (
+                {visiblePicks.map((p) => (
                   <tr key={p.pick_id} className="hover:bg-[var(--bg-subtle)]">
                     <td className="px-3 py-2 text-[var(--text-muted)]">{p.game_date}</td>
                     <td className="px-2 py-2 font-sans">
@@ -997,6 +1036,27 @@ export function PerformanceView({ activeDate }: PerformanceViewProps) {
               </tbody>
             </table>
           </div>
+          {hasMorePicks ? (
+            <div className="flex flex-wrap items-center justify-center gap-2 border-t border-[var(--border-hairline)] px-4 py-3 text-xs">
+              <span className="num text-[11px] text-[var(--text-muted)]">
+                Mostrando {visiblePicks.length} de {filteredPicks.length} picks
+              </span>
+              <button
+                type="button"
+                onClick={() => setVisibleCount((c) => c + 100)}
+                className="inline-flex h-7 items-center rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-[11px] font-medium text-[var(--text-primary)] hover:border-amber-500 cursor-pointer"
+              >
+                Mostrar 100 más
+              </button>
+              <button
+                type="button"
+                onClick={() => setVisibleCount(filteredPicks.length)}
+                className="inline-flex h-7 items-center rounded bg-amber-500/15 px-3 text-[11px] font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-500/25 cursor-pointer"
+              >
+                Mostrar todos ({filteredPicks.length})
+              </button>
+            </div>
+          ) : null}
           </>
         )}
       </div>

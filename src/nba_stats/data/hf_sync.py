@@ -55,7 +55,6 @@ class HFStorageSync:
                     local_dir=str(self.settings.project_root),
                     allow_patterns=[
                         "data/warehouse/nba.duckdb",
-                        "data/raw/**",
                         "artifacts/models/**",
                     ],
                 )

@@ -59,9 +59,14 @@ function hitRateColor(pct: number): string {
 interface PropsBoardViewProps {
   activeDate?: string;
   isActive?: boolean;
+  syncVersion?: number;
 }
 
-export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewProps) {
+export function PropsBoardView({
+  activeDate,
+  isActive = true,
+  syncVersion = 0,
+}: PropsBoardViewProps) {
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [lockedPickIds, setLockedPickIds] = useState<string[]>([]);
   const [parlayOpen, setParlayOpen] = useState(false);
@@ -99,11 +104,16 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
   const [aiResp, setAiResp] = useState<ExplainResponse | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
-  async function loadBoard(targetDate?: string) {
-    setLoading(true);
-    setError(null);
+  const lastLoadedDateRef = useRef<string | null>(null);
+
+  async function loadBoard(targetDate?: string, silent = false) {
+    if (!silent) {
+      setLoading(true);
+      setError(null);
+    }
     try {
       const res = await fetchPropBoard(targetDate);
+      lastLoadedDateRef.current = res.game_date;
       setBoard(res);
       if (res.items.length > 0) {
         setSelectedId((prev) =>
@@ -113,15 +123,29 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
         setSelectedId(null);
       }
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Error cargando tablero de props.");
+      if (!silent) {
+        setError(err instanceof Error ? err.message : "Error cargando tablero de props.");
+      }
     } finally {
-      setLoading(false);
+      if (!silent) {
+        setLoading(false);
+      }
     }
   }
 
   useEffect(() => {
+    if (activeDate && lastLoadedDateRef.current === activeDate) {
+      return;
+    }
     void loadBoard(activeDate);
   }, [activeDate]);
+
+  useEffect(() => {
+    if (syncVersion > 0) {
+      void loadBoard(activeDate, true);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [syncVersion]);
 
   async function handleCaptureLines(forceRefresh = false) {
     if (capturing) return;
@@ -285,19 +309,20 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
 
   return (
     <div className="space-y-3">
-      {/* Top Filter & Capture Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2.5 sm:px-3.5">
-        <div className="flex w-full flex-wrap items-center gap-2 lg:w-auto">
-          {/* Stat filter (horizontally scrollable on mobile) */}
-          <div className="flex max-w-full overflow-x-auto no-scrollbar h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+      {/* Top Filter & Capture Bar (Clean mobile grid + sleek desktop bar) */}
+      <div className="ui-card space-y-2.5 p-3 sm:p-3.5">
+        {/* Row 1: Stat chips + Primary actions */}
+        <div className="flex flex-col gap-2.5 lg:flex-row lg:items-center lg:justify-between">
+          {/* Stat filter chips (horizontally scrollable on mobile) */}
+          <div className="ui-pill-group max-w-full overflow-x-auto no-scrollbar">
             <button
               type="button"
               onClick={() => setStatFilter("ALL")}
               className={cn(
-                "rounded px-2 font-medium cursor-pointer",
+                "h-7 shrink-0 rounded-md px-2.5 text-xs font-medium transition-colors sm:h-6 sm:text-[11px] cursor-pointer",
                 statFilter === "ALL"
                   ? "bg-amber-500 text-slate-950 font-semibold"
-                  : "text-[var(--text-secondary)]"
+                  : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
               )}
             >
               Todas
@@ -308,10 +333,10 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
                 type="button"
                 onClick={() => setStatFilter(st)}
                 className={cn(
-                  "rounded px-2 font-medium cursor-pointer",
+                  "h-7 shrink-0 rounded-md px-2.5 text-xs font-medium transition-colors sm:h-6 sm:text-[11px] cursor-pointer",
                   statFilter === st
                     ? "bg-amber-500 text-slate-950 font-semibold"
-                    : "text-[var(--text-secondary)]"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 )}
               >
                 {statLabel(st)}
@@ -319,8 +344,63 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
             ))}
           </div>
 
+          {/* Primary Actions: clean grid on mobile, inline on desktop */}
+          <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
+            <button
+              type="button"
+              disabled={allItems.length === 0}
+              onClick={() => setParlayOpen(true)}
+              title="Armar combinada recomendada por cuota objetivo y picks elegidos"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-amber-500 px-3 text-xs font-bold text-slate-950 hover:opacity-90 disabled:opacity-40 sm:h-8 cursor-pointer"
+            >
+              <Layers className="h-3.5 w-3.5" />
+              <span>
+                Combinada{lockedPickIds.length > 0 ? ` (${lockedPickIds.length})` : ""}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              disabled={capturing}
+              onClick={() => void handleCaptureLines(allItems.length > 0)}
+              title="Traer líneas desde The Odds API (Spread/Total de ESPN es 100% gratis)"
+              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 sm:h-8 cursor-pointer"
+            >
+              {capturing ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <TrendingUp className="h-3.5 w-3.5" />
+              )}
+              <span>{allItems.length > 0 ? "Refrescar líneas" : "Capturar líneas"}</span>
+            </button>
+
+            <div className="col-span-2 flex items-center gap-2 sm:col-span-1">
+              <select
+                aria-label="Modo de créditos Odds API"
+                value={captureMode}
+                onChange={(e) => setCaptureMode(e.target.value as "saver" | "full")}
+                title="Ahorro: PTS + PRA (2 créd/partido) · Completo: 10 stats (10 créd/partido)"
+                className="ui-select flex-1 sm:w-auto"
+              >
+                <option value="saver">Ahorro (PTS+PRA)</option>
+                <option value="full">Completo (10 stats)</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => void loadBoard(activeDate)}
+                aria-label="Recargar tablero"
+                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] sm:h-8 sm:w-8 cursor-pointer"
+              >
+                <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Row 2: Structured 2-column mobile grid for all filters & sorting */}
+        <div className="grid grid-cols-2 gap-2 border-t border-[var(--border-hairline)] pt-2.5 sm:flex sm:flex-wrap sm:items-center">
           {/* Side filter */}
-          <div className="inline-flex h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
+          <div className="ui-pill-group col-span-2 grid grid-cols-3 sm:inline-flex">
             {(
               [
                 { id: "ALL", label: "Over + Under" },
@@ -333,14 +413,14 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
                 type="button"
                 onClick={() => setSideFilter(f.id)}
                 className={cn(
-                  "rounded px-2 font-medium cursor-pointer",
+                  "h-7 rounded-md px-2.5 text-xs font-medium transition-colors sm:h-6 sm:text-[11px] cursor-pointer",
                   sideFilter === f.id
                     ? f.id === "OVER"
-                      ? "bg-emerald-600 text-white"
+                      ? "bg-emerald-600 text-white font-semibold"
                       : f.id === "UNDER"
-                      ? "bg-sky-600 text-white"
-                      : "bg-[var(--accent)] text-white"
-                    : "text-[var(--text-secondary)]"
+                      ? "bg-sky-600 text-white font-semibold"
+                      : "bg-[var(--accent)] text-white font-semibold"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 )}
               >
                 {f.label}
@@ -357,9 +437,9 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
                 setGameFilter(e.target.value);
                 setTeamFilter("ALL");
               }}
-              className="h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-[11px] font-medium text-[var(--text-primary)]"
+              className="ui-select w-full sm:w-auto"
             >
-              <option value="ALL">Todos los partidos ({board.games.length})</option>
+              <option value="ALL">Partidos ({board.games.length})</option>
               {board.games.map((g) => (
                 <option key={g.game_id} value={g.game_id}>
                   {g.away_abbr} @ {g.home_abbr}
@@ -368,13 +448,13 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
             </select>
           ) : null}
 
-          {/* Team filter (works standalone OR narrows down to Away/Home of selected game) */}
+          {/* Team filter */}
           {availableTeams.length > 0 ? (
             <select
               aria-label="Filtrar por equipo"
               value={teamFilter}
               onChange={(e) => setTeamFilter(e.target.value)}
-              className="h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-[11px] font-medium text-[var(--text-primary)]"
+              className="ui-select w-full sm:w-auto"
             >
               <option value="ALL">Todos los equipos</option>
               {availableTeams.map((abbr) => (
@@ -390,59 +470,12 @@ export function PropsBoardView({ activeDate, isActive = true }: PropsBoardViewPr
             aria-label="Ordenar props"
             value={sortBy}
             onChange={(e) => setSortBy(e.target.value as "conviction" | "l10" | "edge")}
-            className="h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-[11px] font-medium text-[var(--text-primary)]"
+            className="ui-select col-span-2 w-full sm:col-span-1 sm:w-auto"
           >
             <option value="conviction">Orden: Mayor Convicción</option>
             <option value="l10">Orden: Mejor Hit Rate L10</option>
             <option value="edge">Orden: Mayor Edge ML</option>
           </select>
-        </div>
-
-        <div className="flex items-center gap-1.5">
-          <select
-            aria-label="Modo de créditos Odds API"
-            value={captureMode}
-            onChange={(e) => setCaptureMode(e.target.value as "saver" | "full")}
-            title="Ahorro: PTS + PRA (2 créd/partido) · Completo: 10 stats (10 créd/partido)"
-            className="h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 text-[11px] font-medium text-[var(--text-secondary)]"
-          >
-            <option value="saver">Ahorro (PTS+PRA)</option>
-            <option value="full">Completo (10 stats)</option>
-          </select>
-          <button
-            type="button"
-            disabled={allItems.length === 0}
-            onClick={() => setParlayOpen(true)}
-            title="Armar combinada recomendada por cuota objetivo y picks elegidos"
-            className="inline-flex h-7 items-center gap-1.5 rounded bg-amber-500 px-2.5 text-[11px] font-bold text-slate-950 hover:opacity-90 disabled:opacity-40 cursor-pointer"
-          >
-            <Layers className="h-3.5 w-3.5" />
-            <span>
-              Combinada{lockedPickIds.length > 0 ? ` (${lockedPickIds.length})` : ""}
-            </span>
-          </button>
-          <button
-            type="button"
-            disabled={capturing}
-            onClick={() => void handleCaptureLines(allItems.length > 0)}
-            title="Traer líneas desde The Odds API (Spread/Total de ESPN es 100% gratis)"
-            className="inline-flex h-7 items-center gap-1.5 rounded bg-[var(--accent)] px-2.5 text-[11px] font-medium text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
-          >
-            {capturing ? (
-              <Loader2 className="h-3 w-3 animate-spin" />
-            ) : (
-              <TrendingUp className="h-3 w-3" />
-            )}
-            {allItems.length > 0 ? "Refrescar líneas" : "Capturar líneas"}
-          </button>
-          <button
-            type="button"
-            onClick={() => void loadBoard(activeDate)}
-            aria-label="Recargar tablero"
-            className="inline-flex h-7 w-7 items-center justify-center rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-          >
-            <RefreshCw className={cn("h-3 w-3", loading && "animate-spin")} />
-          </button>
         </div>
       </div>
 

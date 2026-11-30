@@ -455,6 +455,38 @@ class OddsService:
             for r in rows
         ]
 
+    def _resolve_out_player_ids(
+        self,
+        simulator: WhatIfSimulator,
+        team_id: int,
+        opponent_team_id: int,
+        is_back_to_back: bool,
+        is_home: bool,
+        by_name: dict[str, dict[str, str]],
+        limit: int = 10,
+    ) -> list[int]:
+        """Fast roster-based ESPN OUT lookup (avoids running full ML simulation twice per team)."""
+        if hasattr(simulator, "get_team_roster"):
+            roster = simulator.get_team_roster(team_id=team_id, limit=limit)
+            return [
+                int(pid)
+                for pid, pname, _pos, _emin in roster
+                if (by_name.get(normalize_name(str(pname))) or {}).get("status") == "OUT"
+            ]
+        sim_init = simulator.simulate_team(
+            team_id=team_id,
+            opponent_team_id=opponent_team_id,
+            out_player_ids=[],
+            is_back_to_back=is_back_to_back,
+            is_home=is_home,
+            limit=limit,
+        )
+        return [
+            int(r["player_id"])
+            for r in sim_init["rows"]
+            if (by_name.get(normalize_name(str(r["player_name"]))) or {}).get("status") == "OUT"
+        ]
+
     def snapshot_and_track_picks(
         self,
         simulator: WhatIfSimulator,
@@ -496,33 +528,25 @@ class OddsService:
             home_id = int(g["home_team_id"])
             game_id = str(g["game_id"])
 
-            # Auto-detect official ESPN OUT players for both teams
-            away_sim_init = simulator.simulate_team(
+            # Auto-detect official ESPN OUT players for both teams via fast cached roster lookup
+            away_outs = self._resolve_out_player_ids(
+                simulator=simulator,
                 team_id=away_id,
                 opponent_team_id=home_id,
-                out_player_ids=[],
                 is_back_to_back=bool(g.get("away_b2b", False)),
                 is_home=False,
+                by_name=by_name,
                 limit=10,
             )
-            home_sim_init = simulator.simulate_team(
+            home_outs = self._resolve_out_player_ids(
+                simulator=simulator,
                 team_id=home_id,
                 opponent_team_id=away_id,
-                out_player_ids=[],
                 is_back_to_back=bool(g.get("home_b2b", False)),
                 is_home=True,
+                by_name=by_name,
                 limit=10,
             )
-            away_outs = [
-                int(r["player_id"])
-                for r in away_sim_init["rows"]
-                if (by_name.get(normalize_name(str(r["player_name"]))) or {}).get("status") == "OUT"
-            ]
-            home_outs = [
-                int(r["player_id"])
-                for r in home_sim_init["rows"]
-                if (by_name.get(normalize_name(str(r["player_name"]))) or {}).get("status") == "OUT"
-            ]
 
             away_payload = simulator.simulate_team(
                 team_id=away_id,
@@ -942,6 +966,113 @@ class OddsService:
         }
         return round(mapping.get(stat, 0.0), 1)
 
+    def _build_chart_from_rows(
+        self,
+        player_id: int,
+        rows: list[tuple[Any, ...]],
+        stat: str,
+        line: float,
+        side: str = "OVER",
+        without_player_id: int | None = None,
+    ) -> dict[str, Any]:
+        side_upper = side.upper()
+        games: list[dict[str, Any]] = []
+        for r in rows:
+            val = self._extract_log_stat(r, stat)
+            hit = (val > line) if side_upper == "OVER" else (val < line)
+            games.append(
+                {
+                    "game_id": str(r[0]),
+                    "game_date": str(r[1])[:10],
+                    "opp_abbr": str(r[2]),
+                    "is_home": bool(r[3]),
+                    "wl": str(r[4]) if r[4] is not None else None,
+                    "min": round(float(r[5] or 0.0), 1),
+                    "value": val,
+                    "hit": hit,
+                }
+            )
+
+        def _hr(sub: list[dict[str, Any]]) -> dict[str, Any]:
+            n = len(sub)
+            hits = sum(1 for g in sub if g["hit"])
+            avg_val = round(sum(g["value"] for g in sub) / n, 1) if n > 0 else 0.0
+            avg_min = round(sum(g["min"] for g in sub) / n, 1) if n > 0 else 0.0
+            return {
+                "hits": hits,
+                "total": n,
+                "pct": round((hits / n) * 100.0, 1) if n > 0 else 0.0,
+                "avg": avg_val,
+                "avg_min": avg_min,
+            }
+
+        return {
+            "player_id": player_id,
+            "stat": stat,
+            "line": line,
+            "side": side_upper,
+            "without_player_id": without_player_id,
+            "l5": _hr(games[:5]),
+            "l10": _hr(games[:10]),
+            "l20": _hr(games[:20]),
+            "home": _hr([g for g in games if g["is_home"]]),
+            "away": _hr([g for g in games if not g["is_home"]]),
+            # Chronological order (oldest -> newest) for left-to-right bar chart
+            "games": list(reversed(games)),
+        }
+
+    def _batch_fetch_recent_logs(
+        self,
+        player_ids: list[int],
+        limit: int = 20,
+    ) -> dict[int, list[tuple[Any, ...]]]:
+        """Fetch last `limit` played games for many players in ONE single DuckDB query."""
+        unique_ids = sorted({int(pid) for pid in player_ids})
+        if not unique_ids:
+            return {}
+        placeholders = ", ".join(["?"] * len(unique_ids))
+        with self._connect_rw() as con:
+            rows = con.execute(
+                f"""
+                WITH ranked AS (
+                    SELECT
+                        l.player_id,
+                        l.game_id,
+                        CAST(l.game_date AS VARCHAR) AS game_date,
+                        COALESCE(opp.abbreviation, 'OPP') AS opp_abbr,
+                        COALESCE(l.is_home, false) AS is_home,
+                        l.wl,
+                        COALESCE(l.min, 0.0) AS min,
+                        COALESCE(l.pts, 0.0) AS pts,
+                        COALESCE(l.reb, 0.0) AS reb,
+                        COALESCE(l.ast, 0.0) AS ast,
+                        COALESCE(l.stl, 0.0) AS stl,
+                        COALESCE(l.blk, 0.0) AS blk,
+                        COALESCE(l.tov, 0.0) AS tov,
+                        COALESCE(l.fg3m, 0.0) AS fg3m,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY l.player_id
+                            ORDER BY l.game_date DESC, l.game_id DESC
+                        ) AS rn
+                    FROM player_game_logs l
+                    LEFT JOIN teams opp ON l.opp_team_id = opp.team_id
+                    WHERE l.player_id IN ({placeholders})
+                      AND COALESCE(l.min, 0) > 0
+                )
+                SELECT
+                    player_id, game_id, game_date, opp_abbr, is_home, wl,
+                    min, pts, reb, ast, stl, blk, tov, fg3m
+                FROM ranked
+                WHERE rn <= ?
+                ORDER BY player_id ASC, rn ASC
+                """,
+                [*unique_ids, limit],
+            ).fetchall()
+        by_pid: dict[int, list[tuple[Any, ...]]] = {pid: [] for pid in unique_ids}
+        for r in rows:
+            by_pid[int(r[0])].append(r[1:])
+        return by_pid
+
     def get_player_chart_data(
         self,
         player_id: int,
@@ -1014,51 +1145,14 @@ class OddsService:
                     [player_id, limit],
                 ).fetchall()
 
-        side_upper = side.upper()
-        games: list[dict[str, Any]] = []
-        for r in rows:
-            val = self._extract_log_stat(r, stat)
-            hit = (val > line) if side_upper == "OVER" else (val < line)
-            games.append(
-                {
-                    "game_id": str(r[0]),
-                    "game_date": str(r[1])[:10],
-                    "opp_abbr": str(r[2]),
-                    "is_home": bool(r[3]),
-                    "wl": str(r[4]) if r[4] is not None else None,
-                    "min": round(float(r[5] or 0.0), 1),
-                    "value": val,
-                    "hit": hit,
-                }
-            )
-
-        def _hr(sub: list[dict[str, Any]]) -> dict[str, Any]:
-            n = len(sub)
-            hits = sum(1 for g in sub if g["hit"])
-            avg_val = round(sum(g["value"] for g in sub) / n, 1) if n > 0 else 0.0
-            avg_min = round(sum(g["min"] for g in sub) / n, 1) if n > 0 else 0.0
-            return {
-                "hits": hits,
-                "total": n,
-                "pct": round((hits / n) * 100.0, 1) if n > 0 else 0.0,
-                "avg": avg_val,
-                "avg_min": avg_min,
-            }
-
-        return {
-            "player_id": player_id,
-            "stat": stat,
-            "line": line,
-            "side": side_upper,
-            "without_player_id": without_player_id,
-            "l5": _hr(games[:5]),
-            "l10": _hr(games[:10]),
-            "l20": _hr(games[:20]),
-            "home": _hr([g for g in games if g["is_home"]]),
-            "away": _hr([g for g in games if not g["is_home"]]),
-            # Chronological order (oldest -> newest) for left-to-right bar chart
-            "games": list(reversed(games)),
-        }
+        return self._build_chart_from_rows(
+            player_id=player_id,
+            rows=rows,
+            stat=stat,
+            line=line,
+            side=side,
+            without_player_id=without_player_id,
+        )
 
     def build_prop_board(
         self,
@@ -1077,6 +1171,29 @@ class OddsService:
         ref_date = date.fromisoformat(str(slate["game_date"])[:10])
         games = slate.get("games") or []
         lines = self.get_lines_for_date(ref_date)
+
+        game_meta_list = [
+            {
+                "game_id": str(g["game_id"]),
+                "away_abbr": str(g["away_abbr"]),
+                "home_abbr": str(g["home_abbr"]),
+                "game_status": str(g.get("game_status") or ""),
+            }
+            for g in games
+        ]
+
+        # Fast-path: if no prop lines are cached for this date yet, skip ML simulations completely
+        if not lines:
+            result = {
+                "game_date": ref_date.isoformat(),
+                "games": game_meta_list,
+                "total_props": 0,
+                "requests_remaining": self.requests_remaining,
+                "items": [],
+            }
+            self._board_cache[cache_key] = (time.monotonic(), result)
+            return result
+
         game_odds_by_event = self.get_game_odds_for_date(ref_date)
 
         # Auto-fetch FREE ESPN spreads & totals if not cached yet (0 credits!)
@@ -1092,44 +1209,32 @@ class OddsService:
         inj_data = injury_service.get_injuries()
         by_name: dict[str, dict[str, str]] = inj_data.get("by_name") or {}
 
-        # Fetch all recent 20 logs in one query for matched players after simulating teams
-        board_items: list[dict[str, Any]] = []
-        game_meta_list: list[dict[str, Any]] = []
+        # 1. Simulate each game once (using fast cached roster lookup for ESPN OUT players)
+        game_sims: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+        matched_pids: set[int] = set()
 
         for g in games:
             away_id = int(g["away_team_id"])
             home_id = int(g["home_team_id"])
-            away_abbr = str(g["away_abbr"])
-            home_abbr = str(g["home_abbr"])
-            game_id = str(g["game_id"])
 
-            # Run fast cached team simulations with ESPN OUT players
-            away_init = simulator.simulate_team(
+            away_outs = self._resolve_out_player_ids(
+                simulator=simulator,
                 team_id=away_id,
                 opponent_team_id=home_id,
-                out_player_ids=[],
                 is_back_to_back=bool(g.get("away_b2b", False)),
                 is_home=False,
+                by_name=by_name,
                 limit=10,
             )
-            home_init = simulator.simulate_team(
+            home_outs = self._resolve_out_player_ids(
+                simulator=simulator,
                 team_id=home_id,
                 opponent_team_id=away_id,
-                out_player_ids=[],
                 is_back_to_back=bool(g.get("home_b2b", False)),
                 is_home=True,
+                by_name=by_name,
                 limit=10,
             )
-            away_outs = [
-                int(r["player_id"])
-                for r in away_init["rows"]
-                if (by_name.get(normalize_name(str(r["player_name"]))) or {}).get("status") == "OUT"
-            ]
-            home_outs = [
-                int(r["player_id"])
-                for r in home_init["rows"]
-                if (by_name.get(normalize_name(str(r["player_name"]))) or {}).get("status") == "OUT"
-            ]
 
             away_sim = simulator.simulate_team(
                 team_id=away_id,
@@ -1149,15 +1254,23 @@ class OddsService:
                 is_home=True,
                 limit=10,
             )
+            game_sims.append((g, away_sim, home_sim))
 
-            game_meta_list.append(
-                {
-                    "game_id": game_id,
-                    "away_abbr": away_abbr,
-                    "home_abbr": home_abbr,
-                    "game_status": str(g.get("game_status") or ""),
-                }
-            )
+            for payload in (away_sim, home_sim):
+                for row in payload["rows"]:
+                    if row["is_out"] or row["scenario"] is None:
+                        continue
+                    if normalize_name(str(row["player_name"])) in lines_by_player:
+                        matched_pids.add(int(row["player_id"]))
+
+        # 2. Fetch last 20 game logs for ALL matched players in ONE single DuckDB query
+        logs_by_pid = self._batch_fetch_recent_logs(list(matched_pids), limit=20)
+
+        board_items: list[dict[str, Any]] = []
+        for g, away_sim, home_sim in game_sims:
+            away_abbr = str(g["away_abbr"])
+            home_abbr = str(g["home_abbr"])
+            game_id = str(g["game_id"])
 
             for payload, is_home_side in ((away_sim, False), (home_sim, True)):
                 team_abbr = str(payload["team_abbreviation"])
@@ -1185,18 +1298,19 @@ class OddsService:
 
                     inj_rec = by_name.get(p_norm)
                     scen = row["scenario"]
+                    player_log_rows = logs_by_pid.get(pid, [])
 
                     for ln in p_lines:
                         stat = ln["stat"]
                         line_val = float(ln["line"])
 
-                        # Compute real historical Hit Rates from DuckDB first
-                        over_chart = self.get_player_chart_data(
+                        # Compute real historical Hit Rates in memory from batched logs (0 extra DB queries)
+                        over_chart = self._build_chart_from_rows(
                             player_id=pid,
+                            rows=player_log_rows,
                             stat=stat,
                             line=line_val,
                             side="OVER",
-                            limit=20,
                         )
 
                         if hasattr(scen, stat):
@@ -1224,12 +1338,12 @@ class OddsService:
                         chart = (
                             over_chart
                             if rec_side == "OVER"
-                            else self.get_player_chart_data(
+                            else self._build_chart_from_rows(
                                 player_id=pid,
+                                rows=player_log_rows,
                                 stat=stat,
                                 line=line_val,
                                 side="UNDER",
-                                limit=20,
                             )
                         )
 

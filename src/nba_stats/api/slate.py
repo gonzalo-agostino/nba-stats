@@ -4,18 +4,36 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import duckdb
+import requests
 from nba_api.live.nba.endpoints import scoreboard as live_scoreboard
 from nba_api.stats.endpoints import ScoreboardV2
 from nba_api.stats.library.http import STATS_HEADERS
 
+from nba_stats.api.injuries import ESPN_TO_NBA_ABBR
+
 logger = logging.getLogger(__name__)
 
-CACHE_TTL_SECONDS = 15 * 60
+CACHE_TTL_SECONDS = 5 * 60
+ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard"
+
+
+def _nba_today() -> date:
+    """Return the active NBA schedule date in US Eastern Time.
+
+    Shifts back 4 hours so late-night games (e.g. 00:30-03:59 ET / 02:30-05:59 ART)
+    still map to the ongoing NBA game day instead of prematurely jumping to tomorrow.
+    """
+    try:
+        now_et = datetime.now(ZoneInfo("America/New_York"))
+    except ZoneInfoNotFoundError:
+        now_et = datetime.now(timezone(timedelta(hours=-5)))
+    return (now_et - timedelta(hours=4)).date()
 
 
 class SlateService:
@@ -42,12 +60,17 @@ class SlateService:
         header_df = frames[0]
         team_abbr_map = self._team_id_to_abbr()
         games: list[dict[str, Any]] = []
+        seen_ids: set[str] = set()
         for _, row in header_df.iterrows():
+            gid = str(row["GAME_ID"])
+            if gid in seen_ids:
+                continue
+            seen_ids.add(gid)
             away_id = int(row["VISITOR_TEAM_ID"])
             home_id = int(row["HOME_TEAM_ID"])
             games.append(
                 {
-                    "game_id": str(row["GAME_ID"]),
+                    "game_id": gid,
                     "away_team_id": away_id,
                     "away_abbr": team_abbr_map.get(away_id, str(away_id)),
                     "home_team_id": home_id,
@@ -56,6 +79,82 @@ class SlateService:
                 }
             )
         return games
+
+    def _team_abbr_to_id(self) -> dict[str, int]:
+        return {abbr: tid for tid, abbr in self._team_id_to_abbr().items()}
+
+    def _fetch_espn_scoreboard_games(self, target_date: date) -> list[dict[str, Any]]:
+        """Cloud-safe public ESPN NBA scoreboard fallback (works even when stats.nba.com blocks cloud IPs)."""
+        try:
+            resp = requests.get(
+                ESPN_SCOREBOARD_URL,
+                params={"dates": target_date.strftime("%Y%m%d")},
+                timeout=10,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ESPN scoreboard fallback failed for %s: %s", target_date, exc)
+            return []
+
+        abbr_to_id = self._team_abbr_to_id()
+        games: list[dict[str, Any]] = []
+        seen_matchups: set[tuple[int, int]] = set()
+        for ev in payload.get("events") or []:
+            comps = ev.get("competitions") or []
+            if not comps:
+                continue
+            comp = comps[0]
+            home_abbr = ""
+            away_abbr = ""
+            home_score = ""
+            away_score = ""
+            for c in comp.get("competitors") or []:
+                raw_abbr = str((c.get("team") or {}).get("abbreviation") or "").upper()
+                nba_abbr = ESPN_TO_NBA_ABBR.get(raw_abbr, raw_abbr)
+                score = str(c.get("score") or "").strip()
+                if c.get("homeAway") == "home":
+                    home_abbr = nba_abbr
+                    home_score = score
+                elif c.get("homeAway") == "away":
+                    away_abbr = nba_abbr
+                    away_score = score
+            away_id = abbr_to_id.get(away_abbr)
+            home_id = abbr_to_id.get(home_abbr)
+            if not away_id or not home_id or (away_id, home_id) in seen_matchups:
+                continue
+            seen_matchups.add((away_id, home_id))
+
+            status_type = ((comp.get("status") or {}).get("type") or {})
+            short_detail = str(status_type.get("shortDetail") or status_type.get("description") or "Scheduled").strip()
+            if status_type.get("completed") and away_score and home_score:
+                status_text = f"Final ({away_score}-{home_score})"
+            elif status_type.get("state") == "in" and away_score and home_score:
+                status_text = f"{short_detail} ({away_score}-{home_score})"
+            else:
+                status_text = short_detail
+
+            games.append(
+                {
+                    "game_id": f"espn_{ev.get('id') or f'{away_abbr}_{home_abbr}'}",
+                    "away_team_id": away_id,
+                    "away_abbr": away_abbr,
+                    "home_team_id": home_id,
+                    "home_abbr": home_abbr,
+                    "game_status": status_text,
+                }
+            )
+        return games
+
+    def _fetch_scheduled_games_resilient(self, target_date: date) -> list[dict[str, Any]]:
+        """Try ScoreboardV2 first, then fall back to ESPN public scoreboard (cloud-safe)."""
+        try:
+            games = self._fetch_scoreboard_v2_games(target_date)
+            if games:
+                return games
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ScoreboardV2 failed for %s (%s); trying ESPN fallback.", target_date, exc)
+        return self._fetch_espn_scoreboard_games(target_date)
 
     def _team_id_to_abbr(self) -> dict[int, str]:
         if not self.duckdb_path.exists():
@@ -157,7 +256,7 @@ class SlateService:
         game_date: str | None = None,
         force_refresh: bool = False,
     ) -> dict[str, Any]:
-        today = date.today()
+        today = _nba_today()
         explicit_date = bool(game_date)
         target_date = today
         if game_date:
@@ -179,39 +278,48 @@ class SlateService:
             ref_date = target_date
 
             if not explicit_date:
-                # Default initial load: use live scoreboard if it's for today with games;
-                # otherwise auto-advance up to 3 days ahead to the next scheduled game day.
-                sb_date, sb_games = self._parse_live_scoreboard()
-                if sb_date == today and sb_games:
+                # Default initial load: prefer live NBA scoreboard when it has today's (or active) games;
+                # otherwise probe today + next 3 days via ScoreboardV2 / ESPN fallback.
+                sb_date: date | None = None
+                sb_games: list[dict[str, Any]] = []
+                try:
+                    sb_date, sb_games = self._parse_live_scoreboard()
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Live scoreboard fetch failed: %s", exc)
+
+                if sb_games and sb_date is not None and abs((sb_date - today).days) <= 1:
                     ref_date = sb_date
                     raw_games = sb_games
                 else:
-                    # Check today via ScoreboardV2 first, then next 1..3 days
                     for offset in range(4):
                         probe_date = today + timedelta(days=offset)
-                        probed = self._fetch_scoreboard_v2_games(probe_date)
+                        probed = self._fetch_scheduled_games_resilient(probe_date)
                         if probed:
                             ref_date = probe_date
                             raw_games = probed
                             break
-                    # If still empty (off-season / break), fall back to live scoreboard if present
                     if not raw_games and sb_games and sb_date is not None:
                         ref_date = sb_date
                         raw_games = sb_games
             else:
                 # Explicit date requested: NEVER bounce back to another date!
                 if target_date == today:
-                    sb_date, sb_games = self._parse_live_scoreboard()
-                    if sb_date == today:
+                    sb_date = None
+                    sb_games = []
+                    try:
+                        sb_date, sb_games = self._parse_live_scoreboard()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if sb_date == target_date and sb_games:
                         raw_games = sb_games
                     else:
-                        raw_games = self._fetch_scoreboard_v2_games(target_date)
+                        raw_games = self._fetch_scheduled_games_resilient(target_date)
                 elif target_date < today:
                     raw_games = self._fetch_duckdb_games_for_date(target_date)
                     if not raw_games:
-                        raw_games = self._fetch_scoreboard_v2_games(target_date)
+                        raw_games = self._fetch_scheduled_games_resilient(target_date)
                 else:
-                    raw_games = self._fetch_scoreboard_v2_games(target_date)
+                    raw_games = self._fetch_scheduled_games_resilient(target_date)
 
             played_yesterday = self._teams_played_yesterday(ref_date)
             games = [
