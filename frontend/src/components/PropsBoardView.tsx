@@ -151,11 +151,11 @@ export function PropsBoardView({
     if (capturing) return;
     if (forceRefresh) {
       const estGames = Math.max(1, board?.games.length ?? 6);
-      const perGame = captureMode === "full" ? 10 : 2;
+      const perGame = captureMode === "full" ? 10 : 3;
       const estCredits = estGames * perGame;
       const ok = window.confirm(
         `¿Refrescar líneas desde The Odds API en modo ${
-          captureMode === "full" ? "Completo (10 stats)" : "Ahorro (PTS + PRA)"
+          captureMode === "full" ? "Completo (10 stats)" : "Ahorro (PTS + AST + PRA)"
         }?\n\nConsumo estimado: ~${estCredits} créditos (Spread/Total de ESPN es gratis).`
       );
       if (!ok) return;
@@ -379,10 +379,10 @@ export function PropsBoardView({
                 aria-label="Modo de créditos Odds API"
                 value={captureMode}
                 onChange={(e) => setCaptureMode(e.target.value as "saver" | "full")}
-                title="Ahorro: PTS + PRA (2 créd/partido) · Completo: 10 stats (10 créd/partido)"
+                title="Ahorro: PTS + AST + PRA (3 créd/partido) · Completo: 10 stats (10 créd/partido)"
                 className="ui-select flex-1 sm:w-auto"
               >
-                <option value="saver">Ahorro (PTS+PRA)</option>
+                <option value="saver">Ahorro (PTS+AST+PRA)</option>
                 <option value="full">Completo (10 stats)</option>
               </select>
               <button

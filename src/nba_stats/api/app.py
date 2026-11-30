@@ -312,7 +312,7 @@ def create_app(
     def snapshot_daily_props(
         game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD opcional."),
         force_refresh: bool = Query(default=False),
-        mode: str = Query(default="saver", description="'saver' (PTS+PRA, 2 cred/partido) o 'full' (10 stats)."),
+        mode: str = Query(default="saver", description="'saver' (PTS+AST+PRA, 3 cred/partido) o 'full' (10 stats)."),
         min_edge: float | None = Query(default=None, ge=0.5, le=10.0),
     ) -> dict[str, Any]:
         """Auto-fetch market prop lines, run ML projections, and register high-edge picks."""
