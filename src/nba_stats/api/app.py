@@ -45,6 +45,7 @@ from nba_stats.api.schemas import (
 )
 from nba_stats.api.slate import SlateService
 from nba_stats.config import Settings, load_ingestion_config
+from nba_stats.data.cdn_sync import sync_finished_games_from_cdn
 from nba_stats.data.hf_sync import HFStorageSync
 from nba_stats.data.ingest import run_ingestion
 from nba_stats.simulator.schemas import ScenarioRequest, SimulationResult
@@ -116,26 +117,28 @@ def create_app(
         except ZoneInfoNotFoundError:
             return datetime.now(timezone(timedelta(hours=-5)))
 
-    def _run_incremental_sync() -> dict[str, Any]:
-        """Run incremental NBA boxscore ingestion for active season and clear all caches."""
+    def _run_cdn_boxscore_sync() -> dict[str, Any]:
+        """Fast (~1-3s), Cloud-Run-safe boxscore sync via official cdn.nba.com live endpoints."""
         ing_cfg = load_ingestion_config(cfg)
-        report = run_ingestion(
-            seasons=[ing_cfg.active_season],
-            force=False,
-            settings=cfg,
-            config=ing_cfg,
+        res = sync_finished_games_from_cdn(
+            duckdb_path=cfg.duckdb_path,
+            season_override=ing_cfg.active_season,
         )
-        if state["simulator"] is not None:
-            state["simulator"].clear_caches()
-        state["slate_service"]._cache.clear()
-        state["odds_service"]._board_cache.clear()
-        summary = report.seasons[0] if report.seasons else None
+        if res.get("games_ingested", 0) > 0:
+            if state["simulator"] is not None:
+                state["simulator"].clear_caches()
+            state["slate_service"]._cache.clear()
+            state["odds_service"]._board_cache.clear()
         return {
             "season": ing_cfg.active_season,
-            "games_ingested": summary.games_rows if summary else 0,
-            "player_logs_ingested": summary.player_logs_rows if summary else 0,
+            "games_ingested": int(res.get("games_ingested", 0)),
+            "player_logs_ingested": int(res.get("player_logs_ingested", 0)),
             "latest_game_date": _get_latest_game_date(),
         }
+
+    def _run_incremental_sync() -> dict[str, Any]:
+        """Run fast CDN boxscore sync first (works on Cloud Run without stats.nba.com timeouts)."""
+        return _run_cdn_boxscore_sync()
 
     def _has_ungraded_recent_picks() -> bool:
         """Return True if there are PENDING picks or parlays whose date >= latest_game_date."""

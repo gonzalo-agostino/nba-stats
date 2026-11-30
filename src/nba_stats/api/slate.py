@@ -147,14 +147,15 @@ class SlateService:
         return games
 
     def _fetch_scheduled_games_resilient(self, target_date: date) -> list[dict[str, Any]]:
-        """Try ScoreboardV2 first, then fall back to ESPN public scoreboard (cloud-safe)."""
+        """Try ESPN public scoreboard first (fast & cloud-safe), fall back to ScoreboardV2."""
+        games = self._fetch_espn_scoreboard_games(target_date)
+        if games:
+            return games
         try:
-            games = self._fetch_scoreboard_v2_games(target_date)
-            if games:
-                return games
+            return self._fetch_scoreboard_v2_games(target_date)
         except Exception as exc:  # noqa: BLE001
-            logger.warning("ScoreboardV2 failed for %s (%s); trying ESPN fallback.", target_date, exc)
-        return self._fetch_espn_scoreboard_games(target_date)
+            logger.warning("ScoreboardV2 fallback also failed for %s: %s", target_date, exc)
+            return []
 
     def _team_id_to_abbr(self) -> dict[int, str]:
         if not self.duckdb_path.exists():
