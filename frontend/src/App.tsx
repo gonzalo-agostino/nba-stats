@@ -65,7 +65,6 @@ export function App() {
   const [slateGames, setSlateGames] = useState<SlateGameItem[]>([]);
   const [slateLoading, setSlateLoading] = useState(false);
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
-  const [manualMode, setManualMode] = useState(false);
   const slateReqSeqRef = useRef(0);
 
   // Unified top search / LangGraph AI query bar
@@ -137,7 +136,6 @@ export function App() {
   }, []);
 
   function selectSlateGame(game: SlateGameItem) {
-    setManualMode(false);
     setSelectedGameId(game.game_id);
     setAwayTeamId(game.away_team_id);
     setHomeTeamId(game.home_team_id);
@@ -150,7 +148,7 @@ export function App() {
     setAiByPlayer({});
   }
 
-  async function loadSlateForDate(targetDate?: string, fallbackTeams?: TeamItem[]) {
+  async function loadSlateForDate(targetDate?: string) {
     const reqId = ++slateReqSeqRef.current;
     if (targetDate) {
       setSlateDate(targetDate);
@@ -165,23 +163,15 @@ export function App() {
       if (!slate.fallback && slate.games.length > 0) {
         selectSlateGame(slate.games[0]);
       } else {
-        setManualMode(true);
         setSelectedGameId(null);
-        const list = fallbackTeams ?? teams;
-        if ((awayTeamId === null || homeTeamId === null) && list.length > 1) {
-          const den = list.find((t) => t.abbreviation === "DEN") ?? list[0];
-          const lal = list.find((t) => t.abbreviation === "LAL") ?? list[1];
-          setAwayTeamId(den.team_id);
-          setHomeTeamId(lal.team_id);
-          setAwayOutIds(null);
-          setHomeOutIds(null);
-          setAutoApplyInjuries(true);
-        }
+        setAwayTeamId(null);
+        setHomeTeamId(null);
+        setGameData(null);
       }
     } catch {
       if (reqId !== slateReqSeqRef.current) return;
       setError(
-        "No se pudo conectar con la API en http://127.0.0.1:8000 (uv run nba-stats serve --reload)."
+        "No se pudo conectar con la API del servidor."
       );
     } finally {
       if (reqId === slateReqSeqRef.current) {
@@ -199,11 +189,11 @@ export function App() {
     void fetchTeams()
       .then((teamList) => {
         setTeams(teamList);
-        return loadSlateForDate(undefined, teamList);
+        return loadSlateForDate(undefined);
       })
       .catch(() => {
         setError(
-          "No se pudo conectar con la API en http://127.0.0.1:8000 (uv run nba-stats serve --reload)."
+          "No se pudo conectar con la API del servidor."
         );
       });
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -324,19 +314,11 @@ export function App() {
     );
     if (slateMatch) {
       selectSlateGame(slateMatch);
+      setActiveTab("games");
+      setExpandedPlayerId(player.player_id);
     } else {
-      setManualMode(true);
-      setSelectedGameId(null);
-      setAwayTeamId(player.team_id);
-      const fallbackOpp = teams.find((t) => t.team_id !== player.team_id);
-      if (fallbackOpp && (homeTeamId === null || homeTeamId === player.team_id)) {
-        setHomeTeamId(fallbackOpp.team_id);
-      }
-      setAwayOutIds(null);
-      setHomeOutIds(null);
-      setAutoApplyInjuries(true);
+      setError(`${player.full_name} (${player.team_abbreviation}) no tiene partido programado en la fecha ${slateDate || "actual"}.`);
     }
-    setExpandedPlayerId(player.player_id);
   }
 
   async function handleTopFormSubmit(e: FormEvent) {
@@ -357,22 +339,11 @@ export function App() {
       setGlobalAiResp(resp);
       if (resp.ml_result) {
         const res = resp.ml_result;
-        const oppTeam = teams.find((t) => t.abbreviation === res.opponent_abbreviation);
-        if (oppTeam) {
-          setManualMode(true);
-          setSelectedGameId(null);
-          if (res.is_home) {
-            setHomeTeamId(res.team_id);
-            setAwayTeamId(oppTeam.team_id);
-            setHomeB2B(res.is_back_to_back);
-          } else {
-            setAwayTeamId(res.team_id);
-            setHomeTeamId(oppTeam.team_id);
-            setAwayB2B(res.is_back_to_back);
-          }
-          setAwayOutIds(null);
-          setHomeOutIds(null);
-          setAutoApplyInjuries(true);
+        const slateMatch = slateGames.find(
+          (g) => g.away_team_id === res.team_id || g.home_team_id === res.team_id
+        );
+        if (slateMatch) {
+          selectSlateGame(slateMatch);
           setExpandedPlayerId(res.player_id);
         }
       }
@@ -779,55 +750,37 @@ export function App() {
 
         {activeTab === "games" ? (
         <>
-        {/* 2. Date Picker + Slate Games Strip */}
-        <section className="mb-4 space-y-2.5">
-          <div className="flex items-center justify-between gap-2">
-            <div className="inline-flex h-9 shrink-0 items-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1 sm:h-8">
-              <button
-                type="button"
-                aria-label="Día anterior"
-                onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, -1))}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <input
-                type="date"
-                aria-label="Fecha de partidos"
-                value={slateDate}
-                onChange={(e) => {
-                  if (e.target.value) void loadSlateForDate(e.target.value);
-                }}
-                className="num h-full bg-transparent px-2 text-xs font-semibold text-[var(--text-primary)] focus:outline-none cursor-pointer"
-              />
-              <button
-                type="button"
-                aria-label="Día siguiente"
-                onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, 1))}
-                className="flex h-7 w-7 items-center justify-center rounded-lg text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
-
+        {/* 2. Date Picker + Real NBA Slate Games Strip */}
+        <section className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
+          <div className="inline-flex h-9 w-fit shrink-0 items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1 sm:h-8">
             <button
               type="button"
-              onClick={() => {
-                setManualMode(true);
-                setSelectedGameId(null);
-              }}
-              className={cn(
-                "inline-flex h-9 shrink-0 items-center rounded-xl border px-3 text-xs font-semibold transition-colors sm:h-8 cursor-pointer",
-                manualMode
-                  ? "border-amber-500 bg-amber-500/15 text-amber-500"
-                  : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-              )}
+              aria-label="Día anterior"
+              onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, -1))}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
             >
-              Simulación manual
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <input
+              type="date"
+              aria-label="Fecha de partidos"
+              value={slateDate}
+              onChange={(e) => {
+                if (e.target.value) void loadSlateForDate(e.target.value);
+              }}
+              className="num h-full bg-transparent px-1.5 text-xs font-semibold text-[var(--text-primary)] focus:outline-none cursor-pointer"
+            />
+            <button
+              type="button"
+              aria-label="Día siguiente"
+              onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, 1))}
+              className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              <ChevronRight className="h-4 w-4" />
             </button>
           </div>
 
-          <div className="flex items-center gap-2 overflow-x-auto no-scrollbar pb-0.5">
+          <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
             {slateLoading ? (
               <span className="inline-flex items-center gap-1.5 text-xs text-[var(--text-muted)] py-1">
                 <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" />
@@ -835,11 +788,11 @@ export function App() {
               </span>
             ) : slateGames.length === 0 ? (
               <span className="shrink-0 text-xs text-[var(--text-muted)] py-1">
-                Sin partidos programados para esta fecha
+                Sin partidos reales programados para esta fecha
               </span>
             ) : (
               slateGames.map((g) => {
-                const isActive = !manualMode && selectedGameId === g.game_id;
+                const isActive = selectedGameId === g.game_id;
                 const hasB2B = g.away_b2b || g.home_b2b;
                 return (
                   <button
@@ -848,77 +801,28 @@ export function App() {
                     title={g.game_status}
                     onClick={() => selectSlateGame(g)}
                     className={cn(
-                      "inline-flex shrink-0 flex-col items-start rounded-xl border px-3 py-1.5 text-left transition-colors cursor-pointer",
+                      "inline-flex h-9 shrink-0 items-center gap-1.5 rounded-lg border px-2.5 text-xs font-medium transition-colors sm:h-8 cursor-pointer",
                       isActive
-                        ? "border-amber-500 bg-amber-500/12 text-amber-500"
-                        : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-primary)] hover:border-[var(--text-muted)]"
+                        ? "border-amber-500 bg-amber-500/15 text-amber-500 font-semibold"
+                        : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                     )}
                   >
-                    <div className="flex items-center gap-1.5">
-                      <span className="num text-xs font-bold">
-                        {g.away_abbr} @ {g.home_abbr}
-                      </span>
-                      {isActive && loading ? (
-                        <Loader2 className="h-3 w-3 animate-spin text-amber-500" />
-                      ) : hasB2B ? (
-                        <span className="rounded bg-amber-500/15 px-1 text-[9px] font-bold text-amber-500">
-                          B2B
-                        </span>
-                      ) : null}
-                    </div>
-                    <span className="num text-[10px] text-[var(--text-muted)]">
-                      {g.game_status}
+                    <span className="num font-semibold">
+                      {g.away_abbr} @ {g.home_abbr}
                     </span>
+                    {isActive && loading ? (
+                      <Loader2 className="h-3 w-3 animate-spin text-amber-500" />
+                    ) : hasB2B ? (
+                      <span className="rounded bg-amber-500/15 px-1 text-[9px] font-bold text-amber-500">
+                        B2B
+                      </span>
+                    ) : null}
                   </button>
                 );
               })
             )}
           </div>
         </section>
-
-        {/* Manual Matchup Selector (only when Manual is active) */}
-        {manualMode ? (
-          <div className="ui-card mb-3 grid grid-cols-1 gap-2.5 p-3 sm:grid-cols-2">
-            <label className="flex flex-col gap-1 text-[11px] font-medium text-[var(--text-muted)]">
-              <span>Visitante</span>
-              <select
-                value={awayTeamId ?? ""}
-                onChange={(e) => {
-                  setAwayTeamId(Number(e.target.value));
-                  setAwayOutIds(null);
-                  setAutoApplyInjuries(true);
-                }}
-                className="ui-select w-full"
-              >
-                {teams.map((t) => (
-                  <option key={t.team_id} value={t.team_id}>
-                    {t.abbreviation} — {t.full_name}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="flex flex-col gap-1 text-[11px] font-medium text-[var(--text-muted)]">
-              <span>Local</span>
-              <select
-                value={homeTeamId ?? ""}
-                onChange={(e) => {
-                  setHomeTeamId(Number(e.target.value));
-                  setHomeOutIds(null);
-                  setAutoApplyInjuries(true);
-                }}
-                className="ui-select w-full"
-              >
-                {teams
-                  .filter((t) => t.team_id !== awayTeamId)
-                  .map((t) => (
-                    <option key={t.team_id} value={t.team_id}>
-                      {t.abbreviation} — {t.full_name}
-                    </option>
-                  ))}
-              </select>
-            </label>
-          </div>
-        ) : null}
 
         {/* 3. Matchup Headline (LudoProps style: AWAY | time | HOME) */}
         {awayTeamObj && homeTeamObj ? (
@@ -932,7 +836,7 @@ export function App() {
 
             <div className="flex flex-col items-center">
               <span className="num text-xs font-medium text-[var(--text-secondary)]">
-                {activeGame?.game_status ?? "Simulación manual"}
+                {activeGame?.game_status ?? ""}
               </span>
               {loading ? (
                 <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-amber-500">
@@ -1156,6 +1060,8 @@ export function App() {
                 <Loader2 className="h-4 w-4 animate-spin text-amber-500" />
                 <span>Cargando partido y reporte oficial de lesiones...</span>
               </>
+            ) : slateGames.length === 0 ? (
+              "No hay partidos reales de la NBA programados para esta fecha."
             ) : (
               "Seleccioná un partido."
             )}
