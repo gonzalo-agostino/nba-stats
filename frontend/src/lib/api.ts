@@ -754,15 +754,67 @@ export function deleteTrackedParlay(parlayId: string): Promise<{ status: string 
   });
 }
 
+export type ChatCard =
+  | {
+      type: "props";
+      game_date?: string | null;
+      items: {
+        player: string;
+        team: string;
+        opp: string;
+        stat: string;
+        side: string;
+        line: number;
+        odds: number;
+        ml_proj: number;
+        ml_edge: number;
+        ml_agrees: boolean;
+        l5: string;
+        l10: string;
+        conviction: number;
+        blowout_risk?: boolean;
+        b2b?: boolean;
+        injury?: string | null;
+      }[];
+    }
+  | {
+      type: "parlay";
+      game_date?: string | null;
+      parlays: ParlaySuggestion[];
+    }
+  | {
+      type: "simulation";
+      data: {
+        player_name: string;
+        team: string;
+        opponent: string;
+        is_home: boolean;
+        is_back_to_back: boolean;
+        teammates_out?: string[];
+        opponents_out?: string[];
+        scenario_projection: Record<string, number>;
+        deltas: Record<string, number>;
+      };
+    }
+  | {
+      type: "performance";
+      data: {
+        singles_overall?: PerformanceBucket | null;
+        parlays_overall?: ParlayHistoryResponse["overall"] | null;
+      };
+    };
+
 export interface ChatMessage {
   role: "user" | "assistant";
   content: string;
   tools_used?: string[];
+  cards?: ChatCard[];
 }
 
 export interface ChatResponse {
   reply: string;
   tools_used: string[];
+  cards?: ChatCard[];
 }
 
 export function sendChatMessages(

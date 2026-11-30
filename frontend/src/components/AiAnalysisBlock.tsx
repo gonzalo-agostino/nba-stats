@@ -11,7 +11,6 @@ interface AiAnalysisBlockProps {
 }
 
 function renderInlineFormatted(line: string): ReactNode[] {
-  // Parse **bold**, `code`, and signed deltas like (+1.23) or (-2.36)
   const tokenRegex = /(\*\*[^*]+\*\*|`[^`]+`)/g;
   const parts = line.split(tokenRegex);
 
@@ -27,7 +26,7 @@ function renderInlineFormatted(line: string): ReactNode[] {
       return (
         <code
           key={idx}
-          className="num rounded bg-[var(--bg-canvas)] px-1 py-px text-[11px] font-medium text-amber-500"
+          className="num rounded bg-[var(--bg-subtle)] px-1 py-px text-[11px] font-medium text-amber-500"
         >
           {part.slice(1, -1)}
         </code>
@@ -37,24 +36,77 @@ function renderInlineFormatted(line: string): ReactNode[] {
   });
 }
 
-function parseBullets(raw: string): { title?: string; body: string }[] {
-  const lines = raw
-    .split(/\r?\n/)
-    .map((l) => l.trim())
-    .filter((l) => l.length > 0 && !l.startsWith("|") && !l.startsWith("###"));
+type MarkdownBlock =
+  | { kind: "heading"; text: string }
+  | { kind: "paragraph"; text: string; isConclusion: boolean }
+  | { kind: "list"; items: string[] }
+  | { kind: "table"; headers: string[]; rows: string[][] };
 
-  const items: { title?: string; body: string }[] = [];
-  for (const line of lines) {
-    const cleaned = line.replace(/^[-*•]\s+/, "");
-    // Detect leading "**Title:** rest of paragraph"
-    const match = cleaned.match(/^\*\*([^*]+?)(?::)?\*\*:?\s*(.*)$/);
-    if (match && match[2]) {
-      items.push({ title: match[1].replace(/:$/, "").trim(), body: match[2].trim() });
-    } else {
-      items.push({ body: cleaned });
+function parseMarkdownBlocks(raw: string): MarkdownBlock[] {
+  const lines = raw.split(/\r?\n/);
+  const blocks: MarkdownBlock[] = [];
+  let i = 0;
+
+  while (i < lines.length) {
+    const trimmed = lines[i].trim();
+    if (!trimmed) {
+      i++;
+      continue;
     }
+
+    // Markdown table block
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      const tableLines: string[] = [];
+      while (i < lines.length && lines[i].trim().startsWith("|")) {
+        tableLines.push(lines[i].trim());
+        i++;
+      }
+      const splitRow = (row: string) =>
+        row
+          .replace(/^\|/, "")
+          .replace(/\|$/, "")
+          .split("|")
+          .map((c) => c.trim());
+      if (tableLines.length >= 2) {
+        const headers = splitRow(tableLines[0]);
+        const dataLines = tableLines.slice(1).filter((l) => !/^\|[\s:|-]+\|$/.test(l));
+        const rows = dataLines.map(splitRow);
+        blocks.push({ kind: "table", headers, rows });
+        continue;
+      }
+    }
+
+    // Heading (### Title)
+    const headingMatch = trimmed.match(/^#{1,4}\s+(.+)$/);
+    if (headingMatch) {
+      blocks.push({ kind: "heading", text: headingMatch[1].trim() });
+      i++;
+      continue;
+    }
+
+    // Bullet or numbered list
+    if (/^([-*•]|\d+\.)\s+/.test(trimmed)) {
+      const items: string[] = [];
+      while (i < lines.length) {
+        const l = lines[i].trim();
+        if (/^([-*•]|\d+\.)\s+/.test(l)) {
+          items.push(l.replace(/^([-*•]|\d+\.)\s+/, "").trim());
+          i++;
+        } else {
+          break;
+        }
+      }
+      blocks.push({ kind: "list", items });
+      continue;
+    }
+
+    // Normal paragraph
+    const isConclusion = /^((\*\*)?(conclusi[oó]n|recomendaci[oó]n|resumen))/i.test(trimmed);
+    blocks.push({ kind: "paragraph", text: trimmed, isConclusion });
+    i++;
   }
-  return items;
+
+  return blocks;
 }
 
 export function AiAnalysisBlock({
@@ -63,13 +115,13 @@ export function AiAnalysisBlock({
   mlResult,
   compact = false,
 }: AiAnalysisBlockProps) {
-  const bullets = parseBullets(text);
+  const blocks = parseMarkdownBlocks(text);
 
   return (
-    <div className={cn("space-y-2.5", compact ? "text-[11px]" : "text-xs")}>
+    <div className={cn("space-y-2", compact ? "text-xs" : "text-xs")}>
       {/* Optional ML Projection Summary Strip (e.g. from top LangGraph query bar) */}
       {mlResult ? (
-        <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2">
           <div className="flex flex-wrap items-center gap-1.5">
             <Sparkles className="h-3.5 w-3.5 text-amber-500" />
             <span className="font-bold text-[var(--text-primary)]">{mlResult.player_name}</span>
@@ -123,50 +175,79 @@ export function AiAnalysisBlock({
         </div>
       ) : null}
 
-      {/* Styled Bullet Points (with highlighted Conclusion card) */}
-      <div className="space-y-2">
-        {bullets.map((item, idx) => {
-          const isConclusion =
-            item.title?.toLowerCase().includes("conclusi") ?? false;
-          return (
-            <div
-              key={idx}
-              className={cn(
-                "flex items-start gap-2.5 rounded-md border px-3 py-2",
-                isConclusion
-                  ? "border-amber-500/40 bg-amber-500/10"
-                  : "border-[var(--border-hairline)]/70 bg-[var(--bg-subtle)]/65"
-              )}
-            >
-              <span
-                className={cn(
-                  "mt-1.5 h-1.5 w-1.5 shrink-0 rounded-full",
-                  isConclusion ? "bg-emerald-500" : "bg-amber-500"
-                )}
-              />
-              <div
-                className={cn(
-                  "leading-relaxed",
-                  isConclusion
-                    ? "text-[var(--text-primary)]"
-                    : "text-[var(--text-secondary)]"
-                )}
+      {/* Clean Markdown content (paragraphs, lists, real tables, highlighted conclusion) */}
+      <div className="space-y-2 leading-relaxed text-[var(--text-secondary)]">
+        {blocks.map((b, idx) => {
+          if (b.kind === "heading") {
+            return (
+              <h4
+                key={idx}
+                className="pt-1 text-xs font-bold tracking-tight text-[var(--text-primary)]"
               >
-                {item.title ? (
-                  <span
-                    className={cn(
-                      "font-semibold",
-                      isConclusion
-                        ? "text-amber-600 dark:text-amber-400"
-                        : "text-[var(--text-primary)]"
-                    )}
-                  >
-                    {item.title}:{" "}
-                  </span>
-                ) : null}
-                <span>{renderInlineFormatted(item.body)}</span>
+                {renderInlineFormatted(b.text)}
+              </h4>
+            );
+          }
+          if (b.kind === "table") {
+            return (
+              <div
+                key={idx}
+                className="overflow-x-auto rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)]"
+              >
+                <table className="w-full border-collapse text-[11px]">
+                  <thead>
+                    <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[10px] font-semibold text-[var(--text-muted)]">
+                      {b.headers.map((h, hi) => (
+                        <th key={hi} className="px-2.5 py-1.5 text-left whitespace-nowrap">
+                          {renderInlineFormatted(h)}
+                        </th>
+                      ))}
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-hairline)]">
+                    {b.rows.map((row, ri) => (
+                      <tr key={ri}>
+                        {row.map((cell, ci) => (
+                          <td
+                            key={ci}
+                            className="px-2.5 py-1.5 text-[var(--text-primary)] whitespace-nowrap"
+                          >
+                            {renderInlineFormatted(cell)}
+                          </td>
+                        ))}
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
               </div>
-            </div>
+            );
+          }
+          if (b.kind === "list") {
+            return (
+              <ul key={idx} className="space-y-1 pl-0.5">
+                {b.items.map((item, ii) => (
+                  <li key={ii} className="flex items-start gap-2">
+                    <span className="mt-2 h-1.5 w-1.5 shrink-0 rounded-full bg-amber-500" />
+                    <span className="min-w-0 flex-1">{renderInlineFormatted(item)}</span>
+                  </li>
+                ))}
+              </ul>
+            );
+          }
+          if (b.isConclusion) {
+            return (
+              <div
+                key={idx}
+                className="rounded-lg border border-amber-500/35 bg-amber-500/10 px-3 py-2 text-[var(--text-primary)]"
+              >
+                {renderInlineFormatted(b.text)}
+              </div>
+            );
+          }
+          return (
+            <p key={idx} className="text-[var(--text-secondary)]">
+              {renderInlineFormatted(b.text)}
+            </p>
           );
         })}
       </div>

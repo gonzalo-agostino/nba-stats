@@ -989,6 +989,7 @@ def create_app(
             return ChatResponse(
                 reply=str(res.get("reply") or ""),
                 tools_used=list(res.get("tools_used") or []),
+                cards=list(res.get("cards") or []),
             )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"Error en el chat IA: {exc}") from exc

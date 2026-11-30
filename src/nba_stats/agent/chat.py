@@ -79,8 +79,7 @@ Tienes herramientas conectadas EN VIVO a la plataforma:
 REGLAS IMPORTANTES:
 - SIEMPRE usá las herramientas para obtener datos reales antes de responder. NUNCA inventes proyecciones, cuotas, líneas ni estadísticas.
 - Si el usuario menciona bajas de jugadores que pertenecen a OTRO equipo distinto al del jugador objetivo o al rival (por ejemplo, nombra a LeBron o Jaylen Brown al simular un jugador contra Philadelphia 76ers), igual corré la simulación con las bajas válidas y aclará de forma amable en qué equipo juega cada jugador mencionado.
-- Cuando recomiendes picks o combinadas, citá siempre: jugador, stat, OVER/UNDER, línea, cuota, Hit Rate L10 y proyección ML.
-- Sé conciso, bien formateado con viñetas o tablas cortas en Markdown, y cerrá con una recomendación concreta."""
+- La interfaz YA muestra tarjetas visuales interactivas con los datos exactos (picks, combinadas, proyecciones y Win Rate) debajo de tu mensaje. Por eso sé BREVE, claro y directo (3 a 6 líneas máximo): destacá lo más importante, el porqué, alertas de riesgo (B2B, lesión, paliza) y cerrá con una recomendación concreta en 1 línea."""
 
 
 def _normalize_alias(name: str) -> str:
@@ -145,6 +144,7 @@ def run_copilot_chat(
 ) -> dict[str, Any]:
     """Run a multi-turn tool-calling chat session with live NBA Stats platform tools."""
     tools_used: list[str] = []
+    cards: list[dict[str, Any]] = []
 
     def _tool_simulate(
         player_name: str,
@@ -228,6 +228,7 @@ def run_copilot_chat(
                 "opponent_defense": sim.opponent_defense.model_dump() if sim.opponent_defense else None,
                 "wowy_context": sim.wowy_context.model_dump() if sim.wowy_context else None,
             }
+            cards.append({"type": "simulation", "data": payload})
             return json.dumps(payload, ensure_ascii=False)
         except EntityResolutionError as exc:
             return json.dumps({"error": str(exc)}, ensure_ascii=False)
@@ -290,6 +291,14 @@ def run_copilot_chat(
             }
             for i in items[:limit]
         ]
+        if compact:
+            cards.append(
+                {
+                    "type": "props",
+                    "game_date": board.get("game_date"),
+                    "items": compact[:6],
+                }
+            )
         return json.dumps(
             {
                 "game_date": board.get("game_date"),
@@ -321,6 +330,14 @@ def run_copilot_chat(
             max_results=2,
         )
         res = build_parlay_recommendations(board.get("items") or [], req)
+        if res.get("parlays"):
+            cards.append(
+                {
+                    "type": "parlay",
+                    "game_date": board.get("game_date"),
+                    "parlays": res.get("parlays")[:2],
+                }
+            )
         return json.dumps(res, ensure_ascii=False)
 
     def _tool_slate_injuries(team: str | None = None) -> str:
@@ -362,16 +379,15 @@ def run_copilot_chat(
         tools_used.append("Win Rate & ROI")
         perf = odds_service.get_performance_summary(limit=50)
         parlays = parlay_service.get_parlay_history(limit=20)
-        return json.dumps(
-            {
-                "singles_overall": perf.get("overall"),
-                "singles_by_stat": perf.get("by_stat"),
-                "singles_by_edge": perf.get("by_edge_bucket"),
-                "singles_by_date": perf.get("by_date"),
-                "parlays_overall": parlays.get("overall"),
-            },
-            ensure_ascii=False,
-        )
+        perf_payload = {
+            "singles_overall": perf.get("overall"),
+            "singles_by_stat": perf.get("by_stat"),
+            "singles_by_edge": perf.get("by_edge_bucket"),
+            "singles_by_date": perf.get("by_date"),
+            "parlays_overall": parlays.get("overall"),
+        }
+        cards.append({"type": "performance", "data": perf_payload})
+        return json.dumps(perf_payload, ensure_ascii=False)
 
     tools = [
         StructuredTool.from_function(
@@ -452,4 +468,5 @@ def run_copilot_chat(
     return {
         "reply": reply_text or "No pude generar una respuesta en este momento. Probá reformular la consulta.",
         "tools_used": list(dict.fromkeys(tools_used)),
+        "cards": cards,
     }
