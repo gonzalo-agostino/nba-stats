@@ -1,7 +1,8 @@
 import { Fragment, useState } from "react";
-import { Check, ChevronRight, Loader2, Sparkles } from "lucide-react";
+import { Check, ChevronRight, Loader2, Plus, Sparkles, Zap } from "lucide-react";
 import type {
   ExplainResponse,
+  PlayerMarketLine,
   StatProjection,
   TeamBoxscoreRow,
   TeamSimulationResponse,
@@ -24,6 +25,8 @@ interface TeamBoxscoreTableProps {
   expandedPlayerId: number | null;
   onToggleExpand: (playerId: number) => void;
   onOpenPlayer: (row: TeamBoxscoreRow) => void;
+  lockedPickIds: string[];
+  onToggleLockPick: (pickId: string) => void;
   aiLoadingId: number | null;
   aiByPlayer: Record<number, ExplainResponse>;
   aiError: string | null;
@@ -65,38 +68,96 @@ function ProjCell({
   baseValue,
   delta,
   bold,
+  marketLine,
+  isLocked,
+  onToggleLock,
 }: {
   value: number;
   baseValue?: number;
   delta: number;
   bold?: boolean;
+  marketLine?: PlayerMarketLine;
+  isLocked?: boolean;
+  onToggleLock?: (pickId: string) => void;
 }) {
   const showDelta = Math.abs(delta) >= 0.2;
-  const tooltip =
-    baseValue !== undefined
-      ? `Base (sin bajas/B2B): ${baseValue.toFixed(1)} → Proyectado: ${value.toFixed(1)} (${formatSigned(delta, 1)})`
-      : undefined;
+  const tooltipParts: string[] = [];
+  if (baseValue !== undefined) {
+    tooltipParts.push(
+      `Base: ${baseValue.toFixed(1)} → Proyectado: ${value.toFixed(1)} (${formatSigned(delta, 1)})`
+    );
+  }
+  if (marketLine) {
+    tooltipParts.push(
+      `Línea real (${marketLine.bookmaker}): ${marketLine.line.toFixed(1)} · ${marketLine.side} @${marketLine.odds_decimal.toFixed(2)} · Edge ${formatSigned(marketLine.edge, 1)}${
+        Math.abs(marketLine.edge_delta) >= 0.3
+          ? ` (antes ${formatSigned(marketLine.base_edge, 1)})`
+          : ""
+      } · Clic para ${isLocked ? "quitar del" : "sumar al"} boleto`
+    );
+  }
+  const tooltip = tooltipParts.length > 0 ? tooltipParts.join("\n") : undefined;
+
+  const strongEdge = marketLine ? Math.abs(marketLine.edge) >= 1.0 : false;
+
   return (
-    <td title={tooltip} className="num px-2 py-0 text-right align-middle whitespace-nowrap">
-      <span
-        className={cn(
-          "text-xs text-amber-600 dark:text-amber-400",
-          bold && "font-semibold"
-        )}
-      >
-        {value.toFixed(1)}
-      </span>
-      {showDelta ? (
+    <td title={tooltip} className="num px-2 py-1 text-right align-middle whitespace-nowrap">
+      <div className="leading-tight">
         <span
           className={cn(
-            "ml-1 text-[10px] font-semibold",
-            delta > 0
-              ? "text-emerald-600 dark:text-emerald-400"
-              : "text-rose-600 dark:text-rose-400"
+            "text-xs text-amber-600 dark:text-amber-400",
+            bold && "font-semibold"
           )}
         >
-          {formatSigned(delta, 1)}
+          {value.toFixed(1)}
         </span>
+        {showDelta ? (
+          <span
+            className={cn(
+              "ml-1 text-[10px] font-semibold",
+              delta > 0
+                ? "text-emerald-600 dark:text-emerald-400"
+                : "text-rose-600 dark:text-rose-400"
+            )}
+          >
+            {formatSigned(delta, 1)}
+          </span>
+        ) : null}
+      </div>
+      {marketLine ? (
+        <button
+          type="button"
+          onClick={(e) => {
+            e.stopPropagation();
+            onToggleLock?.(marketLine.pick_id);
+          }}
+          className={cn(
+            "mt-0.5 inline-flex items-center gap-0.5 rounded px-1 py-px text-[9px] font-semibold transition-colors cursor-pointer",
+            isLocked
+              ? "bg-amber-500 text-slate-950"
+              : marketLine.is_unlocked
+              ? "border border-emerald-500/60 bg-emerald-500/20 text-emerald-600 dark:text-emerald-300"
+              : strongEdge
+              ? marketLine.side === "OVER"
+                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/25"
+                : "bg-sky-500/15 text-sky-600 dark:text-sky-400 hover:bg-sky-500/25"
+              : "bg-[var(--bg-subtle)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+          )}
+        >
+          {isLocked ? (
+            <Check className="h-2.5 w-2.5 stroke-[3]" />
+          ) : marketLine.is_unlocked ? (
+            <Zap className="h-2.5 w-2.5" />
+          ) : (
+            <Plus className="h-2 w-2 opacity-60" />
+          )}
+          <span>{marketLine.line.toFixed(1)}</span>
+          {strongEdge || marketLine.is_unlocked ? (
+            <span className="opacity-90">
+              {marketLine.side === "OVER" ? "O" : "U"}
+            </span>
+          ) : null}
+        </button>
       ) : null}
     </td>
   );
@@ -113,6 +174,8 @@ export function TeamBoxscoreTable({
   expandedPlayerId,
   onToggleExpand,
   onOpenPlayer,
+  lockedPickIds,
+  onToggleLockPick,
   aiLoadingId,
   aiByPlayer,
   aiError,
@@ -156,10 +219,15 @@ export function TeamBoxscoreTable({
     : [];
   const totalCols = statView === "main" ? 7 : statView === "extras" ? 12 : 16;
 
+  const dvpByPos = data.opp_dvp_by_pos ?? {};
+  const dvpEntries = (["G", "F", "C"] as const)
+    .map((pg) => dvpByPos[pg])
+    .filter((d): d is NonNullable<typeof d> => Boolean(d));
+
   return (
     <div className="min-w-0">
       {/* Team header */}
-      <div className="mb-2 flex items-center justify-between gap-2 px-1">
+      <div className="mb-1.5 flex items-center justify-between gap-2 px-1">
         <div className="flex items-baseline gap-2">
           <h2 className="text-base font-bold tracking-tight text-[var(--text-primary)]">
             {teamFullName}
@@ -180,6 +248,37 @@ export function TeamBoxscoreTable({
           B2B {isB2B ? "ON" : "OFF"}
         </button>
       </div>
+
+      {/* Opponent Defense-vs-Position (DvP) Strip */}
+      {dvpEntries.length > 0 ? (
+        <div className="mb-2 flex flex-wrap items-center gap-1.5 px-1 text-[10px]">
+          <span className="text-[var(--text-muted)]">
+            DvP {data.opponent_abbreviation}:
+          </span>
+          {dvpEntries.map((d) => (
+            <span
+              key={d.pos_group}
+              title={`vs ${data.opponent_abbreviation} (${d.pos_group}) · Permite ${d.pts_allowed.toFixed(1)} PTS (#${d.pts_rank}), ${d.reb_allowed.toFixed(1)} REB (#${d.reb_rank}), ${d.ast_allowed.toFixed(1)} AST (#${d.ast_rank}) · #1 más dura / #30 más blanda`}
+              className={cn(
+                "num inline-flex items-center gap-1 rounded border px-1.5 py-px font-semibold",
+                d.grade === "FAVORABLE"
+                  ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                  : d.grade === "DIFICIL"
+                  ? "border-rose-500/35 bg-rose-500/10 text-rose-600 dark:text-rose-400"
+                  : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+              )}
+            >
+              <span>{d.pos_group}</span>
+              <span>#{d.pts_rank}</span>
+              {d.grade === "FAVORABLE" ? (
+                <span className="font-sans text-[9px]">Fav</span>
+              ) : d.grade === "DIFICIL" ? (
+                <span className="font-sans text-[9px]">Dura</span>
+              ) : null}
+            </span>
+          ))}
+        </div>
+      ) : null}
 
       {/* Plain-Spanish Rotation Impact Callout when 1+ players are OUT */}
       {hasOuts && topBeneficiaries.length > 0 ? (
@@ -327,9 +426,28 @@ export function TeamBoxscoreTable({
                           </span>
                         </button>
 
-                        <span className="num text-[10px] text-[var(--text-muted)]">
-                          {row.pos_group}
-                        </span>
+                        {(() => {
+                          const posDvp = dvpByPos[row.pos_group];
+                          return (
+                            <span
+                              title={
+                                posDvp
+                                  ? `Matchup ${row.pos_group} vs ${data.opponent_abbreviation}: #${posDvp.pts_rank} PTS (${posDvp.pts_allowed.toFixed(1)}) · #${posDvp.reb_rank} REB · #${posDvp.ast_rank} AST`
+                                  : undefined
+                              }
+                              className={cn(
+                                "num rounded px-1 py-px text-[10px] font-semibold",
+                                posDvp?.grade === "FAVORABLE"
+                                  ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                  : posDvp?.grade === "DIFICIL"
+                                  ? "bg-rose-500/12 text-rose-600 dark:text-rose-400"
+                                  : "text-[var(--text-muted)]"
+                              )}
+                            >
+                              {row.pos_group}
+                            </span>
+                          );
+                        })()}
 
                         {row.injury_status === "OUT" ? (
                           <span
@@ -344,6 +462,15 @@ export function TeamBoxscoreTable({
                             className="shrink-0 whitespace-nowrap rounded bg-amber-500/15 px-1 py-px text-[9px] font-semibold text-amber-600 dark:text-amber-400"
                           >
                             DTD
+                          </span>
+                        ) : null}
+
+                        {!row.is_out && row.is_returning ? (
+                          <span
+                            title="Vuelve tras 7+ días sin jugar: posible restricción de minutos"
+                            className="shrink-0 whitespace-nowrap rounded bg-amber-500/15 px-1 py-px text-[9px] font-semibold text-amber-600 dark:text-amber-400"
+                          >
+                            Vuelve
                           </span>
                         ) : null}
                       </div>
@@ -365,43 +492,128 @@ export function TeamBoxscoreTable({
                       </td>
                     ) : statView === "main" ? (
                       <>
-                        <ProjCell
-                          value={row.scenario.min}
-                          baseValue={row.base.min}
-                          delta={row.deltas.min}
-                        />
+                        <td
+                          title={`Base: ${row.base.min.toFixed(1)} → Proy: ${row.scenario.min.toFixed(1)}${
+                            row.min_trend_5_20 !== null && row.min_trend_5_20 !== undefined
+                              ? `\nTendencia L5 vs L20: ${formatSigned(row.min_trend_5_20, 1)} min`
+                              : ""
+                          }${
+                            row.min_std_10 !== null && row.min_std_10 !== undefined
+                              ? `\nDesv. minutos L10: ±${row.min_std_10.toFixed(1)} min`
+                              : ""
+                          }${
+                            row.usg_pct_10 !== null && row.usg_pct_10 !== undefined
+                              ? `\nUso L10: ${row.usg_pct_10.toFixed(1)}%`
+                              : ""
+                          }`}
+                          className="num px-2 py-1 text-right align-middle whitespace-nowrap"
+                        >
+                          <div className="leading-tight">
+                            <span className="text-xs text-amber-600 dark:text-amber-400">
+                              {row.scenario.min.toFixed(1)}
+                            </span>
+                            {Math.abs(row.deltas.min) >= 0.2 ? (
+                              <span
+                                className={cn(
+                                  "ml-1 text-[10px] font-semibold",
+                                  row.deltas.min > 0
+                                    ? "text-emerald-600 dark:text-emerald-400"
+                                    : "text-rose-600 dark:text-rose-400"
+                                )}
+                              >
+                                {formatSigned(row.deltas.min, 1)}
+                              </span>
+                            ) : null}
+                          </div>
+                          {row.min_trend_5_20 !== null &&
+                          row.min_trend_5_20 !== undefined &&
+                          Math.abs(row.min_trend_5_20) >= 2.5 ? (
+                            <div
+                              className={cn(
+                                "mt-0.5 text-[9px] font-semibold",
+                                row.min_trend_5_20 > 0
+                                  ? "text-emerald-600 dark:text-emerald-400"
+                                  : "text-rose-600 dark:text-rose-400"
+                              )}
+                            >
+                              {row.min_trend_5_20 > 0 ? "↑" : "↓"}
+                              {Math.abs(row.min_trend_5_20).toFixed(1)}m
+                            </div>
+                          ) : row.min_std_10 !== null &&
+                            row.min_std_10 !== undefined &&
+                            row.min_std_10 >= 6.5 &&
+                            row.ewma_min >= 18 ? (
+                            <div className="mt-0.5 text-[9px] font-medium text-amber-600 dark:text-amber-400">
+                              ±{row.min_std_10.toFixed(0)}m
+                            </div>
+                          ) : null}
+                        </td>
                         <ProjCell
                           value={row.scenario.pts}
                           baseValue={row.base.pts}
                           delta={row.deltas.pts}
+                          marketLine={row.market_lines?.pts}
+                          isLocked={
+                            row.market_lines?.pts
+                              ? lockedPickIds.includes(row.market_lines.pts.pick_id)
+                              : false
+                          }
+                          onToggleLock={onToggleLockPick}
                         />
                         <ProjCell
                           value={row.scenario.reb}
                           baseValue={row.base.reb}
                           delta={row.deltas.reb}
+                          marketLine={row.market_lines?.reb}
+                          isLocked={
+                            row.market_lines?.reb
+                              ? lockedPickIds.includes(row.market_lines.reb.pick_id)
+                              : false
+                          }
+                          onToggleLock={onToggleLockPick}
                         />
                         <ProjCell
                           value={row.scenario.ast}
                           baseValue={row.base.ast}
                           delta={row.deltas.ast}
+                          marketLine={row.market_lines?.ast}
+                          isLocked={
+                            row.market_lines?.ast
+                              ? lockedPickIds.includes(row.market_lines.ast.pick_id)
+                              : false
+                          }
+                          onToggleLock={onToggleLockPick}
                         />
                         <ProjCell
                           value={row.scenario.pra}
                           baseValue={row.base.pra}
                           delta={row.deltas.pra}
                           bold
+                          marketLine={row.market_lines?.pra}
+                          isLocked={
+                            row.market_lines?.pra
+                              ? lockedPickIds.includes(row.market_lines.pra.pick_id)
+                              : false
+                          }
+                          onToggleLock={onToggleLockPick}
                         />
                       </>
                     ) : (
-                      (statView === "extras" ? EXTRAS_COLS : ALL_COLS).map((col) => (
-                        <ProjCell
-                          key={col.key}
-                          value={row.scenario![col.key]}
-                          baseValue={row.base![col.key]}
-                          delta={row.deltas![col.key]}
-                          bold={col.bold}
-                        />
-                      ))
+                      (statView === "extras" ? EXTRAS_COLS : ALL_COLS).map((col) => {
+                        const ml = row.market_lines?.[col.key];
+                        return (
+                          <ProjCell
+                            key={col.key}
+                            value={row.scenario![col.key]}
+                            baseValue={row.base![col.key]}
+                            delta={row.deltas![col.key]}
+                            bold={col.bold}
+                            marketLine={ml}
+                            isLocked={ml ? lockedPickIds.includes(ml.pick_id) : false}
+                            onToggleLock={onToggleLockPick}
+                          />
+                        );
+                      })
                     )}
                   </tr>
 

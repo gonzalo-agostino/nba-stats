@@ -64,6 +64,34 @@ class TeamSimulationRequest(BaseModel):
     limit: int = Field(default=10, ge=1, le=15)
 
 
+class PlayerMarketLine(BaseModel):
+    pick_id: str
+    stat: str
+    bookmaker: str
+    line: float
+    over_odds: float | None = None
+    under_odds: float | None = None
+    odds_decimal: float
+    side: str
+    base_projected: float
+    projected: float
+    base_edge: float
+    edge: float
+    edge_delta: float
+    is_unlocked: bool = False
+
+
+class PositionDvpRank(BaseModel):
+    pos_group: str
+    pts_allowed: float
+    pts_rank: int
+    reb_allowed: float
+    reb_rank: int
+    ast_allowed: float
+    ast_rank: int
+    grade: str = "NEUTRAL"
+
+
 class TeamBoxscoreRow(BaseModel):
     player_id: int
     player_name: str
@@ -72,11 +100,16 @@ class TeamBoxscoreRow(BaseModel):
     is_out: bool
     injury_status: str | None = None
     injury_note: str | None = None
+    min_trend_5_20: float | None = None
+    min_std_10: float | None = None
+    is_returning: bool = False
+    usg_pct_10: float | None = None
     base: StatProjection | None = None
     scenario: StatProjection | None = None
     deltas: StatProjection | None = None
     top_drivers: list[ShapDriver] = Field(default_factory=list)
     wowy: WowyContext | None = None
+    market_lines: dict[str, PlayerMarketLine] = Field(default_factory=dict)
 
 
 class TeamSimulationResponse(BaseModel):
@@ -87,12 +120,14 @@ class TeamSimulationResponse(BaseModel):
     is_home: bool
     is_back_to_back: bool
     opponent_defense: OpponentDefenseContext | None = None
+    opp_dvp_by_pos: dict[str, PositionDvpRank] = Field(default_factory=dict)
     rows: list[TeamBoxscoreRow] = Field(default_factory=list)
 
 
 class GameSimulationRequest(BaseModel):
     away_team_id: int
     home_team_id: int
+    game_date: str | None = None
     away_out_player_ids: list[int] | None = None
     home_out_player_ids: list[int] | None = None
     auto_apply_injuries: bool = False
@@ -114,10 +149,48 @@ class GamePaceSummary(BaseModel):
     home_def_rank: int | None = None
 
 
+class GameOddsSummary(BaseModel):
+    bookmaker: str | None = None
+    spread_away: float | None = None
+    spread_home: float | None = None
+    total_points: float | None = None
+    implied_away_pts: float | None = None
+    implied_home_pts: float | None = None
+    blowout_risk: bool = False
+    game_script_label: str | None = None
+    game_script_tone: str | None = None
+
+
+class GameEdgeOpportunity(BaseModel):
+    pick_id: str
+    player_id: int
+    player_name: str
+    team_abbreviation: str
+    opponent_abbreviation: str
+    pos_group: str
+    injury_status: str | None = None
+    stat: str
+    bookmaker: str
+    line: float
+    side: str
+    odds_decimal: float
+    base_projected: float
+    projected: float
+    base_edge: float
+    edge: float
+    edge_delta: float
+    is_unlocked: bool = False
+
+
 class GameSimulationResponse(BaseModel):
     away: TeamSimulationResponse
     home: TeamSimulationResponse
     pace_summary: GamePaceSummary
+    game_date: str | None = None
+    has_market_lines: bool = False
+    game_odds: GameOddsSummary | None = None
+    unlocked_edges: list[GameEdgeOpportunity] = Field(default_factory=list)
+    top_game_edges: list[GameEdgeOpportunity] = Field(default_factory=list)
     away_out_player_ids: list[int] = Field(default_factory=list)
     home_out_player_ids: list[int] = Field(default_factory=list)
     injuries_updated_at: str | None = None
@@ -200,6 +273,7 @@ class PlayerProfileResponse(BaseModel):
 
 class ParlayBuildRequest(BaseModel):
     game_date: str | None = None
+    game_id: str | None = None
     target_odds: float = Field(default=3.5, ge=1.2, le=100.0)
     locked_pick_ids: list[str] = Field(default_factory=list)
     excluded_pick_ids: list[str] = Field(default_factory=list)

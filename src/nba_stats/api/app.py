@@ -21,7 +21,13 @@ from nba_stats.agent.chat import run_copilot_chat
 from nba_stats.agent.graph import build_prediction_graph, run_agent_query
 from nba_stats.agent.nodes import AgentNodes
 from nba_stats.api.injuries import InjuryService, normalize_name
-from nba_stats.api.odds import DEFAULT_MARKETS, FULL_MARKETS, SAVER_MARKETS, OddsService
+from nba_stats.api.odds import (
+    DEFAULT_MARKETS,
+    DEFAULT_MIN_EDGE_BY_STAT,
+    FULL_MARKETS,
+    SAVER_MARKETS,
+    OddsService,
+)
 from nba_stats.api.parlay import ParlayService, build_parlay_recommendations
 from nba_stats.api.schemas import (
     AskRequest,
@@ -29,11 +35,14 @@ from nba_stats.api.schemas import (
     ChatRequest,
     ChatResponse,
     ExplainResponse,
+    GameEdgeOpportunity,
+    GameOddsSummary,
     GamePaceSummary,
     GameSimulationRequest,
     GameSimulationResponse,
     ParlayBuildRequest,
     PlayerGameLogItem,
+    PlayerMarketLine,
     PlayerProfileResponse,
     PlayerSearchItem,
     PlayerSplitsSummary,
@@ -755,15 +764,184 @@ def create_app(
         except FileNotFoundError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
 
+        # Resolve reference date and attach cached real market lines & Vegas game odds (0 API credits)
+        try:
+            ref_date = (
+                date.fromisoformat(request.game_date.strip()[:10])
+                if request.game_date and request.game_date.strip()
+                else _now_nba_et().date()
+            )
+        except ValueError:
+            ref_date = _now_nba_et().date()
+        ref_date_iso = ref_date.isoformat()
+
+        odds_svc: OddsService = state["odds_service"]
+        cached_lines = odds_svc.get_lines_for_date(ref_date)
+        lines_by_player: dict[str, list[dict[str, Any]]] = {}
+        for ln in cached_lines:
+            lines_by_player.setdefault(str(ln["player_name_norm"]), []).append(ln)
+
+        has_any_outs = bool(away_outs or home_outs)
+        top_roi_stats = {"pts", "ast", "ra", "pr", "reb"}
+        unlocked_edges: list[GameEdgeOpportunity] = []
+        top_game_edges: list[GameEdgeOpportunity] = []
+        matched_any_line = False
+
         for payload in (away_payload, home_payload):
+            team_abbr = str(payload["team_abbreviation"])
+            opp_abbr = str(payload["opponent_abbreviation"])
             for row in payload["rows"]:
-                rec = by_name.get(normalize_name(str(row["player_name"])))
+                p_name = str(row["player_name"])
+                p_norm = normalize_name(p_name)
+                rec = by_name.get(p_norm)
                 if rec:
                     row["injury_status"] = rec["status"]
                     row["injury_note"] = rec["comment"]
 
+                row["market_lines"] = {}
+                if row["is_out"] or row["scenario"] is None or row["base"] is None:
+                    continue
+
+                p_lines = lines_by_player.get(p_norm)
+                if not p_lines:
+                    continue
+
+                scen = row["scenario"]
+                base = row["base"]
+                pid = int(row["player_id"])
+                pos_grp = str(row.get("pos_group") or "UNK")
+                inj_st = row.get("injury_status")
+
+                for ln in p_lines:
+                    stat = str(ln["stat"])
+                    if not hasattr(scen, stat) or not hasattr(base, stat):
+                        continue
+                    matched_any_line = True
+                    line_val = float(ln["line"])
+                    base_proj = round(float(getattr(base, stat)), 2)
+                    scen_proj = round(float(getattr(scen, stat)), 2)
+                    base_edge = round(base_proj - line_val, 2)
+                    edge = round(scen_proj - line_val, 2)
+                    edge_delta = round(edge - base_edge, 2)
+                    side = "OVER" if edge >= 0 else "UNDER"
+                    raw_odds = ln["over_odds"] if side == "OVER" else ln["under_odds"]
+                    odds_dec = round(float(raw_odds), 2) if raw_odds and float(raw_odds) > 1.01 else 1.87
+                    pick_id = f"{ref_date_iso}_{pid}_{stat}"
+
+                    stat_thr = max(0.8, 0.8 * DEFAULT_MIN_EDGE_BY_STAT.get(stat, 1.5))
+                    is_unlocked = bool(
+                        has_any_outs
+                        and (
+                            (side == "OVER" and edge >= stat_thr and edge_delta >= 0.7)
+                            or (side == "UNDER" and edge <= -stat_thr and edge_delta <= -0.7)
+                        )
+                    )
+
+                    ml_line = PlayerMarketLine(
+                        pick_id=pick_id,
+                        stat=stat,
+                        bookmaker=str(ln["bookmaker"]),
+                        line=line_val,
+                        over_odds=ln["over_odds"],
+                        under_odds=ln["under_odds"],
+                        odds_decimal=odds_dec,
+                        side=side,
+                        base_projected=base_proj,
+                        projected=scen_proj,
+                        base_edge=base_edge,
+                        edge=edge,
+                        edge_delta=edge_delta,
+                        is_unlocked=is_unlocked,
+                    )
+                    row["market_lines"][stat] = ml_line
+
+                    opp_item = GameEdgeOpportunity(
+                        pick_id=pick_id,
+                        player_id=pid,
+                        player_name=p_name,
+                        team_abbreviation=team_abbr,
+                        opponent_abbreviation=opp_abbr,
+                        pos_group=pos_grp,
+                        injury_status=inj_st,
+                        stat=stat,
+                        bookmaker=str(ln["bookmaker"]),
+                        line=line_val,
+                        side=side,
+                        odds_decimal=odds_dec,
+                        base_projected=base_proj,
+                        projected=scen_proj,
+                        base_edge=base_edge,
+                        edge=edge,
+                        edge_delta=edge_delta,
+                        is_unlocked=is_unlocked,
+                    )
+                    if is_unlocked:
+                        unlocked_edges.append(opp_item)
+                    if abs(edge) >= max(0.7, 0.65 * DEFAULT_MIN_EDGE_BY_STAT.get(stat, 1.5)):
+                        top_game_edges.append(opp_item)
+
+        unlocked_edges.sort(
+            key=lambda x: (
+                abs(x.edge_delta) / max(0.5, DEFAULT_MIN_EDGE_BY_STAT.get(x.stat, 1.5)),
+                abs(x.edge),
+            ),
+            reverse=True,
+        )
+        top_game_edges.sort(
+            key=lambda x: (
+                1 if x.is_unlocked else 0,
+                1 if x.stat in top_roi_stats else 0,
+                abs(x.edge) / max(0.5, DEFAULT_MIN_EDGE_BY_STAT.get(x.stat, 1.5)),
+            ),
+            reverse=True,
+        )
+
         away_resp = TeamSimulationResponse.model_validate(away_payload)
         home_resp = TeamSimulationResponse.model_validate(home_payload)
+
+        # Cached Vegas Spread & Total (free ESPN feed already stored in game_odds)
+        game_odds_map = odds_svc.get_game_odds_for_date(ref_date)
+        ev_odds = game_odds_map.get(f"{away_resp.team_abbreviation}@{home_resp.team_abbreviation}")
+        game_odds_summary: GameOddsSummary | None = None
+        if ev_odds:
+            sp_home = ev_odds.get("spread_home")
+            sp_away = ev_odds.get("spread_away")
+            tot_pts = ev_odds.get("total_points")
+            imp_home: float | None = None
+            imp_away: float | None = None
+            if tot_pts is not None and sp_home is not None:
+                imp_home = round((float(tot_pts) - float(sp_home)) / 2.0, 1)
+                imp_away = round((float(tot_pts) + float(sp_home)) / 2.0, 1)
+            blowout = bool(sp_home is not None and abs(float(sp_home)) >= 11.5)
+            if blowout:
+                script_label = "Riesgo de paliza · cuidado OVERS titulares"
+                script_tone = "blowout"
+            elif (
+                tot_pts is not None
+                and float(tot_pts) >= 230.0
+                and sp_home is not None
+                and abs(float(sp_home)) <= 5.5
+            ):
+                script_label = "Tiroteo parejo · ideal OVERS / SGP"
+                script_tone = "over"
+            elif tot_pts is not None and float(tot_pts) <= 215.0:
+                script_label = "Ritmo bajo / defensivo · ideal UNDERS"
+                script_tone = "under"
+            else:
+                script_label = "Entorno equilibrado"
+                script_tone = "neutral"
+
+            game_odds_summary = GameOddsSummary(
+                bookmaker=ev_odds.get("bookmaker"),
+                spread_away=sp_away,
+                spread_home=sp_home,
+                total_points=tot_pts,
+                implied_away_pts=imp_away,
+                implied_home_pts=imp_home,
+                blowout_risk=blowout,
+                game_script_label=script_label,
+                game_script_tone=script_tone,
+            )
 
         # home_resp.opponent_defense describes AWAY team; away_resp.opponent_defense describes HOME team
         away_profile = home_resp.opponent_defense
@@ -794,6 +972,11 @@ def create_app(
             away=away_resp,
             home=home_resp,
             pace_summary=pace_summary,
+            game_date=ref_date_iso,
+            has_market_lines=matched_any_line,
+            game_odds=game_odds_summary,
+            unlocked_edges=unlocked_edges[:6],
+            top_game_edges=top_game_edges[:8],
             away_out_player_ids=away_outs,
             home_out_player_ids=home_outs,
             injuries_updated_at=inj_data.get("updated_at"),

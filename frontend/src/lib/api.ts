@@ -132,6 +132,34 @@ export interface TeamSimulationRequest {
   limit?: number;
 }
 
+export interface PlayerMarketLine {
+  pick_id: string;
+  stat: string;
+  bookmaker: string;
+  line: number;
+  over_odds: number | null;
+  under_odds: number | null;
+  odds_decimal: number;
+  side: "OVER" | "UNDER" | string;
+  base_projected: number;
+  projected: number;
+  base_edge: number;
+  edge: number;
+  edge_delta: number;
+  is_unlocked: boolean;
+}
+
+export interface PositionDvpRank {
+  pos_group: string;
+  pts_allowed: number;
+  pts_rank: number;
+  reb_allowed: number;
+  reb_rank: number;
+  ast_allowed: number;
+  ast_rank: number;
+  grade: "FAVORABLE" | "DIFICIL" | "NEUTRAL" | string;
+}
+
 export interface TeamBoxscoreRow {
   player_id: number;
   player_name: string;
@@ -140,11 +168,16 @@ export interface TeamBoxscoreRow {
   is_out: boolean;
   injury_status: "OUT" | "DTD" | null;
   injury_note: string | null;
+  min_trend_5_20?: number | null;
+  min_std_10?: number | null;
+  is_returning?: boolean;
+  usg_pct_10?: number | null;
   base: StatProjection | null;
   scenario: StatProjection | null;
   deltas: StatProjection | null;
   top_drivers: ShapDriver[];
   wowy: WowyContext | null;
+  market_lines?: Record<string, PlayerMarketLine>;
 }
 
 export interface TeamSimulationResponse {
@@ -155,12 +188,14 @@ export interface TeamSimulationResponse {
   is_home: boolean;
   is_back_to_back: boolean;
   opponent_defense: OpponentDefenseContext | null;
+  opp_dvp_by_pos?: Record<string, PositionDvpRank>;
   rows: TeamBoxscoreRow[];
 }
 
 export interface GameSimulationRequest {
   away_team_id: number;
   home_team_id: number;
+  game_date?: string | null;
   away_out_player_ids?: number[] | null;
   home_out_player_ids?: number[] | null;
   auto_apply_injuries?: boolean;
@@ -182,10 +217,48 @@ export interface GamePaceSummary {
   home_def_rank: number | null;
 }
 
+export interface GameOddsSummary {
+  bookmaker: string | null;
+  spread_away: number | null;
+  spread_home: number | null;
+  total_points: number | null;
+  implied_away_pts: number | null;
+  implied_home_pts: number | null;
+  blowout_risk: boolean;
+  game_script_label?: string | null;
+  game_script_tone?: "over" | "under" | "blowout" | "neutral" | string | null;
+}
+
+export interface GameEdgeOpportunity {
+  pick_id: string;
+  player_id: number;
+  player_name: string;
+  team_abbreviation: string;
+  opponent_abbreviation: string;
+  pos_group: string;
+  injury_status: string | null;
+  stat: string;
+  bookmaker: string;
+  line: number;
+  side: "OVER" | "UNDER" | string;
+  odds_decimal: number;
+  base_projected: number;
+  projected: number;
+  base_edge: number;
+  edge: number;
+  edge_delta: number;
+  is_unlocked: boolean;
+}
+
 export interface GameSimulationResponse {
   away: TeamSimulationResponse;
   home: TeamSimulationResponse;
   pace_summary: GamePaceSummary;
+  game_date?: string | null;
+  has_market_lines?: boolean;
+  game_odds?: GameOddsSummary | null;
+  unlocked_edges?: GameEdgeOpportunity[];
+  top_game_edges?: GameEdgeOpportunity[];
   away_out_player_ids: number[];
   home_out_player_ids: number[];
   injuries_updated_at: string | null;
@@ -665,6 +738,7 @@ export interface ParlaySuggestion {
 
 export interface ParlayBuildRequest {
   game_date?: string;
+  game_id?: string | null;
   target_odds: number;
   locked_pick_ids: string[];
   excluded_pick_ids?: string[];

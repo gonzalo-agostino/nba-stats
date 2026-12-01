@@ -24,7 +24,9 @@ import { cn, formatSigned } from "@/lib/utils";
 
 interface ParlayBuilderModalProps {
   gameDate?: string;
-  boardItems: PropBoardItem[];
+  gameId?: string | null;
+  gameLabel?: string | null;
+  boardItems?: PropBoardItem[];
   lockedPickIds: string[];
   onToggleLock: (pickId: string) => void;
   onClearLocks: () => void;
@@ -47,7 +49,8 @@ function formatStatLabel(stat: string): string {
 
 export function ParlayBuilderModal({
   gameDate,
-  boardItems,
+  gameId,
+  gameLabel,
   lockedPickIds,
   onToggleLock,
   onClearLocks,
@@ -56,6 +59,7 @@ export function ParlayBuilderModal({
   const [targetOdds, setTargetOdds] = useState<number>(4.0);
   const [targetInput, setTargetInput] = useState<string>("4.0");
   const [maxLegs, setMaxLegs] = useState<number>(4);
+  const [sgpOnly, setSgpOnly] = useState<boolean>(Boolean(gameId));
   const [topRoiOnly, setTopRoiOnly] = useState<boolean>(false);
   const [requireMlAgrees, setRequireMlAgrees] = useState<boolean>(true);
   const [excludeBlowout, setExcludeBlowout] = useState<boolean>(true);
@@ -91,6 +95,7 @@ export function ParlayBuilderModal({
     try {
       const resp = await buildParlay({
         game_date: gameDate,
+        game_id: sgpOnly && gameId ? gameId : null,
         target_odds: parsedTarget,
         locked_pick_ids: lockedPickIds,
         excluded_pick_ids: customExcluded ?? excludedIds,
@@ -101,7 +106,7 @@ export function ParlayBuilderModal({
         exclude_blowout: excludeBlowout,
         exclude_dtd: excludeDtd,
         one_per_player: onePerPlayer,
-        one_per_game: onePerGame,
+        one_per_game: sgpOnly ? false : onePerGame,
         max_results: 3,
       });
       setResult(resp);
@@ -121,6 +126,8 @@ export function ParlayBuilderModal({
     lockedPickIds.join(","),
     targetOdds,
     maxLegs,
+    sgpOnly,
+    gameId,
     topRoiOnly,
     requireMlAgrees,
     excludeBlowout,
@@ -132,10 +139,6 @@ export function ParlayBuilderModal({
   const activeParlay: ParlaySuggestion | null = result?.parlays?.[activeIdx] ?? null;
   const stakeNum = Number.parseFloat(stakeAmount) || 0;
   const payout = activeParlay ? Math.round(stakeNum * activeParlay.combined_odds) : 0;
-
-  const lockedItems = lockedPickIds
-    .map((id) => boardItems.find((i) => i.id === id))
-    .filter((i): i is PropBoardItem => Boolean(i));
 
   function handleRerollLeg(pickId: string) {
     const nextExcluded = [...excludedIds, pickId];
@@ -293,6 +296,20 @@ export function ParlayBuilderModal({
 
             {/* Quality & Diversification Toggles */}
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
+              {gameId ? (
+                <button
+                  type="button"
+                  onClick={() => setSgpOnly((v) => !v)}
+                  className={cn(
+                    "rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors cursor-pointer",
+                    sgpOnly
+                      ? "border-emerald-500/60 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                      : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                  )}
+                >
+                  Solo {gameLabel ?? "este partido"} (SGP)
+                </button>
+              ) : null}
               {(
                 [
                   {
@@ -356,11 +373,11 @@ export function ParlayBuilderModal({
             </div>
 
             {/* Locked picks summary */}
-            {lockedItems.length > 0 ? (
+            {lockedPickIds.length > 0 ? (
               <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2 text-[11px]">
                 <span className="inline-flex items-center gap-1 font-medium text-amber-600 dark:text-amber-400">
                   <Lock className="h-3 w-3" />
-                  {lockedItems.length} {lockedItems.length === 1 ? "pick fijado" : "picks fijados"} por vos
+                  {lockedPickIds.length} {lockedPickIds.length === 1 ? "pick fijado" : "picks fijados"} por vos
                 </span>
                 <button
                   type="button"

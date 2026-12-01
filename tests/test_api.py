@@ -177,12 +177,42 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     assert by_id[102]["scenario"]["pra"] > 0
     assert len(by_id[102]["top_drivers"]) == 3
 
-    # Full Game Simulation with automatic injury pre-loading (Jokic auto-marked OUT!)
+    # Full Game Simulation with automatic injury pre-loading + cached market lines & Vegas game odds
+    from datetime import UTC, date as _date, datetime as _dt
+    import duckdb as _duckdb
+
+    today_iso = _date.today().isoformat()
+    now_ts = _dt.now(UTC).replace(tzinfo=None)
+    with _duckdb.connect(str(settings.duckdb_path)) as con:
+        from nba_stats.data.schema import init_schema
+
+        init_schema(con)
+        con.execute(
+            """
+            INSERT OR REPLACE INTO prop_lines (
+                game_date, event_id, home_team, away_team, bookmaker,
+                player_name, player_name_norm, stat, line, over_odds, under_odds, fetched_at
+            ) VALUES (?, 'ev_1', 'Los Angeles Lakers', 'Denver Nuggets', 'fanduel',
+                      'Jamal Murray', 'jamal murray', 'pts', 12.5, 1.91, 1.87, ?)
+            """,
+            [_date.today(), now_ts],
+        )
+        con.execute(
+            """
+            INSERT OR REPLACE INTO game_odds (
+                game_date, event_id, home_team, away_team, bookmaker,
+                spread_home, spread_away, total_points, fetched_at
+            ) VALUES (?, 'DEN@LAL', 'LAL', 'DEN', 'ESPN', -3.5, 3.5, 228.5, ?)
+            """,
+            [_date.today(), now_ts],
+        )
+
     game_sim = client.post(
         "/api/v1/simulate-game",
         json={
             "away_team_id": 1,
             "home_team_id": 2,
+            "game_date": today_iso,
             "auto_apply_injuries": True,
             "away_b2b": False,
             "home_b2b": False,
@@ -192,9 +222,20 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     gs = game_sim.json()
     assert gs["away_out_player_ids"] == [101]
     assert gs["pace_summary"]["expected_pace"] > 0
+    assert gs["has_market_lines"] is True
+    assert gs["game_odds"]["total_points"] == 228.5
+    assert gs["game_odds"]["implied_home_pts"] == 116.0
+    assert gs["game_odds"]["implied_away_pts"] == 112.5
+    assert gs["game_odds"]["game_script_label"] is not None
+    assert isinstance(gs["away"]["opp_dvp_by_pos"], dict)
     away_by_id = {r["player_id"]: r for r in gs["away"]["rows"]}
     assert away_by_id[101]["is_out"] is True
     assert away_by_id[101]["injury_status"] == "OUT"
+    assert away_by_id[102]["min_std_10"] is not None
+    assert away_by_id[102]["min_trend_5_20"] is not None
+    assert "pts" in away_by_id[102]["market_lines"]
+    assert away_by_id[102]["market_lines"]["pts"]["line"] == 12.5
+    assert len(gs["top_game_edges"]) >= 1
 
     # Player profile (splits + recent game logs)
     prof_resp = client.get("/api/v1/players/102/profile")

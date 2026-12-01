@@ -90,6 +90,7 @@ class WhatIfSimulator:
         ] = {}
         self._wowy_cache: dict[tuple[int, int, int], tuple[dict[str, float], WowyContext | None]] = {}
         self._base_proj_cache: dict[tuple[int, int | None, bool, int], dict[int, StatProjection]] = {}
+        self._dvp_ranks_cache: dict[int, dict[str, dict[str, Any]]] | None = None
 
     def clear_caches(self) -> None:
         """Invalidate all in-memory feature/roster/projection caches (e.g. after data sync)."""
@@ -100,6 +101,7 @@ class WhatIfSimulator:
         self._matchup_cache.clear()
         self._wowy_cache.clear()
         self._base_proj_cache.clear()
+        self._dvp_ranks_cache = None
 
     def _connect(self) -> duckdb.DuckDBPyConnection:
         return duckdb.connect(str(self.duckdb_path))
@@ -956,6 +958,103 @@ class WhatIfSimulator:
         self._matchup_cache[key] = (feats, ctx)
         return feats, ctx.model_copy(deep=True)
 
+    def _get_team_dvp_ranks_cached(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        opp_team_id: int | None,
+    ) -> dict[str, dict[str, Any]]:
+        """Return league-wide Defense-vs-Position (G/F/C) ranks for opp_team_id (1=toughest, 30=softest)."""
+        if opp_team_id is None:
+            return {}
+        if self._dvp_ranks_cache is None:
+            rows = con.execute(
+                """
+                WITH recent_games AS (
+                    SELECT
+                        team_id AS opp_team_id,
+                        game_id,
+                        ROW_NUMBER() OVER (
+                            PARTITION BY team_id
+                            ORDER BY game_date DESC, game_id DESC
+                        ) AS rn
+                    FROM team_game_logs
+                ),
+                last10_games AS (
+                    SELECT opp_team_id, game_id
+                    FROM recent_games
+                    WHERE rn <= 10
+                ),
+                per_game_pos AS (
+                    SELECT
+                        p.opp_team_id,
+                        p.game_id,
+                        COALESCE(pl.pos_group, 'UNK') AS pos_group,
+                        SUM(COALESCE(p.pts, 0.0)) AS pos_pts,
+                        SUM(COALESCE(p.reb, 0.0)) AS pos_reb,
+                        SUM(COALESCE(p.ast, 0.0)) AS pos_ast
+                    FROM player_game_logs p
+                    JOIN last10_games lg
+                      ON p.opp_team_id = lg.opp_team_id AND p.game_id = lg.game_id
+                    LEFT JOIN players pl ON p.player_id = pl.player_id
+                    WHERE COALESCE(pl.pos_group, 'UNK') IN ('G', 'F', 'C')
+                    GROUP BY p.opp_team_id, p.game_id, COALESCE(pl.pos_group, 'UNK')
+                ),
+                team_pos_avg AS (
+                    SELECT
+                        opp_team_id,
+                        pos_group,
+                        AVG(pos_pts) AS avg_pts,
+                        AVG(pos_reb) AS avg_reb,
+                        AVG(pos_ast) AS avg_ast
+                    FROM per_game_pos
+                    GROUP BY opp_team_id, pos_group
+                ),
+                ranked AS (
+                    SELECT
+                        opp_team_id,
+                        pos_group,
+                        avg_pts,
+                        avg_reb,
+                        avg_ast,
+                        RANK() OVER (PARTITION BY pos_group ORDER BY avg_pts ASC) AS pts_rank,
+                        RANK() OVER (PARTITION BY pos_group ORDER BY avg_reb ASC) AS reb_rank,
+                        RANK() OVER (PARTITION BY pos_group ORDER BY avg_ast ASC) AS ast_rank,
+                        COUNT(*) OVER (PARTITION BY pos_group) AS team_cnt
+                    FROM team_pos_avg
+                )
+                SELECT
+                    opp_team_id, pos_group, avg_pts, pts_rank, avg_reb, reb_rank, avg_ast, ast_rank, team_cnt
+                FROM ranked
+                """
+            ).fetchall()
+
+            cache: dict[int, dict[str, dict[str, Any]]] = {}
+            for tid, pg, pts_v, pts_r, reb_v, reb_r, ast_v, ast_r, t_cnt in rows:
+                t_int = int(tid)
+                pr = int(pts_r)
+                total = max(1, int(t_cnt))
+                if total >= 10:
+                    grade = (
+                        "FAVORABLE"
+                        if pr >= round(0.73 * total)
+                        else ("DIFICIL" if pr <= round(0.30 * total) else "NEUTRAL")
+                    )
+                else:
+                    grade = "NEUTRAL"
+                cache.setdefault(t_int, {})[str(pg)] = {
+                    "pos_group": str(pg),
+                    "pts_allowed": round(float(pts_v or 0.0), 1),
+                    "pts_rank": pr,
+                    "reb_allowed": round(float(reb_v or 0.0), 1),
+                    "reb_rank": int(reb_r),
+                    "ast_allowed": round(float(ast_v or 0.0), 1),
+                    "ast_rank": int(ast_r),
+                    "grade": grade,
+                }
+            self._dvp_ranks_cache = cache
+
+        return self._dvp_ranks_cache.get(int(opp_team_id), {})
+
     def _get_out_profile_by_id(
         self,
         con: duckdb.DuckDBPyConnection,
@@ -1530,8 +1629,10 @@ class WhatIfSimulator:
                     scenario_row["is_returning_from_absence"] = 0.0
                     scenario_row["games_in_last_7_days"] = 4.0
 
-                active_meta.append((pid, pname, pgroup, ewma_min, wowy_ctx))
+                active_meta.append((pid, pname, pgroup, ewma_min, wowy_ctx, player_feats))
                 scenario_rows.append(scenario_row)
+
+            opp_dvp_by_pos = self._get_team_dvp_ranks_cached(con, opponent_team_id)
 
         # Vectorized batch inference (both Base and Scenario apply the same team minutes budget!)
         if cached_team_base is None:
@@ -1553,7 +1654,7 @@ class WhatIfSimulator:
         )
 
         active_entries: dict[int, dict[str, Any]] = {}
-        for idx, (pid, pname, pgroup, ewma_min, wowy_ctx) in enumerate(active_meta):
+        for idx, (pid, pname, pgroup, ewma_min, wowy_ctx, pfeats) in enumerate(active_meta):
             base_proj = cached_team_base[pid]
             scen_proj = scen_projs[idx]
             deltas = StatProjection(
@@ -1562,12 +1663,17 @@ class WhatIfSimulator:
                     for k in ALL_STAT_KEYS
                 }
             )
+            usg_val = pfeats.get("usg_pct_avg_10")
             active_entries[pid] = {
                 "player_id": pid,
                 "player_name": pname,
                 "pos_group": pgroup,
                 "ewma_min": ewma_min,
                 "is_out": False,
+                "min_trend_5_20": round(float(pfeats.get("min_trend_5_20", 0.0)), 1),
+                "min_std_10": round(float(pfeats.get("min_std_10", 0.0)), 1),
+                "is_returning": bool(float(pfeats.get("is_returning_from_absence", 0.0)) >= 1.0),
+                "usg_pct_10": round(float(usg_val) * 100.0, 1) if usg_val is not None and not pd.isna(usg_val) else None,
                 "base": base_proj,
                 "scenario": scen_proj,
                 "deltas": deltas,
@@ -1589,5 +1695,6 @@ class WhatIfSimulator:
             "is_home": is_home,
             "is_back_to_back": is_back_to_back,
             "opponent_defense": team_opp_defense,
+            "opp_dvp_by_pos": opp_dvp_by_pos,
             "rows": result_rows,
         }

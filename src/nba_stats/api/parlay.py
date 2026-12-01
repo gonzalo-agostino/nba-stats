@@ -175,6 +175,8 @@ def build_parlay_recommendations(
             item_id = str(item["id"])
             if item_id in seen_locked_ids or item_id in excluded_set:
                 continue
+            if request.game_id and str(item.get("game_id") or "") != str(request.game_id):
+                continue
             if allowed_stats and str(item["stat"]).lower() not in allowed_stats:
                 continue
             if request.one_per_player and int(item["player_id"]) in locked_players:

@@ -91,6 +91,10 @@ interface PropsBoardViewProps {
   isActive?: boolean;
   syncVersion?: number;
   onDateChange?: (isoDate: string) => void;
+  lockedPickIds?: string[];
+  onToggleLockPick?: (pickId: string) => void;
+  onClearLocks?: () => void;
+  onBoardItemsChange?: (items: PropBoardItem[]) => void;
 }
 
 export function PropsBoardView({
@@ -98,15 +102,33 @@ export function PropsBoardView({
   isActive = true,
   syncVersion = 0,
   onDateChange,
+  lockedPickIds: controlledLockedIds,
+  onToggleLockPick,
+  onClearLocks,
+  onBoardItemsChange,
 }: PropsBoardViewProps) {
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
-  const [lockedPickIds, setLockedPickIds] = useState<string[]>([]);
+  const [localLockedPickIds, setLocalLockedPickIds] = useState<string[]>([]);
   const [parlayOpen, setParlayOpen] = useState(false);
 
+  const lockedPickIds = controlledLockedIds ?? localLockedPickIds;
+
   function toggleLockPick(pickId: string) {
-    setLockedPickIds((prev) =>
-      prev.includes(pickId) ? prev.filter((id) => id !== pickId) : [...prev, pickId]
-    );
+    if (onToggleLockPick) {
+      onToggleLockPick(pickId);
+    } else {
+      setLocalLockedPickIds((prev) =>
+        prev.includes(pickId) ? prev.filter((id) => id !== pickId) : [...prev, pickId]
+      );
+    }
+  }
+
+  function clearAllLocks() {
+    if (onClearLocks) {
+      onClearLocks();
+    } else {
+      setLocalLockedPickIds([]);
+    }
   }
   const initialCached = readCachedBoard(activeDate);
   const [board, setBoard] = useState<PropBoardResponse | null>(initialCached);
@@ -149,6 +171,7 @@ export function PropsBoardView({
       const res = await fetchPropBoard(targetDate);
       lastLoadedDateRef.current = res.game_date;
       setBoard(res);
+      onBoardItemsChange?.(res.items);
       writeCachedBoard(res);
       if (res.items.length > 0) {
         setSelectedId((prev) =>
@@ -1061,7 +1084,7 @@ export function PropsBoardView({
           boardItems={allItems}
           lockedPickIds={lockedPickIds}
           onToggleLock={toggleLockPick}
-          onClearLocks={() => setLockedPickIds([])}
+          onClearLocks={clearAllLocks}
           onClose={() => setParlayOpen(false)}
         />
       ) : null}

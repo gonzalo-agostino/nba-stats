@@ -1,20 +1,26 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import {
+  AlertTriangle,
   BarChart3,
+  Check,
   ChevronLeft,
   ChevronRight,
   CornerDownLeft,
   Download,
+  Layers,
   LayoutGrid,
   Loader2,
   MessageSquare,
   Moon,
+  Plus,
   RefreshCw,
   Search,
   Sparkles,
   Sun,
+  TrendingUp,
   Trophy,
   X,
+  Zap,
 } from "lucide-react";
 import {
   askAgent,
@@ -29,6 +35,7 @@ import {
   type ExplainResponse,
   type GameSimulationResponse,
   type PlayerSearchItem,
+  type PropBoardItem,
   type SlateGameItem,
   type TeamBoxscoreRow,
   type TeamItem,
@@ -36,12 +43,13 @@ import {
 } from "@/lib/api";
 import { AiAnalysisBlock } from "@/components/AiAnalysisBlock";
 import { ChatCopilot } from "@/components/ChatCopilot";
+import { ParlayBuilderModal } from "@/components/ParlayBuilderModal";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { PerformanceView } from "@/components/PerformanceView";
 import { PlayerDetailModal } from "@/components/PlayerDetailModal";
 import { PropsBoardView } from "@/components/PropsBoardView";
 import { TeamBoxscoreTable, type StatViewMode } from "@/components/TeamBoxscoreTable";
-import { cn } from "@/lib/utils";
+import { cn, formatSigned } from "@/lib/utils";
 
 function shiftIsoDate(isoDate: string, deltaDays: number): string {
   const base = isoDate ? new Date(`${isoDate}T12:00:00`) : new Date();
@@ -91,6 +99,17 @@ export function App() {
   const [gameData, setGameData] = useState<GameSimulationResponse | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  // Shared Boleto (locked picks across Props & Boxscore) + Boxscore SGP Parlay Modal
+  const [lockedPickIds, setLockedPickIds] = useState<string[]>([]);
+  const [boardItems, setBoardItems] = useState<PropBoardItem[]>([]);
+  const [boxscoreParlayOpen, setBoxscoreParlayOpen] = useState(false);
+
+  function toggleLockPick(pickId: string) {
+    setLockedPickIds((prev) =>
+      prev.includes(pickId) ? prev.filter((id) => id !== pickId) : [...prev, pickId]
+    );
+  }
 
   // Per-row expandable details, stat view, player detail modal & fast AI
   const [statView, setStatView] = useState<StatViewMode>("main");
@@ -274,6 +293,7 @@ export function App() {
       void simulateGame({
         away_team_id: awayTeamId,
         home_team_id: homeTeamId,
+        game_date: slateDate || undefined,
         away_out_player_ids: awayOutIds,
         home_out_player_ids: homeOutIds,
         auto_apply_injuries: autoApplyInjuries,
@@ -303,7 +323,7 @@ export function App() {
       window.clearTimeout(timer);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [awayTeamId, homeTeamId, awayOutIds, homeOutIds, autoApplyInjuries, awayB2B, homeB2B]);
+  }, [awayTeamId, homeTeamId, slateDate, awayOutIds, homeOutIds, autoApplyInjuries, awayB2B, homeB2B, syncVersion]);
 
   function handleSelectPlayerFromSearch(player: PlayerSearchItem) {
     setDropdownOpen(false);
@@ -736,6 +756,10 @@ export function App() {
             isActive={activeTab === "props"}
             syncVersion={syncVersion}
             onDateChange={(d) => void loadSlateForDate(d)}
+            lockedPickIds={lockedPickIds}
+            onToggleLockPick={toggleLockPick}
+            onClearLocks={() => setLockedPickIds([])}
+            onBoardItemsChange={setBoardItems}
           />
         </div>
 
@@ -888,16 +912,67 @@ export function App() {
                   "opacity-35 pointer-events-none select-none"
               )}
             >
-            {/* Ritmo y Defensa del partido */}
-            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-3">
-              <div className="mb-2 flex flex-wrap items-baseline gap-2">
-                <span className="text-xs text-[var(--text-muted)]">Ritmo del partido</span>
-                <span className="text-sm font-bold text-[var(--text-primary)]">
-                  {gameData.pace_summary.pace_label}
-                </span>
-                <span className="num text-xs text-[var(--text-secondary)]">
-                  {gameData.pace_summary.expected_pace.toFixed(1)} posesiones esperadas
-                </span>
+            {/* Ritmo, Defensa y Vegas del partido */}
+            <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-baseline gap-2">
+                  <span className="text-xs text-[var(--text-muted)]">Ritmo del partido</span>
+                  <span className="text-sm font-bold text-[var(--text-primary)]">
+                    {gameData.pace_summary.pace_label}
+                  </span>
+                  <span className="num text-xs text-[var(--text-secondary)]">
+                    {gameData.pace_summary.expected_pace.toFixed(1)} posesiones esperadas
+                  </span>
+                </div>
+
+                {gameData.game_odds ? (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] num">
+                    {gameData.game_odds.total_points !== null ? (
+                      <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[var(--text-secondary)]">
+                        Total <strong className="text-[var(--text-primary)]">{gameData.game_odds.total_points.toFixed(1)}</strong>
+                      </span>
+                    ) : null}
+                    {gameData.game_odds.spread_home !== null ? (
+                      <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[var(--text-secondary)]">
+                        Spread{" "}
+                        <strong className="text-[var(--text-primary)]">
+                          {gameData.home.team_abbreviation} {formatSigned(gameData.game_odds.spread_home, 1)}
+                        </strong>
+                      </span>
+                    ) : null}
+                    {gameData.game_odds.implied_away_pts !== null &&
+                    gameData.game_odds.implied_home_pts !== null ? (
+                      <span className="rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[var(--text-muted)]">
+                        Implícito {gameData.away.team_abbreviation} {gameData.game_odds.implied_away_pts.toFixed(1)} –{" "}
+                        {gameData.home.team_abbreviation} {gameData.game_odds.implied_home_pts.toFixed(1)}
+                      </span>
+                    ) : null}
+                    {gameData.game_odds.game_script_label ? (
+                      <span
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded px-2 py-0.5 font-sans font-semibold",
+                          gameData.game_odds.game_script_tone === "blowout"
+                            ? "bg-rose-500/15 text-rose-500"
+                            : gameData.game_odds.game_script_tone === "over"
+                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                            : gameData.game_odds.game_script_tone === "under"
+                            ? "bg-sky-500/15 text-sky-600 dark:text-sky-400"
+                            : "bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                        )}
+                      >
+                        {gameData.game_odds.game_script_tone === "blowout" ? (
+                          <AlertTriangle className="h-3 w-3" />
+                        ) : null}
+                        {gameData.game_odds.game_script_label}
+                      </span>
+                    ) : gameData.game_odds.blowout_risk ? (
+                      <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 font-sans font-semibold text-rose-500">
+                        <AlertTriangle className="h-3 w-3" />
+                        Riesgo de paliza
+                      </span>
+                    ) : null}
+                  </div>
+                ) : null}
               </div>
 
               <div className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
@@ -973,6 +1048,146 @@ export function App() {
               </div>
             </div>
 
+            {/* Edges en vivo vs Mercado Real & Desbloqueados por Bajas */}
+            {gameData.has_market_lines ? (
+              <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-3 space-y-2.5">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="inline-flex items-center gap-1.5 text-xs font-bold text-[var(--text-primary)]">
+                      <Zap className="h-3.5 w-3.5 text-amber-500" />
+                      {(gameData.unlocked_edges?.length ?? 0) > 0
+                        ? `Edges desbloqueados por bajas (${gameData.unlocked_edges!.length}) y Top del partido`
+                        : "Mejores Edges del partido vs. líneas reales"}
+                    </span>
+                    <span className="text-[11px] text-[var(--text-muted)]">
+                      Tildá cualquier DTD como OUT para ver qué líneas quedan desfasadas al instante.
+                    </span>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setBoxscoreParlayOpen(true)}
+                    className="inline-flex h-7 items-center gap-1.5 rounded-md bg-amber-500 px-2.5 text-[11px] font-bold text-slate-950 hover:opacity-90 cursor-pointer"
+                  >
+                    <Layers className="h-3.5 w-3.5" />
+                    <span>
+                      Combinada SGP{lockedPickIds.length > 0 ? ` (${lockedPickIds.length})` : ""}
+                    </span>
+                  </button>
+                </div>
+
+                {(gameData.top_game_edges?.length ?? 0) > 0 ? (
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-4">
+                    {(gameData.top_game_edges ?? []).slice(0, 8).map((opp) => {
+                      const isLocked = lockedPickIds.includes(opp.pick_id);
+                      const isOver = opp.side === "OVER";
+                      return (
+                        <div
+                          key={opp.pick_id}
+                          className={cn(
+                            "flex flex-col justify-between gap-1.5 rounded-md border px-2.5 py-2 text-xs transition-colors",
+                            opp.is_unlocked
+                              ? "border-emerald-500/45 bg-emerald-500/8"
+                              : "border-[var(--border-hairline)] bg-[var(--bg-subtle)]/70"
+                          )}
+                        >
+                          <div className="flex items-start justify-between gap-1.5">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <PlayerAvatar playerId={opp.player_id} name={opp.player_name} size="sm" />
+                              <div className="min-w-0">
+                                <div className="truncate font-semibold text-[var(--text-primary)]">
+                                  {opp.player_name}
+                                </div>
+                                <div className="num text-[10px] text-[var(--text-muted)]">
+                                  {opp.team_abbreviation} · {opp.pos_group} · @{opp.odds_decimal.toFixed(2)}
+                                </div>
+                              </div>
+                            </div>
+                            {opp.is_unlocked ? (
+                              <span
+                                title={`Salto por bajas: Edge ${formatSigned(opp.base_edge, 1)} → ${formatSigned(opp.edge, 1)}`}
+                                className="inline-flex shrink-0 items-center gap-0.5 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9px] font-bold text-emerald-600 dark:text-emerald-400"
+                              >
+                                <Zap className="h-2.5 w-2.5" />
+                                Baja
+                              </span>
+                            ) : null}
+                          </div>
+
+                          <div className="flex items-center justify-between gap-1.5 pt-0.5">
+                            <div className="num leading-tight">
+                              <span
+                                className={cn(
+                                  "text-[11px] font-bold",
+                                  isOver
+                                    ? "text-emerald-600 dark:text-emerald-400"
+                                    : "text-sky-600 dark:text-sky-400"
+                                )}
+                              >
+                                {isOver ? "OVER" : "UNDER"} {opp.line.toFixed(1)}{" "}
+                                {opp.stat.toUpperCase()}
+                              </span>
+                              <div className="text-[10px] text-[var(--text-muted)]">
+                                Proy <strong className="text-amber-500">{opp.projected.toFixed(1)}</strong> · Edge{" "}
+                                <strong className={isOver ? "text-emerald-500" : "text-sky-500"}>
+                                  {formatSigned(opp.edge, 1)}
+                                </strong>
+                                {Math.abs(opp.edge_delta) >= 0.4 ? (
+                                  <span className="ml-1 text-emerald-500">
+                                    ({formatSigned(opp.edge_delta, 1)})
+                                  </span>
+                                ) : null}
+                              </div>
+                            </div>
+
+                            <button
+                              type="button"
+                              onClick={() => toggleLockPick(opp.pick_id)}
+                              className={cn(
+                                "inline-flex h-6 shrink-0 items-center gap-0.5 rounded px-2 text-[10px] font-semibold transition-colors cursor-pointer",
+                                isLocked
+                                  ? "bg-amber-500 text-slate-950"
+                                  : "border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:border-amber-500 hover:text-[var(--text-primary)]"
+                              )}
+                            >
+                              {isLocked ? (
+                                <>
+                                  <Check className="h-3 w-3 stroke-[3]" /> En boleto
+                                </>
+                              ) : (
+                                <>
+                                  <Plus className="h-3 w-3" /> Boleto
+                                </>
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    Hay líneas cacheadas en las tablas de abajo, pero ninguna supera el umbral mínimo de Edge con el escenario actual.
+                  </p>
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-[var(--border-hairline)] bg-[var(--bg-panel)]/60 px-4 py-2.5 text-xs">
+                <span className="text-[var(--text-muted)]">
+                  Sin líneas de mercado cacheadas para {gameData.game_date ?? slateDate ?? "esta fecha"}. Capturá líneas en{" "}
+                  <strong className="text-[var(--text-primary)]">Props</strong> para ver Edges reales y desbloqueos por bajas directamente acá.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setActiveTab("props")}
+                  className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 text-[11px] font-semibold text-amber-600 dark:text-amber-400 hover:bg-amber-500/20 cursor-pointer"
+                >
+                  <TrendingUp className="h-3 w-3" />
+                  Ir a Props
+                </button>
+              </div>
+            )}
+
             {/* Stat Columns View Toggle */}
             <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-1">
               <span className="text-[11px] text-[var(--text-muted)]">
@@ -1025,6 +1240,8 @@ export function App() {
                 onOpenPlayer={(row) =>
                   setModalPlayer({ playerId: row.player_id, side: "away" })
                 }
+                lockedPickIds={lockedPickIds}
+                onToggleLockPick={toggleLockPick}
                 aiLoadingId={aiLoadingId}
                 aiByPlayer={aiByPlayer}
                 aiError={aiError}
@@ -1046,6 +1263,8 @@ export function App() {
                 onOpenPlayer={(row) =>
                   setModalPlayer({ playerId: row.player_id, side: "home" })
                 }
+                lockedPickIds={lockedPickIds}
+                onToggleLockPick={toggleLockPick}
                 aiLoadingId={aiLoadingId}
                 aiByPlayer={aiByPlayer}
                 aiError={aiError}
@@ -1101,6 +1320,24 @@ export function App() {
             );
           })()
         : null}
+
+      {/* Boxscore SGP / Combinada Modal */}
+      {boxscoreParlayOpen ? (
+        <ParlayBuilderModal
+          gameDate={gameData?.game_date ?? (slateDate || undefined)}
+          gameId={selectedGameId}
+          gameLabel={
+            awayTeamObj && homeTeamObj
+              ? `${awayTeamObj.abbreviation} @ ${homeTeamObj.abbreviation}`
+              : null
+          }
+          boardItems={boardItems}
+          lockedPickIds={lockedPickIds}
+          onToggleLock={toggleLockPick}
+          onClearLocks={() => setLockedPickIds([])}
+          onClose={() => setBoxscoreParlayOpen(false)}
+        />
+      ) : null}
 
       {/* Mobile Fixed Bottom Navigation Bar */}
       <nav
