@@ -148,16 +148,24 @@ def build_parlay_recommendations(
 
     max_legs = max(request.max_legs, len(locked_legs))
     min_legs = min(max(request.min_legs, len(locked_legs)), max_legs)
+    is_exact = bool(request.exact_legs and min_legs == max_legs)
 
-    # If locked picks already reach target_odds and satisfy min_legs, return them directly
-    if locked_legs and len(locked_legs) >= min_legs and locked_odds >= request.target_odds * 0.95:
+    # If locked picks already satisfy exact leg count, or reach target_odds in auto mode, return them directly
+    if locked_legs and (
+        (is_exact and len(locked_legs) == max_legs)
+        or (not is_exact and len(locked_legs) >= min_legs and locked_odds >= request.target_odds * 0.95)
+    ):
         single = _summarize_parlay(locked_legs, request.target_odds, "Tus picks fijados")
         return {
             "target_odds": request.target_odds,
             "locked_count": len(locked_legs),
             "candidates_evaluated": 0,
             "parlays": [single],
-            "note": "Tus picks fijados ya alcanzan la cuota objetivo.",
+            "note": (
+                f"Combinada armada con tus {len(locked_legs)} picks fijados."
+                if is_exact
+                else "Tus picks fijados ya alcanzan la cuota objetivo."
+            ),
         }
 
     # 2. Filter candidate pool for auto-completion
@@ -243,12 +251,12 @@ def build_parlay_recommendations(
                 best_fallback_dist = dist
                 best_fallback = (locked_legs + chosen, cur_odds, cur_prob)
 
-            if min_target <= cur_odds <= max_target:
+            if is_exact or (min_target <= cur_odds <= max_target):
                 found.append((locked_legs + chosen, cur_odds, cur_prob))
                 if len(found) >= 400:
                     return
 
-        if k >= slots_max or cur_odds > max_target or len(found) >= 400:
+        if k >= slots_max or (not is_exact and cur_odds > max_target) or len(found) >= 400:
             return
 
         for idx in range(start_idx, len(candidates)):
@@ -261,8 +269,8 @@ def build_parlay_recommendations(
                 continue
 
             next_odds = cur_odds * max(1.01, float(cand["odds_decimal"]))
-            # Prune if already way above max_target
-            if next_odds > max_target * 1.15:
+            # Prune if already way above max_target (only in target-odds auto mode)
+            if not is_exact and next_odds > max_target * 1.15:
                 continue
 
             if request.one_per_player:

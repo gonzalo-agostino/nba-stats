@@ -350,6 +350,7 @@ class ParlayBuildRequest(BaseModel):
     game_date: str | None = None
     game_id: str | None = None
     target_odds: float = Field(default=3.5, ge=1.2, le=100.0)
+    exact_legs: bool = False
     locked_pick_ids: list[str] = Field(default_factory=list)
     excluded_pick_ids: list[str] = Field(default_factory=list)
     min_legs: int = Field(default=2, ge=1, le=10)

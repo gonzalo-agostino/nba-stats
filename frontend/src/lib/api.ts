@@ -854,6 +854,7 @@ export interface ParlayBuildRequest {
   game_date?: string;
   game_id?: string | null;
   target_odds: number;
+  exact_legs?: boolean;
   locked_pick_ids: string[];
   excluded_pick_ids?: string[];
   min_legs?: number;

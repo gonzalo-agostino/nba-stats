@@ -1,13 +1,17 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   BookmarkCheck,
   Check,
+  ChevronDown,
+  ChevronUp,
   Copy,
   Layers,
   Loader2,
   Lock,
+  Plus,
   RefreshCw,
+  Search,
   Sparkles,
   Trash2,
   X,
@@ -51,6 +55,7 @@ export function ParlayBuilderModal({
   gameDate,
   gameId,
   gameLabel,
+  boardItems = [],
   lockedPickIds,
   onToggleLock,
   onClearLocks,
@@ -58,6 +63,8 @@ export function ParlayBuilderModal({
 }: ParlayBuilderModalProps) {
   const [targetOdds, setTargetOdds] = useState<number>(4.0);
   const [targetInput, setTargetInput] = useState<string>("4.0");
+  // null = Auto by target_odds; number (2..6) = Exact number of legs
+  const [exactLegs, setExactLegs] = useState<number | null>(gameId ? 3 : null);
   const [maxLegs, setMaxLegs] = useState<number>(4);
   const [sgpOnly, setSgpOnly] = useState<boolean>(Boolean(gameId));
   const [topRoiOnly, setTopRoiOnly] = useState<boolean>(false);
@@ -67,6 +74,8 @@ export function ParlayBuilderModal({
   const [onePerPlayer, setOnePerPlayer] = useState<boolean>(false);
   const [onePerGame, setOnePerGame] = useState<boolean>(false);
   const [excludedIds, setExcludedIds] = useState<string[]>([]);
+  const [pickerOpen, setPickerOpen] = useState<boolean>(false);
+  const [pickerQuery, setPickerQuery] = useState<string>("");
 
   const [loading, setLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
@@ -93,14 +102,17 @@ export function ParlayBuilderModal({
     const parsedTarget = Math.max(1.2, Math.min(100, Number.parseFloat(targetInput) || targetOdds));
     setTargetOdds(parsedTarget);
     try {
+      const effectiveMin = exactLegs !== null ? Math.max(exactLegs, lockedPickIds.length) : Math.max(2, lockedPickIds.length);
+      const effectiveMax = exactLegs !== null ? Math.max(exactLegs, lockedPickIds.length) : Math.max(maxLegs, lockedPickIds.length);
       const resp = await buildParlay({
         game_date: gameDate,
         game_id: sgpOnly && gameId ? gameId : null,
         target_odds: parsedTarget,
+        exact_legs: exactLegs !== null,
         locked_pick_ids: lockedPickIds,
         excluded_pick_ids: customExcluded ?? excludedIds,
-        min_legs: Math.max(2, lockedPickIds.length),
-        max_legs: Math.max(maxLegs, lockedPickIds.length),
+        min_legs: effectiveMin,
+        max_legs: effectiveMax,
         allowed_stats: topRoiOnly ? TOP_ROI_STATS : null,
         require_ml_agrees: requireMlAgrees,
         exclude_blowout: excludeBlowout,
@@ -125,6 +137,7 @@ export function ParlayBuilderModal({
   }, [
     lockedPickIds.join(","),
     targetOdds,
+    exactLegs,
     maxLegs,
     sgpOnly,
     gameId,
@@ -135,6 +148,26 @@ export function ParlayBuilderModal({
     onePerPlayer,
     onePerGame,
   ]);
+
+  const pickerCandidates = useMemo(() => {
+    const q = pickerQuery.trim().toLowerCase();
+    return boardItems
+      .filter((it) => {
+        if (sgpOnly && gameId && it.game_id !== gameId) return false;
+        if (q) {
+          const hay = `${it.player_name} ${it.stat} ${it.team_abbreviation}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort(
+        (a, b) =>
+          b.conviction_score - a.conviction_score ||
+          (b.ml_agrees ? 1 : 0) - (a.ml_agrees ? 1 : 0) ||
+          b.l10.pct - a.l10.pct
+      )
+      .slice(0, 30);
+  }, [boardItems, sgpOnly, gameId, pickerQuery]);
 
   const activeParlay: ParlaySuggestion | null = result?.parlays?.[activeIdx] ?? null;
   const stakeNum = Number.parseFloat(stakeAmount) || 0;
@@ -229,9 +262,47 @@ export function ParlayBuilderModal({
 
         {/* Scrollable Content */}
         <div className="flex-1 space-y-3.5 overflow-y-auto p-4">
-          {/* Target Odds & Legs Controls */}
+          {/* Exact Legs & Target Odds Controls */}
           <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-3 space-y-2.5">
+            {/* Row 1: Exact Number of Legs Selector */}
             <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
+                  Cantidad de patas:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setExactLegs(null)}
+                  className={cn(
+                    "h-7 rounded px-2 text-xs font-semibold cursor-pointer transition-colors",
+                    exactLegs === null
+                      ? "bg-amber-500 text-slate-950"
+                      : "border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
+                  )}
+                >
+                  Auto (cuota)
+                </button>
+                {[2, 3, 4, 5, 6].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => setExactLegs(n)}
+                    className={cn(
+                      "num h-7 rounded px-2.5 text-xs font-semibold cursor-pointer transition-colors",
+                      exactLegs === n
+                        ? "bg-amber-500 text-slate-950"
+                        : "border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    )}
+                  >
+                    {n} patas
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Row 2: Target Odds (only shown in Auto mode) */}
+            {exactLegs === null ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2">
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-[11px] font-semibold text-[var(--text-secondary)]">
                   Cuota objetivo:
@@ -293,6 +364,7 @@ export function ParlayBuilderModal({
                 </select>
               </div>
             </div>
+            ) : null}
 
             {/* Quality & Diversification Toggles */}
             <div className="flex flex-wrap items-center gap-1.5 pt-1">
@@ -568,20 +640,125 @@ export function ParlayBuilderModal({
                           <X className="h-3 w-3" />
                         </button>
                       ) : (
-                        <button
-                          type="button"
-                          onClick={() => handleRerollLeg(lg.pick_id)}
-                          title="Cambiar esta pata por otra opción"
-                          className="inline-flex h-7 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:border-amber-500 hover:text-[var(--text-primary)] cursor-pointer"
-                        >
-                          <RefreshCw className="h-3 w-3" />
-                          <span className="hidden sm:inline">Cambiar</span>
-                        </button>
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onToggleLock(lg.pick_id)}
+                            title="Fijar esta pata para que no cambie al editar"
+                            className="inline-flex h-7 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:border-amber-500 hover:text-amber-500 cursor-pointer"
+                          >
+                            <Lock className="h-3 w-3" />
+                            <span className="hidden sm:inline">Fijar</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleRerollLeg(lg.pick_id)}
+                            title="Cambiar esta pata por otra opción"
+                            className="inline-flex h-7 items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 text-[11px] font-medium text-[var(--text-secondary)] hover:border-amber-500 hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <RefreshCw className="h-3 w-3" />
+                            <span className="hidden sm:inline">Cambiar</span>
+                          </button>
+                        </>
                       )}
                     </div>
                   </div>
                 ))}
               </div>
+
+              {/* Inline Editable Pick Selector (add/remove legs manually) */}
+              {boardItems.length > 0 ? (
+                <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] overflow-hidden">
+                  <button
+                    type="button"
+                    onClick={() => setPickerOpen((o) => !o)}
+                    className="flex w-full items-center justify-between px-3 py-2 text-xs font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    <span className="inline-flex items-center gap-1.5">
+                      <Plus className="h-3.5 w-3.5 text-amber-500" />
+                      Elegir / editar picks {sgpOnly && gameLabel ? `de ${gameLabel}` : "del día"} ({pickerCandidates.length})
+                    </span>
+                    {pickerOpen ? (
+                      <ChevronUp className="h-4 w-4 text-[var(--text-muted)]" />
+                    ) : (
+                      <ChevronDown className="h-4 w-4 text-[var(--text-muted)]" />
+                    )}
+                  </button>
+
+                  {pickerOpen ? (
+                    <div className="border-t border-[var(--border-hairline)] p-2.5 space-y-2">
+                      <div className="flex items-center gap-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 h-8">
+                        <Search className="h-3.5 w-3.5 text-[var(--text-muted)]" />
+                        <input
+                          type="text"
+                          value={pickerQuery}
+                          onChange={(e) => setPickerQuery(e.target.value)}
+                          placeholder="Buscar jugador o stat (ej. Jokic, PTS, AST)..."
+                          className="w-full bg-transparent text-xs text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none"
+                        />
+                      </div>
+
+                      <div className="max-h-56 overflow-y-auto divide-y divide-[var(--border-hairline)] rounded border border-[var(--border-hairline)]">
+                        {pickerCandidates.map((it) => {
+                          const isLocked = lockedPickIds.includes(it.id);
+                          const isOver = it.recommended_side === "OVER";
+                          return (
+                            <div
+                              key={it.id}
+                              className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs hover:bg-[var(--bg-subtle)]"
+                            >
+                              <div className="flex items-center gap-2 min-w-0">
+                                <PlayerAvatar playerId={it.player_id} name={it.player_name} size="sm" />
+                                <div className="min-w-0">
+                                  <div className="truncate font-medium text-[var(--text-primary)]">
+                                    {it.player_name}
+                                  </div>
+                                  <div className="num text-[11px]">
+                                    <span
+                                      className={cn(
+                                        "font-bold",
+                                        isOver
+                                          ? "text-emerald-600 dark:text-emerald-400"
+                                          : "text-sky-600 dark:text-sky-400"
+                                      )}
+                                    >
+                                      {it.recommended_side} {it.line.toFixed(1)} {formatStatLabel(it.stat)}
+                                    </span>{" "}
+                                    <span className="text-[var(--text-muted)]">
+                                      @{it.odds_decimal.toFixed(2)} · ML {it.ml_projection.toFixed(1)} · L10 {it.l10.hits}/{it.l10.total}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+
+                              <button
+                                type="button"
+                                onClick={() => onToggleLock(it.id)}
+                                className={cn(
+                                  "inline-flex h-7 shrink-0 items-center gap-1 rounded px-2 text-[11px] font-semibold cursor-pointer",
+                                  isLocked
+                                    ? "bg-amber-500 text-slate-950"
+                                    : "border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:border-amber-500 hover:text-[var(--text-primary)]"
+                                )}
+                              >
+                                {isLocked ? (
+                                  <>
+                                    <Check className="h-3 w-3 stroke-[3]" /> Fijado
+                                  </>
+                                ) : (
+                                  <>
+                                    <Plus className="h-3 w-3" /> Sumar
+                                  </>
+                                )}
+                              </button>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  ) : null}
+                </div>
+              ) : null}
             </div>
           )}
         </div>
