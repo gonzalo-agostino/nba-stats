@@ -736,9 +736,28 @@ export interface PropBoardItem {
   teammates: PropTeammateOption[];
 }
 
+export interface PropBoardGameMeta {
+  game_id: string;
+  away_team_id?: number;
+  home_team_id?: number;
+  away_abbr: string;
+  home_abbr: string;
+  game_status: string;
+  away_b2b?: boolean;
+  home_b2b?: boolean;
+  spread_home?: number | null;
+  spread_away?: number | null;
+  total_points?: number | null;
+  blowout_risk?: boolean;
+  away_outs?: string[];
+  home_outs?: string[];
+  away_dtd?: string[];
+  home_dtd?: string[];
+}
+
 export interface PropBoardResponse {
   game_date: string;
-  games: { game_id: string; away_abbr: string; home_abbr: string; game_status: string }[];
+  games: PropBoardGameMeta[];
   total_props: number;
   requests_remaining: number | null;
   items: PropBoardItem[];

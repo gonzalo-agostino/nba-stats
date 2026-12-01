@@ -1173,15 +1173,53 @@ class OddsService:
         games = slate.get("games") or []
         lines = self.get_lines_for_date(ref_date)
 
-        game_meta_list = [
-            {
-                "game_id": str(g["game_id"]),
-                "away_abbr": str(g["away_abbr"]),
-                "home_abbr": str(g["home_abbr"]),
-                "game_status": str(g.get("game_status") or ""),
-            }
-            for g in games
-        ]
+        game_odds_by_event = self.get_game_odds_for_date(ref_date)
+
+        # Auto-fetch FREE ESPN spreads & totals if not cached yet (0 credits!)
+        if not game_odds_by_event and games:
+            self.fetch_and_cache_game_odds(target_date=ref_date, force_refresh=False)
+            game_odds_by_event = self.get_game_odds_for_date(ref_date)
+
+        inj_data = injury_service.get_injuries()
+        by_name: dict[str, dict[str, str]] = inj_data.get("by_name") or {}
+        by_team: dict[str, list[dict[str, str]]] = inj_data.get("by_team") or {}
+
+        def _team_injuries(abbr: str) -> tuple[list[str], list[str]]:
+            recs = by_team.get(abbr.upper()) or []
+            outs = [str(r["player_name"]) for r in recs if r.get("status") == "OUT"]
+            dtds = [str(r["player_name"]) for r in recs if r.get("status") == "DTD"]
+            return outs, dtds
+
+        game_meta_list: list[dict[str, Any]] = []
+        for g in games:
+            a_abbr = str(g["away_abbr"])
+            h_abbr = str(g["home_abbr"])
+            ev_od = game_odds_by_event.get(f"{a_abbr}@{h_abbr}")
+            sp_home = ev_od.get("spread_home") if ev_od else None
+            sp_away = ev_od.get("spread_away") if ev_od else None
+            tot_pts = ev_od.get("total_points") if ev_od else None
+            a_outs, a_dtd = _team_injuries(a_abbr)
+            h_outs, h_dtd = _team_injuries(h_abbr)
+            game_meta_list.append(
+                {
+                    "game_id": str(g["game_id"]),
+                    "away_team_id": int(g["away_team_id"]),
+                    "home_team_id": int(g["home_team_id"]),
+                    "away_abbr": a_abbr,
+                    "home_abbr": h_abbr,
+                    "game_status": str(g.get("game_status") or ""),
+                    "away_b2b": bool(g.get("away_b2b", False)),
+                    "home_b2b": bool(g.get("home_b2b", False)),
+                    "spread_home": sp_home,
+                    "spread_away": sp_away,
+                    "total_points": tot_pts,
+                    "blowout_risk": bool(sp_home is not None and abs(float(sp_home)) >= 11.5),
+                    "away_outs": a_outs,
+                    "home_outs": h_outs,
+                    "away_dtd": a_dtd,
+                    "home_dtd": h_dtd,
+                }
+            )
 
         # Fast-path: if no prop lines are cached for this date yet, skip ML simulations completely
         if not lines:
@@ -1195,20 +1233,10 @@ class OddsService:
             self._board_cache[cache_key] = (time.monotonic(), result)
             return result
 
-        game_odds_by_event = self.get_game_odds_for_date(ref_date)
-
-        # Auto-fetch FREE ESPN spreads & totals if not cached yet (0 credits!)
-        if not game_odds_by_event and games:
-            self.fetch_and_cache_game_odds(target_date=ref_date, force_refresh=False)
-            game_odds_by_event = self.get_game_odds_for_date(ref_date)
-
         # Index lines by player_name_norm
         lines_by_player: dict[str, list[dict[str, Any]]] = {}
         for ln in lines:
             lines_by_player.setdefault(ln["player_name_norm"], []).append(ln)
-
-        inj_data = injury_service.get_injuries()
-        by_name: dict[str, dict[str, str]] = inj_data.get("by_name") or {}
 
         # 1. Simulate each game once (using fast cached roster lookup for ESPN OUT players)
         game_sims: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []

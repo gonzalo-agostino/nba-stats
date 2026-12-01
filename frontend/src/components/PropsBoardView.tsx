@@ -91,10 +91,11 @@ interface PropsBoardViewProps {
   isActive?: boolean;
   syncVersion?: number;
   onDateChange?: (isoDate: string) => void;
+  externalGameFilter?: string | null;
   lockedPickIds?: string[];
   onToggleLockPick?: (pickId: string) => void;
   onClearLocks?: () => void;
-  onBoardItemsChange?: (items: PropBoardItem[]) => void;
+  onBoardLoaded?: (board: PropBoardResponse) => void;
 }
 
 export function PropsBoardView({
@@ -102,10 +103,11 @@ export function PropsBoardView({
   isActive = true,
   syncVersion = 0,
   onDateChange,
+  externalGameFilter,
   lockedPickIds: controlledLockedIds,
   onToggleLockPick,
   onClearLocks,
-  onBoardItemsChange,
+  onBoardLoaded,
 }: PropsBoardViewProps) {
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [localLockedPickIds, setLocalLockedPickIds] = useState<string[]>([]);
@@ -171,7 +173,7 @@ export function PropsBoardView({
       const res = await fetchPropBoard(targetDate);
       lastLoadedDateRef.current = res.game_date;
       setBoard(res);
-      onBoardItemsChange?.(res.items);
+      onBoardLoaded?.(res);
       writeCachedBoard(res);
       if (res.items.length > 0) {
         setSelectedId((prev) =>
@@ -190,6 +192,21 @@ export function PropsBoardView({
       }
     }
   }
+
+  useEffect(() => {
+    if (initialCached) {
+      onBoardLoaded?.(initialCached);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    if (externalGameFilter) {
+      setGameFilter(externalGameFilter);
+      setTeamFilter("ALL");
+      setMobileDetailOpen(false);
+    }
+  }, [externalGameFilter]);
 
   useEffect(() => {
     setVisiblePropsCount(50);

@@ -37,6 +37,7 @@ import {
   type ExplainResponse,
   type GameSimulationResponse,
   type PlayerSearchItem,
+  type PropBoardGameMeta,
   type PropBoardItem,
   type SlateGameItem,
   type TeamBoxscoreRow,
@@ -51,6 +52,7 @@ import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { PerformanceView } from "@/components/PerformanceView";
 import { PlayerDetailModal } from "@/components/PlayerDetailModal";
 import { PropsBoardView } from "@/components/PropsBoardView";
+import { SlateRadarView } from "@/components/SlateRadarView";
 import { TeamBoxscoreTable, type StatViewMode } from "@/components/TeamBoxscoreTable";
 import { cn, formatSigned } from "@/lib/utils";
 
@@ -105,9 +107,13 @@ export function App() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Shared Boleto (locked picks across Props & Boxscore) + Boxscore SGP Parlay Modal
+  // Shared Boleto (locked picks across Props & Partidos) + Slate Radar navigation
   const [lockedPickIds, setLockedPickIds] = useState<string[]>([]);
+  const [boardGames, setBoardGames] = useState<PropBoardGameMeta[]>([]);
   const [boardItems, setBoardItems] = useState<PropBoardItem[]>([]);
+  const [propsGameFilter, setPropsGameFilter] = useState<string | null>(null);
+  const [gameDetailOpen, setGameDetailOpen] = useState(false);
+  const [sgpModalGame, setSgpModalGame] = useState<{ gameId: string; label: string } | null>(null);
   const [boxscoreParlayOpen, setBoxscoreParlayOpen] = useState(false);
 
   function toggleLockPick(pickId: string) {
@@ -374,6 +380,7 @@ export function App() {
     );
     if (slateMatch) {
       selectSlateGame(slateMatch);
+      setGameDetailOpen(true);
       setActiveTab("games");
       setExpandedPlayerId(player.player_id);
     } else {
@@ -562,7 +569,10 @@ export function App() {
               </button>
               <button
                 type="button"
-                onClick={() => setActiveTab("games")}
+                onClick={() => {
+                  setActiveTab("games");
+                  setGameDetailOpen(false);
+                }}
                 className={cn(
                   "rounded px-2.5 font-medium transition-colors cursor-pointer",
                   activeTab === "games"
@@ -570,7 +580,7 @@ export function App() {
                     : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                 )}
               >
-                Boxscore
+                Partidos
               </button>
               <button
                 type="button"
@@ -796,10 +806,14 @@ export function App() {
             isActive={activeTab === "props"}
             syncVersion={syncVersion}
             onDateChange={(d) => void loadSlateForDate(d)}
+            externalGameFilter={propsGameFilter}
             lockedPickIds={lockedPickIds}
             onToggleLockPick={toggleLockPick}
             onClearLocks={() => setLockedPickIds([])}
-            onBoardItemsChange={setBoardItems}
+            onBoardLoaded={(b) => {
+              setBoardGames(b.games);
+              setBoardItems(b.items);
+            }}
           />
         </div>
 
@@ -814,7 +828,58 @@ export function App() {
         </div>
 
         {activeTab === "games" ? (
+        !gameDetailOpen ? (
+          <SlateRadarView
+            slateDate={slateDate}
+            slateLoading={slateLoading}
+            slateGames={slateGames}
+            boardGames={boardGames}
+            boardItems={boardItems}
+            teams={teams}
+            lockedPickIds={lockedPickIds}
+            onDateChange={(d) => void loadSlateForDate(d)}
+            onToggleLockPick={toggleLockPick}
+            onOpenPropsForGame={(gid) => {
+              setPropsGameFilter(gid);
+              setActiveTab("props");
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+            onOpenSgpForGame={(gid, label) => {
+              setSgpModalGame({ gameId: gid, label });
+            }}
+            onOpenGameDetail={(g) => {
+              selectSlateGame(g);
+              setGameDetailOpen(true);
+              window.scrollTo({ top: 0, behavior: "smooth" });
+            }}
+            onGoToProps={() => setActiveTab("props")}
+          />
+        ) : (
         <>
+        {/* Back to Partidos Radar + Date Picker + Real NBA Slate Games Strip */}
+        <div className="mb-2.5 flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => setGameDetailOpen(false)}
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 text-xs font-semibold text-[var(--text-primary)] hover:border-amber-500 cursor-pointer"
+          >
+            <ChevronLeft className="h-4 w-4" />
+            Volver a Partidos
+          </button>
+          {selectedGameId ? (
+            <button
+              type="button"
+              onClick={() => {
+                setPropsGameFilter(selectedGameId);
+                setActiveTab("props");
+              }}
+              className="inline-flex h-8 items-center gap-1 rounded-lg bg-amber-500 px-3 text-xs font-semibold text-slate-950 hover:opacity-90 cursor-pointer"
+            >
+              Ver props de este partido
+            </button>
+          ) : null}
+        </div>
+
         {/* 2. Date Picker + Real NBA Slate Games Strip */}
         <section className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-center">
           <div className="inline-flex h-9 w-fit shrink-0 items-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1 sm:h-8">
@@ -1361,6 +1426,7 @@ export function App() {
           </div>
         )}
         </>
+        )
         ) : null}
 
         {/* Interactive AI Chat Copilot (kept mounted so conversation persists across tabs) */}
@@ -1394,21 +1460,25 @@ export function App() {
           })()
         : null}
 
-      {/* Boxscore SGP / Combinada Modal */}
-      {boxscoreParlayOpen ? (
+      {/* Boxscore / Partidos SGP Modal */}
+      {boxscoreParlayOpen || sgpModalGame ? (
         <ParlayBuilderModal
           gameDate={gameData?.game_date ?? (slateDate || undefined)}
-          gameId={selectedGameId}
+          gameId={sgpModalGame?.gameId ?? selectedGameId}
           gameLabel={
-            awayTeamObj && homeTeamObj
+            sgpModalGame?.label ??
+            (awayTeamObj && homeTeamObj
               ? `${awayTeamObj.abbreviation} @ ${homeTeamObj.abbreviation}`
-              : null
+              : null)
           }
           boardItems={boardItems}
           lockedPickIds={lockedPickIds}
           onToggleLock={toggleLockPick}
           onClearLocks={() => setLockedPickIds([])}
-          onClose={() => setBoxscoreParlayOpen(false)}
+          onClose={() => {
+            setBoxscoreParlayOpen(false);
+            setSgpModalGame(null);
+          }}
         />
       ) : null}
 
@@ -1421,7 +1491,7 @@ export function App() {
           {(
             [
               { id: "props", label: "Props", icon: BarChart3 },
-              { id: "games", label: "Boxscore", icon: LayoutGrid },
+              { id: "games", label: "Partidos", icon: LayoutGrid },
               { id: "performance", label: "Win Rate", icon: Trophy },
               { id: "chat", label: "Chat IA", icon: MessageSquare },
             ] as const
@@ -1434,6 +1504,7 @@ export function App() {
                 type="button"
                 onClick={() => {
                   setActiveTab(tab.id);
+                  if (tab.id === "games") setGameDetailOpen(false);
                   window.scrollTo({ top: 0, behavior: "smooth" });
                 }}
                 className={cn(
