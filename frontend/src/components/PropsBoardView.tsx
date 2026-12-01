@@ -92,6 +92,7 @@ interface PropsBoardViewProps {
   syncVersion?: number;
   onDateChange?: (isoDate: string) => void;
   externalGameFilter?: string | null;
+  externalSelectedPlayer?: { playerId: number; seq: number } | null;
   lockedPickIds?: string[];
   onToggleLockPick?: (pickId: string) => void;
   onClearLocks?: () => void;
@@ -104,6 +105,7 @@ export function PropsBoardView({
   syncVersion = 0,
   onDateChange,
   externalGameFilter,
+  externalSelectedPlayer,
   lockedPickIds: controlledLockedIds,
   onToggleLockPick,
   onClearLocks,
@@ -207,6 +209,24 @@ export function PropsBoardView({
       setMobileDetailOpen(false);
     }
   }, [externalGameFilter]);
+
+  useEffect(() => {
+    if (!externalSelectedPlayer) return;
+    const match = (board?.items ?? []).find(
+      (it) => it.player_id === externalSelectedPlayer.playerId
+    );
+    if (!match) return;
+    setStatFilter("ALL");
+    setSideFilter("ALL");
+    setGameFilter("ALL");
+    setTeamFilter("ALL");
+    setSelectedId(match.id);
+    setMobileDetailOpen(true);
+    window.setTimeout(() => {
+      itemRefs.current[match.id]?.scrollIntoView({ block: "nearest", behavior: "smooth" });
+    }, 60);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [externalSelectedPlayer?.seq]);
 
   useEffect(() => {
     setVisiblePropsCount(50);

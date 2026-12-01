@@ -5,7 +5,6 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
-  CornerDownLeft,
   Download,
   Layers,
   LayoutGrid,
@@ -15,7 +14,6 @@ import {
   Plus,
   RefreshCw,
   Search,
-  Sparkles,
   Sun,
   TrendingUp,
   Trophy,
@@ -23,7 +21,6 @@ import {
   Zap,
 } from "lucide-react";
 import {
-  askAgent,
   explainScenario,
   fetchActualGameBoxscore,
   fetchHealth,
@@ -33,7 +30,6 @@ import {
   simulateGame,
   syncWarehouse,
   type ActualGameBoxscoreResponse,
-  type AskResponse,
   type ExplainResponse,
   type GameSimulationResponse,
   type PlayerSearchItem,
@@ -45,7 +41,6 @@ import {
   type TeamSimulationResponse,
 } from "@/lib/api";
 import { ActualGameBoxscoreView } from "@/components/ActualGameBoxscoreView";
-import { AiAnalysisBlock } from "@/components/AiAnalysisBlock";
 import { ChatCopilot } from "@/components/ChatCopilot";
 import { ParlayBuilderModal } from "@/components/ParlayBuilderModal";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
@@ -80,14 +75,10 @@ export function App() {
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
   const slateReqSeqRef = useRef(0);
 
-  // Unified top search / LangGraph AI query bar
-  const [searchMode, setSearchMode] = useState<"player" | "ai">("player");
+  // Unified top player search bar
   const [topInput, setTopInput] = useState("");
   const [playerMatches, setPlayerMatches] = useState<PlayerSearchItem[]>([]);
   const [dropdownOpen, setDropdownOpen] = useState(false);
-  const [globalAiLoading, setGlobalAiLoading] = useState(false);
-  const [globalAiResp, setGlobalAiResp] = useState<AskResponse | null>(null);
-  const [globalAiError, setGlobalAiError] = useState<string | null>(null);
   const topSearchRef = useRef<HTMLDivElement>(null);
 
   // Active matchup (Away @ Home)
@@ -112,6 +103,10 @@ export function App() {
   const [boardGames, setBoardGames] = useState<PropBoardGameMeta[]>([]);
   const [boardItems, setBoardItems] = useState<PropBoardItem[]>([]);
   const [propsGameFilter, setPropsGameFilter] = useState<string | null>(null);
+  const [propsSelectedPlayer, setPropsSelectedPlayer] = useState<{
+    playerId: number;
+    seq: number;
+  } | null>(null);
   const [gameDetailOpen, setGameDetailOpen] = useState(false);
   const [sgpModalGame, setSgpModalGame] = useState<{ gameId: string; label: string } | null>(null);
   const [boxscoreParlayOpen, setBoxscoreParlayOpen] = useState(false);
@@ -247,10 +242,6 @@ export function App() {
 
   // Debounced player autocomplete
   useEffect(() => {
-    if (searchMode !== "player") {
-      setPlayerMatches([]);
-      return;
-    }
     const q = topInput.trim();
     if (q.length < 2) {
       setPlayerMatches([]);
@@ -262,7 +253,7 @@ export function App() {
         .catch(() => setPlayerMatches([]));
     }, 150);
     return () => clearTimeout(timer);
-  }, [topInput, searchMode]);
+  }, [topInput]);
 
   // Background auto-refresh: keep data fresh when app stays open or returns from background
   const lastRefreshAtRef = useRef<number>(Date.now());
@@ -373,8 +364,20 @@ export function App() {
 
   function handleSelectPlayerFromSearch(player: PlayerSearchItem) {
     setDropdownOpen(false);
-    setTopInput(player.full_name);
+    setTopInput("");
+    setPlayerMatches([]);
+    setError(null);
 
+    // 1. If the player has cached props for today, jump straight to their Prop + Bar Chart
+    const hasProp = boardItems.some((it) => it.player_id === player.player_id);
+    if (hasProp) {
+      setPropsSelectedPlayer({ playerId: player.player_id, seq: Date.now() });
+      setActiveTab("props");
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
+    // 2. Otherwise, if their team plays on the active date, open their game detail
     const slateMatch = slateGames.find(
       (g) => g.away_team_id === player.team_id || g.home_team_id === player.team_id
     );
@@ -384,40 +387,16 @@ export function App() {
       setActiveTab("games");
       setExpandedPlayerId(player.player_id);
     } else {
-      setError(`${player.full_name} (${player.team_abbreviation}) no tiene partido programado en la fecha ${slateDate || "actual"}.`);
+      setError(
+        `${player.full_name} (${player.team_abbreviation}) no tiene partido ni props programados para ${slateDate || "hoy"}.`
+      );
     }
   }
 
-  async function handleTopFormSubmit(e: FormEvent) {
+  function handleTopFormSubmit(e: FormEvent) {
     e.preventDefault();
-    const q = topInput.trim();
-    if (!q) return;
-
-    if (searchMode === "player") {
-      if (playerMatches.length > 0) handleSelectPlayerFromSearch(playerMatches[0]);
-      return;
-    }
-
-    if (globalAiLoading || q.length < 3) return;
-    setGlobalAiLoading(true);
-    setGlobalAiError(null);
-    try {
-      const resp = await askAgent(q);
-      setGlobalAiResp(resp);
-      if (resp.ml_result) {
-        const res = resp.ml_result;
-        const slateMatch = slateGames.find(
-          (g) => g.away_team_id === res.team_id || g.home_team_id === res.team_id
-        );
-        if (slateMatch) {
-          selectSlateGame(slateMatch);
-          setExpandedPlayerId(res.player_id);
-        }
-      }
-    } catch (err) {
-      setGlobalAiError(err instanceof Error ? err.message : "Error consultando al agente LangGraph.");
-    } finally {
-      setGlobalAiLoading(false);
+    if (playerMatches.length > 0) {
+      handleSelectPlayerFromSearch(playerMatches[0]);
     }
   }
 
@@ -609,96 +588,37 @@ export function App() {
               </button>
             </div>
 
-            {/* Search row: clean mobile-first height & rounded-xl styling */}
-            <div className="flex w-full items-center gap-2 sm:w-auto sm:flex-1">
-              <div className="inline-flex h-10 shrink-0 items-center rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-1 text-xs sm:h-9">
+            {/* Clean single Player Search input (jumps straight to Props / Game) */}
+            <form
+              onSubmit={handleTopFormSubmit}
+              className="flex h-10 w-full min-w-0 items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 focus-within:border-amber-500/70 focus-within:ring-2 focus-within:ring-amber-500/15 sm:h-9 sm:w-auto sm:flex-1"
+            >
+              <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
+              <input
+                type="text"
+                value={topInput}
+                onFocus={() => setDropdownOpen(true)}
+                onChange={(e) => {
+                  setTopInput(e.target.value);
+                  setDropdownOpen(true);
+                }}
+                placeholder="Buscar jugador (ej. Jokic, Brunson)..."
+                className="h-full min-w-0 flex-1 bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs"
+              />
+              {topInput ? (
                 <button
                   type="button"
                   onClick={() => {
-                    setSearchMode("player");
-                    setGlobalAiError(null);
+                    setTopInput("");
+                    setPlayerMatches([]);
                   }}
-                  className={cn(
-                    "h-full rounded-lg px-2.5 font-medium transition-colors cursor-pointer",
-                    searchMode === "player"
-                      ? "bg-[var(--accent)] text-white"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  )}
+                  aria-label="Limpiar"
+                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
                 >
-                  Jugador
+                  <X className="h-3.5 w-3.5" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSearchMode("ai");
-                    setDropdownOpen(false);
-                  }}
-                  className={cn(
-                    "inline-flex h-full items-center gap-1 rounded-lg px-2.5 font-medium transition-colors cursor-pointer",
-                    searchMode === "ai"
-                      ? "bg-[var(--accent)] text-white"
-                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                  )}
-                >
-                  <Sparkles className="h-3.5 w-3.5" />
-                  <span className="sm:hidden">IA</span>
-                  <span className="hidden sm:inline">Consultar IA</span>
-                </button>
-              </div>
-
-              <form
-                onSubmit={handleTopFormSubmit}
-                className="flex h-10 min-w-0 flex-1 items-center gap-2 rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 focus-within:border-amber-500/70 focus-within:ring-2 focus-within:ring-amber-500/15 sm:h-9"
-              >
-                {searchMode === "player" ? (
-                  <Search className="h-4 w-4 shrink-0 text-[var(--text-muted)]" />
-                ) : (
-                  <Sparkles className="h-4 w-4 shrink-0 text-[var(--accent)]" />
-                )}
-                <input
-                  type="text"
-                  value={topInput}
-                  onFocus={() => searchMode === "player" && setDropdownOpen(true)}
-                  onChange={(e) => {
-                    setTopInput(e.target.value);
-                    if (searchMode === "player") setDropdownOpen(true);
-                  }}
-                  placeholder={
-                    searchMode === "player"
-                      ? "Buscar jugador (ej. Jokic, Brunson)..."
-                      : "Consultar IA (ej. Murray sin Jokic)..."
-                  }
-                  className="h-full min-w-0 flex-1 bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-muted)] focus:outline-none sm:text-xs"
-                />
-                {topInput ? (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setTopInput("");
-                      setPlayerMatches([]);
-                    }}
-                    aria-label="Limpiar"
-                    className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                  >
-                    <X className="h-3.5 w-3.5" />
-                  </button>
-                ) : null}
-                {searchMode === "ai" ? (
-                  <button
-                    type="submit"
-                    disabled={globalAiLoading || topInput.trim().length < 3}
-                    className="inline-flex h-6 shrink-0 items-center gap-1 rounded bg-[var(--accent)] px-2 text-[11px] font-medium text-white disabled:opacity-40 cursor-pointer"
-                  >
-                    {globalAiLoading ? (
-                      <Loader2 className="h-3 w-3 animate-spin" />
-                    ) : (
-                      <CornerDownLeft className="h-3 w-3" />
-                    )}
-                    Enviar
-                  </button>
-                ) : null}
-              </form>
-            </div>
+              ) : null}
+            </form>
 
             {installPrompt ? (
               <button
@@ -742,59 +662,35 @@ export function App() {
             </button>
           </div>
 
-          {searchMode === "player" && dropdownOpen && playerMatches.length > 0 ? (
-            <div className="absolute left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] py-1">
-              {playerMatches.map((p) => (
-                <button
-                  key={p.player_id}
-                  type="button"
-                  onClick={() => handleSelectPlayerFromSearch(p)}
-                  className="flex h-10 w-full items-center justify-between px-3 text-left text-xs transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
-                >
-                  <span className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
-                    <PlayerAvatar playerId={p.player_id} name={p.full_name} size="sm" />
-                    <span>{p.full_name}</span>
-                    <span className="num text-[11px] text-[var(--text-muted)]">
-                      {p.team_abbreviation} · {p.pos_group}
+          {dropdownOpen && playerMatches.length > 0 ? (
+            <div className="absolute left-0 right-0 z-30 mt-1 max-h-64 overflow-y-auto rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] py-1 shadow-lg">
+              {playerMatches.map((p) => {
+                const hasProp = boardItems.some((it) => it.player_id === p.player_id);
+                return (
+                  <button
+                    key={p.player_id}
+                    type="button"
+                    onClick={() => handleSelectPlayerFromSearch(p)}
+                    className="flex h-10 w-full items-center justify-between px-3 text-left text-xs transition-colors hover:bg-[var(--bg-subtle)] cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 font-medium text-[var(--text-primary)]">
+                      <PlayerAvatar playerId={p.player_id} name={p.full_name} size="sm" />
+                      <span>{p.full_name}</span>
+                      <span className="num text-[11px] text-[var(--text-muted)]">
+                        {p.team_abbreviation} · {p.pos_group}
+                      </span>
+                      {hasProp ? (
+                        <span className="rounded bg-amber-500/15 px-1.5 py-px text-[9px] font-semibold text-amber-500">
+                          Prop hoy
+                        </span>
+                      ) : null}
                     </span>
-                  </span>
-                  <span className="num text-[11px] text-[var(--text-secondary)]">
-                    {p.avg_min_10.toFixed(1)}m · {p.avg_pts_10.toFixed(1)} pts
-                  </span>
-                </button>
-              ))}
-            </div>
-          ) : null}
-
-          {globalAiError ? (
-            <div className="mt-2 rounded-md border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-xs text-rose-600 dark:text-rose-400">
-              {globalAiError}
-            </div>
-          ) : null}
-          {globalAiResp ? (
-            <div className="mt-2 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-3.5 text-xs">
-              <div className="mb-2 flex items-center justify-between">
-                <span className="font-semibold text-[var(--text-secondary)]">
-                  Análisis del Agente LangGraph
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setGlobalAiResp(null)}
-                  aria-label="Cerrar respuesta IA"
-                  className="text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-              <AiAnalysisBlock
-                text={
-                  globalAiResp.clarification_message ||
-                  globalAiResp.analysis ||
-                  globalAiResp.final_response
-                }
-                verified={globalAiResp.verification_passed}
-                mlResult={globalAiResp.ml_result}
-              />
+                    <span className="num text-[11px] text-[var(--text-secondary)]">
+                      {p.avg_min_10.toFixed(1)}m · {p.avg_pts_10.toFixed(1)} pts
+                    </span>
+                  </button>
+                );
+              })}
             </div>
           ) : null}
         </div>
@@ -807,6 +703,7 @@ export function App() {
             syncVersion={syncVersion}
             onDateChange={(d) => void loadSlateForDate(d)}
             externalGameFilter={propsGameFilter}
+            externalSelectedPlayer={propsSelectedPlayer}
             lockedPickIds={lockedPickIds}
             onToggleLockPick={toggleLockPick}
             onClearLocks={() => setLockedPickIds([])}
