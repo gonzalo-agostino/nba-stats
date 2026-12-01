@@ -75,6 +75,12 @@ export function SlateRadarView({
 }: SlateRadarViewProps) {
   const [filter, setFilter] = useState<RadarFilter>("all");
   const [sortBy, setSortBy] = useState<RadarSort>("value");
+  const [picksPerGame, setPicksPerGame] = useState<number>(3);
+  const [expandedGameIds, setExpandedGameIds] = useState<Record<string, boolean>>({});
+
+  function toggleExpandGame(gameId: string) {
+    setExpandedGameIds((prev) => ({ ...prev, [gameId]: !prev[gameId] }));
+  }
 
   const teamNameById = useMemo(() => {
     const map = new Map<number, string>();
@@ -125,7 +131,7 @@ export function SlateRadarView({
       const awayDtd = meta?.away_dtd ?? [];
       const homeDtd = meta?.home_dtd ?? [];
 
-      // Pick Top 2 best props for this game (preferring different players, ML agrees, Top ROI)
+      // Rank all props for this game (ML agrees + Conviction + Top ROI), prioritizing distinct players first
       const rankedProps = [...gameProps].sort((a, b) => {
         const aScore =
           a.conviction_score +
@@ -140,16 +146,20 @@ export function SlateRadarView({
         return bScore - aScore;
       });
 
-      const topPicks: PropBoardItem[] = [];
+      const primaryPicks: PropBoardItem[] = [];
+      const extraPicks: PropBoardItem[] = [];
       const usedPlayers = new Set<number>();
       for (const p of rankedProps) {
-        if (usedPlayers.has(p.player_id)) continue;
-        usedPlayers.add(p.player_id);
-        topPicks.push(p);
-        if (topPicks.length >= 2) break;
+        if (!usedPlayers.has(p.player_id)) {
+          usedPlayers.add(p.player_id);
+          primaryPicks.push(p);
+        } else {
+          extraPicks.push(p);
+        }
       }
+      const orderedPicks = [...primaryPicks, ...extraPicks];
 
-      const bestConviction = topPicks[0]?.conviction_score ?? 0;
+      const bestConviction = orderedPicks[0]?.conviction_score ?? 0;
       const hasInjuries =
         awayOuts.length + homeOuts.length + awayDtd.length + homeDtd.length > 0;
 
@@ -168,7 +178,7 @@ export function SlateRadarView({
         homeDtd,
         hasInjuries,
         propsCount: gameProps.length,
-        topPicks,
+        orderedPicks,
         bestConviction,
       };
     });
@@ -251,7 +261,26 @@ export function SlateRadarView({
           </div>
         </div>
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 text-xs">
+            <span className="text-[11px] text-[var(--text-muted)]">Picks:</span>
+            {[2, 3, 4, 5, 6, 99].map((n) => (
+              <button
+                key={n}
+                type="button"
+                onClick={() => setPicksPerGame(n)}
+                className={cn(
+                  "num h-6 rounded px-1.5 text-[11px] font-semibold transition-colors cursor-pointer",
+                  picksPerGame === n
+                    ? "bg-amber-500 text-slate-950"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                )}
+              >
+                {n === 99 ? "Todos" : n}
+              </button>
+            ))}
+          </div>
+
           <select
             aria-label="Ordenar partidos"
             value={sortBy}
@@ -377,102 +406,124 @@ export function SlateRadarView({
                     </div>
                   ) : null}
 
-                  {/* 3. Top 2 Picks of this Game */}
-                  <div className="divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50">
-                    {entry.topPicks.length > 0 ? (
-                      entry.topPicks.map((pick) => {
-                        const isLocked = lockedPickIds.includes(pick.id);
-                        const isOver = pick.recommended_side === "OVER";
-                        return (
-                          <div
-                            key={pick.id}
-                            className="flex items-center justify-between gap-2 px-3 py-2.5"
-                          >
-                            <div className="flex items-center gap-2.5 min-w-0">
-                              <PlayerAvatar
-                                playerId={pick.player_id}
-                                name={pick.player_name}
-                                size="sm"
-                              />
-                              <div className="min-w-0">
-                                <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
-                                  {pick.player_name}
-                                </div>
-                                <div className="num mt-0.5 flex items-center gap-1.5 text-[11px]">
-                                  <span
-                                    className={cn(
-                                      "font-bold",
-                                      isOver
-                                        ? "text-emerald-600 dark:text-emerald-400"
-                                        : "text-sky-600 dark:text-sky-400"
-                                    )}
-                                  >
-                                    {isOver ? "OVER" : "UNDER"} {pick.line.toFixed(1)}{" "}
-                                    {statLabel(pick.stat)}
-                                  </span>
-                                  <span className="text-[var(--text-muted)]">
-                                    @{pick.odds_decimal.toFixed(2)}
-                                  </span>
-                                </div>
-                              </div>
-                            </div>
-
-                            <div className="flex items-center gap-2 shrink-0">
-                              <div className="num text-right">
+                  {/* 3. Top N Picks of this Game (user-configurable count + per-card expand) */}
+                  {(() => {
+                    const isExpanded = Boolean(expandedGameIds[game.game_id]);
+                    const shownPicks = isExpanded
+                      ? entry.orderedPicks
+                      : entry.orderedPicks.slice(0, picksPerGame);
+                    const remainingCount = entry.orderedPicks.length - shownPicks.length;
+                    return (
+                      <div className="divide-y divide-[var(--border-hairline)] rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)]/50">
+                        {shownPicks.length > 0 ? (
+                          <>
+                            {shownPicks.map((pick) => {
+                              const isLocked = lockedPickIds.includes(pick.id);
+                              const isOver = pick.recommended_side === "OVER";
+                              return (
                                 <div
-                                  className={cn(
-                                    "text-[11px] font-bold",
-                                    pick.l10.pct >= 70
-                                      ? "text-emerald-500"
-                                      : pick.l10.pct >= 50
-                                      ? "text-amber-500"
-                                      : "text-[var(--text-secondary)]"
-                                  )}
+                                  key={pick.id}
+                                  className="flex items-center justify-between gap-2 px-3 py-2.5"
                                 >
-                                  {pick.l10.hits}/{pick.l10.total} L10
-                                </div>
-                                <div className="text-[10px] text-[var(--text-muted)]">
-                                  ML {pick.ml_projection.toFixed(1)}
-                                </div>
-                              </div>
+                                  <div className="flex items-center gap-2.5 min-w-0">
+                                    <PlayerAvatar
+                                      playerId={pick.player_id}
+                                      name={pick.player_name}
+                                      size="sm"
+                                    />
+                                    <div className="min-w-0">
+                                      <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                        {pick.player_name}
+                                      </div>
+                                      <div className="num mt-0.5 flex items-center gap-1.5 text-[11px]">
+                                        <span
+                                          className={cn(
+                                            "font-bold",
+                                            isOver
+                                              ? "text-emerald-600 dark:text-emerald-400"
+                                              : "text-sky-600 dark:text-sky-400"
+                                          )}
+                                        >
+                                          {isOver ? "OVER" : "UNDER"} {pick.line.toFixed(1)}{" "}
+                                          {statLabel(pick.stat)}
+                                        </span>
+                                        <span className="text-[var(--text-muted)]">
+                                          @{pick.odds_decimal.toFixed(2)}
+                                        </span>
+                                      </div>
+                                    </div>
+                                  </div>
 
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <div className="num text-right">
+                                      <div
+                                        className={cn(
+                                          "text-[11px] font-bold",
+                                          pick.l10.pct >= 70
+                                            ? "text-emerald-500"
+                                            : pick.l10.pct >= 50
+                                            ? "text-amber-500"
+                                            : "text-[var(--text-secondary)]"
+                                        )}
+                                      >
+                                        {pick.l10.hits}/{pick.l10.total} L10
+                                      </div>
+                                      <div className="text-[10px] text-[var(--text-muted)]">
+                                        ML {pick.ml_projection.toFixed(1)}
+                                      </div>
+                                    </div>
+
+                                    <button
+                                      type="button"
+                                      onClick={() => onToggleLockPick(pick.id)}
+                                      className={cn(
+                                        "inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-semibold transition-colors cursor-pointer",
+                                        isLocked
+                                          ? "bg-amber-500 text-slate-950"
+                                          : "border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:border-amber-500 hover:text-[var(--text-primary)]"
+                                      )}
+                                    >
+                                      {isLocked ? (
+                                        <Check className="h-3.5 w-3.5 stroke-[3]" />
+                                      ) : (
+                                        <Plus className="h-3.5 w-3.5" />
+                                      )}
+                                      <span className="hidden sm:inline">
+                                        {isLocked ? "Listo" : "Boleto"}
+                                      </span>
+                                    </button>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                            {remainingCount > 0 || isExpanded ? (
                               <button
                                 type="button"
-                                onClick={() => onToggleLockPick(pick.id)}
-                                className={cn(
-                                  "inline-flex h-7 items-center gap-1 rounded-md px-2 text-[11px] font-semibold transition-colors cursor-pointer",
-                                  isLocked
-                                    ? "bg-amber-500 text-slate-950"
-                                    : "border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:border-amber-500 hover:text-[var(--text-primary)]"
-                                )}
+                                onClick={() => toggleExpandGame(game.game_id)}
+                                className="w-full py-1.5 text-center text-[11px] font-semibold text-amber-600 dark:text-amber-400 hover:bg-[var(--bg-subtle)] cursor-pointer"
                               >
-                                {isLocked ? (
-                                  <Check className="h-3.5 w-3.5 stroke-[3]" />
-                                ) : (
-                                  <Plus className="h-3.5 w-3.5" />
-                                )}
-                                <span className="hidden sm:inline">
-                                  {isLocked ? "Listo" : "Boleto"}
-                                </span>
+                                {isExpanded
+                                  ? "Mostrar menos"
+                                  : `Ver ${remainingCount} picks más de este partido`}
                               </button>
-                            </div>
+                            ) : null}
+                          </>
+                        ) : (
+                          <div className="flex items-center justify-between gap-2 px-3 py-3 text-xs text-[var(--text-muted)]">
+                            <span>Sin líneas de props cacheadas para este partido.</span>
+                            <button
+                              type="button"
+                              onClick={onGoToProps}
+                              className="inline-flex shrink-0 items-center gap-1 font-semibold text-amber-500 hover:underline cursor-pointer"
+                            >
+                              <TrendingUp className="h-3 w-3" />
+                              Capturar en Props
+                            </button>
                           </div>
-                        );
-                      })
-                    ) : (
-                      <div className="flex items-center justify-between gap-2 px-3 py-3 text-xs text-[var(--text-muted)]">
-                        <span>Sin líneas de props cacheadas para este partido.</span>
-                        <button
-                          type="button"
-                          onClick={onGoToProps}
-                          className="inline-flex shrink-0 items-center gap-1 font-semibold text-amber-500 hover:underline cursor-pointer"
-                        >
-                          <TrendingUp className="h-3 w-3" />
-                          Capturar en Props
-                        </button>
+                        )}
                       </div>
-                    )}
-                  </div>
+                    );
+                  })()}
                 </div>
 
                 {/* 4. Clean Action Footer */}
