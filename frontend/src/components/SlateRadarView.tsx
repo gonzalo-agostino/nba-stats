@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowRight,
   Check,
+  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   Flame,
@@ -38,7 +39,7 @@ interface SlateRadarViewProps {
 }
 
 type RadarFilter = "all" | "shootout" | "injuries" | "no_blowout";
-type RadarSort = "value" | "total";
+type RadarSort = "value" | "edge" | "total";
 
 const TOP_ROI_STATS = new Set(["pts", "ast", "ra", "pr", "reb"]);
 
@@ -75,6 +76,7 @@ export function SlateRadarView({
 }: SlateRadarViewProps) {
   const [filter, setFilter] = useState<RadarFilter>("all");
   const [sortBy, setSortBy] = useState<RadarSort>("value");
+  const [onlyMlAgrees, setOnlyMlAgrees] = useState<boolean>(true);
   const [picksPerGame, setPicksPerGame] = useState<number>(3);
   const [expandedGameIds, setExpandedGameIds] = useState<Record<string, boolean>>({});
 
@@ -131,17 +133,25 @@ export function SlateRadarView({
       const awayDtd = meta?.away_dtd ?? [];
       const homeDtd = meta?.home_dtd ?? [];
 
-      // Rank all props for this game (ML agrees + Conviction + Top ROI), prioritizing distinct players first
-      const rankedProps = [...gameProps].sort((a, b) => {
+      // Filter by ML agreement if enabled, then rank by selected sort (always putting ML agrees first)
+      const eligibleProps = onlyMlAgrees
+        ? gameProps.filter((p) => p.ml_agrees)
+        : gameProps;
+
+      const rankedProps = [...eligibleProps].sort((a, b) => {
+        if (a.ml_agrees !== b.ml_agrees) return a.ml_agrees ? -1 : 1;
+        if (sortBy === "edge") {
+          return Math.abs(b.ml_edge) - Math.abs(a.ml_edge) || b.conviction_score - a.conviction_score;
+        }
         const aScore =
           a.conviction_score +
-          (a.ml_agrees ? 12 : 0) +
-          (TOP_ROI_STATS.has(a.stat) ? 6 : 0) -
+          (TOP_ROI_STATS.has(a.stat) ? 6 : 0) +
+          Math.min(8, Math.abs(a.ml_edge) * 1.5) -
           (a.blowout_risk && a.recommended_side === "OVER" ? 15 : 0);
         const bScore =
           b.conviction_score +
-          (b.ml_agrees ? 12 : 0) +
-          (TOP_ROI_STATS.has(b.stat) ? 6 : 0) -
+          (TOP_ROI_STATS.has(b.stat) ? 6 : 0) +
+          Math.min(8, Math.abs(b.ml_edge) * 1.5) -
           (b.blowout_risk && b.recommended_side === "OVER" ? 15 : 0);
         return bScore - aScore;
       });
@@ -160,6 +170,7 @@ export function SlateRadarView({
       const orderedPicks = [...primaryPicks, ...extraPicks];
 
       const bestConviction = orderedPicks[0]?.conviction_score ?? 0;
+      const bestEdge = orderedPicks[0] ? Math.abs(orderedPicks[0].ml_edge) : 0;
       const hasInjuries =
         awayOuts.length + homeOuts.length + awayDtd.length + homeDtd.length > 0;
 
@@ -180,9 +191,10 @@ export function SlateRadarView({
         propsCount: gameProps.length,
         orderedPicks,
         bestConviction,
+        bestEdge,
       };
     });
-  }, [slateGames, boardGames, boardItems, teamNameById]);
+  }, [slateGames, boardGames, boardItems, teamNameById, onlyMlAgrees, sortBy]);
 
   const visibleGames = useMemo(() => {
     const filtered = enrichedGames.filter((g) => {
@@ -194,6 +206,9 @@ export function SlateRadarView({
     return filtered.sort((a, b) => {
       if (sortBy === "total") {
         return (b.totalPoints ?? 0) - (a.totalPoints ?? 0);
+      }
+      if (sortBy === "edge") {
+        return b.bestEdge - a.bestEdge || b.bestConviction - a.bestConviction;
       }
       return (
         b.bestConviction - a.bestConviction ||
@@ -262,6 +277,21 @@ export function SlateRadarView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setOnlyMlAgrees((v) => !v)}
+            title="Mostrar solo picks donde la proyección LightGBM coincide con la racha L10"
+            className={cn(
+              "inline-flex h-8 items-center gap-1 rounded-lg border px-2.5 text-xs font-semibold transition-colors cursor-pointer",
+              onlyMlAgrees
+                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+            )}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            <span>Solo ML ✓</span>
+          </button>
+
           <div className="inline-flex h-8 items-center gap-1 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 text-xs">
             <span className="text-[11px] text-[var(--text-muted)]">Picks:</span>
             {[2, 3, 4, 5, 6, 99].map((n) => (
@@ -288,6 +318,7 @@ export function SlateRadarView({
             className="ui-select h-8 text-xs"
           >
             <option value="value">Orden: Mejor valor</option>
+            <option value="edge">Orden: Mayor Edge ML</option>
             <option value="total">Orden: Mayor Total O/U</option>
           </select>
         </div>
@@ -456,20 +487,47 @@ export function SlateRadarView({
 
                                   <div className="flex items-center gap-2 shrink-0">
                                     <div className="num text-right">
-                                      <div
-                                        className={cn(
-                                          "text-[11px] font-bold",
-                                          pick.l10.pct >= 70
-                                            ? "text-emerald-500"
-                                            : pick.l10.pct >= 50
-                                            ? "text-amber-500"
-                                            : "text-[var(--text-secondary)]"
+                                      <div className="flex items-center justify-end gap-1">
+                                        {pick.ml_agrees ? (
+                                          <span
+                                            title="LightGBM coincide con la racha L10"
+                                            className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1 py-px text-[9px] font-semibold text-emerald-500"
+                                          >
+                                            ML ✓
+                                          </span>
+                                        ) : (
+                                          <span
+                                            title="Ojo: la proyección ML va en sentido contrario a la racha L10"
+                                            className="rounded bg-amber-500/15 px-1 py-px text-[9px] font-semibold text-amber-500"
+                                          >
+                                            ML ≠
+                                          </span>
                                         )}
-                                      >
-                                        {pick.l10.hits}/{pick.l10.total} L10
+                                        <span
+                                          className={cn(
+                                            "text-[11px] font-bold",
+                                            pick.l10.pct >= 70
+                                              ? "text-emerald-500"
+                                              : pick.l10.pct >= 50
+                                              ? "text-amber-500"
+                                              : "text-[var(--text-secondary)]"
+                                          )}
+                                        >
+                                          {pick.l10.hits}/{pick.l10.total} L10
+                                        </span>
                                       </div>
                                       <div className="text-[10px] text-[var(--text-muted)]">
-                                        ML {pick.ml_projection.toFixed(1)}
+                                        ML {pick.ml_projection.toFixed(1)}{" "}
+                                        <span
+                                          className={cn(
+                                            "font-semibold",
+                                            pick.ml_agrees
+                                              ? "text-emerald-500"
+                                              : "text-amber-500"
+                                          )}
+                                        >
+                                          ({formatSigned(pick.ml_edge, 1)})
+                                        </span>
                                       </div>
                                     </div>
 
@@ -508,6 +566,17 @@ export function SlateRadarView({
                               </button>
                             ) : null}
                           </>
+                        ) : entry.propsCount > 0 && onlyMlAgrees ? (
+                          <div className="flex items-center justify-between gap-2 px-3 py-3 text-xs text-[var(--text-muted)]">
+                            <span>Ningún prop de este partido tiene coincidencia ML ✓ + L10.</span>
+                            <button
+                              type="button"
+                              onClick={() => setOnlyMlAgrees(false)}
+                              className="shrink-0 font-semibold text-amber-500 hover:underline cursor-pointer"
+                            >
+                              Ver todos ({entry.propsCount})
+                            </button>
+                          </div>
                         ) : (
                           <div className="flex items-center justify-between gap-2 px-3 py-3 text-xs text-[var(--text-muted)]">
                             <span>Sin líneas de props cacheadas para este partido.</span>
