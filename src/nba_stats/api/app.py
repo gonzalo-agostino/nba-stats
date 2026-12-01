@@ -30,6 +30,10 @@ from nba_stats.api.odds import (
 )
 from nba_stats.api.parlay import ParlayService, build_parlay_recommendations
 from nba_stats.api.schemas import (
+    ActualBoxscorePlayerRow,
+    ActualGameAuditSummary,
+    ActualGameBoxscoreResponse,
+    ActualGamePickAudit,
     AskRequest,
     AskResponse,
     ChatRequest,
@@ -981,6 +985,359 @@ def create_app(
             home_out_player_ids=home_outs,
             injuries_updated_at=inj_data.get("updated_at"),
             injuries_fallback=bool(inj_data.get("fallback", False)),
+        )
+
+    @app.get("/api/v1/games/actual-boxscore", response_model=ActualGameBoxscoreResponse)
+    def get_actual_game_boxscore(
+        game_id: str | None = Query(default=None),
+        game_date: str | None = Query(default=None),
+        away_team_id: int | None = Query(default=None),
+        home_team_id: int | None = Query(default=None),
+    ) -> ActualGameBoxscoreResponse:
+        """Return actual NBA boxscore and tracked_picks post-mortem audit if the game is already in DuckDB."""
+        with _connect_db() as con:
+            game_row = None
+            gid_clean = (game_id or "").strip()
+            if gid_clean:
+                rows = con.execute(
+                    """
+                    SELECT game_id, CAST(game_date AS VARCHAR), away_team_id, home_team_id, away_pts, home_pts
+                    FROM games
+                    WHERE game_id = ?
+                    LIMIT 1
+                    """,
+                    [gid_clean],
+                ).fetchall()
+                if rows:
+                    game_row = rows[0]
+
+            if game_row is None and game_date and away_team_id is not None and home_team_id is not None:
+                try:
+                    ref_d = date.fromisoformat(game_date.strip()[:10])
+                    rows = con.execute(
+                        """
+                        SELECT game_id, CAST(game_date AS VARCHAR), away_team_id, home_team_id, away_pts, home_pts
+                        FROM games
+                        WHERE game_date = ? AND away_team_id = ? AND home_team_id = ?
+                        LIMIT 1
+                        """,
+                        [ref_d, away_team_id, home_team_id],
+                    ).fetchall()
+                    if rows:
+                        game_row = rows[0]
+                except ValueError:
+                    pass
+
+            if game_row is None and gid_clean:
+                fallback_rows = con.execute(
+                    """
+                    SELECT
+                        game_id,
+                        CAST(MAX(game_date) AS VARCHAR) AS gdate,
+                        MAX(CASE WHEN NOT is_home THEN team_id END) AS away_tid,
+                        MAX(CASE WHEN is_home THEN team_id END) AS home_tid,
+                        SUM(CASE WHEN NOT is_home THEN COALESCE(pts, 0.0) ELSE 0.0 END) AS away_pts,
+                        SUM(CASE WHEN is_home THEN COALESCE(pts, 0.0) ELSE 0.0 END) AS home_pts
+                    FROM player_game_logs
+                    WHERE game_id = ?
+                    GROUP BY game_id
+                    LIMIT 1
+                    """,
+                    [gid_clean],
+                ).fetchall()
+                if fallback_rows and fallback_rows[0][2] is not None and fallback_rows[0][3] is not None:
+                    game_row = fallback_rows[0]
+
+            if game_row is None and game_date and away_team_id is not None and home_team_id is not None:
+                try:
+                    ref_d = date.fromisoformat(game_date.strip()[:10])
+                    fallback_rows = con.execute(
+                        """
+                        SELECT
+                            game_id,
+                            CAST(MAX(game_date) AS VARCHAR) AS gdate,
+                            ? AS away_tid,
+                            ? AS home_tid,
+                            SUM(CASE WHEN team_id = ? THEN COALESCE(pts, 0.0) ELSE 0.0 END) AS away_pts,
+                            SUM(CASE WHEN team_id = ? THEN COALESCE(pts, 0.0) ELSE 0.0 END) AS home_pts
+                        FROM player_game_logs
+                        WHERE game_date = ?
+                          AND team_id IN (?, ?)
+                        GROUP BY game_id
+                        LIMIT 1
+                        """,
+                        [
+                            away_team_id,
+                            home_team_id,
+                            away_team_id,
+                            home_team_id,
+                            ref_d,
+                            away_team_id,
+                            home_team_id,
+                        ],
+                    ).fetchall()
+                    if fallback_rows:
+                        game_row = fallback_rows[0]
+                except ValueError:
+                    pass
+
+            if game_row is None:
+                return ActualGameBoxscoreResponse(is_final=False)
+
+            db_gid = str(game_row[0])
+            db_date_iso = str(game_row[1])[:10]
+            db_away_id = int(game_row[2])
+            db_home_id = int(game_row[3])
+            db_away_pts = int(round(float(game_row[4]))) if game_row[4] is not None else None
+            db_home_pts = int(round(float(game_row[5]))) if game_row[5] is not None else None
+
+            log_rows = con.execute(
+                """
+                SELECT
+                    l.player_id,
+                    l.player_name,
+                    l.team_id,
+                    l.team_abbreviation,
+                    COALESCE(p.pos_group, 'UNK') AS pos_group,
+                    COALESCE(l.min, 0.0) AS min,
+                    COALESCE(l.pts, 0.0) AS pts,
+                    COALESCE(l.reb, 0.0) AS reb,
+                    COALESCE(l.ast, 0.0) AS ast,
+                    COALESCE(l.stl, 0.0) AS stl,
+                    COALESCE(l.blk, 0.0) AS blk,
+                    COALESCE(l.tov, 0.0) AS tov,
+                    COALESCE(l.pf, 0.0) AS pf,
+                    COALESCE(l.fgm, 0.0) AS fgm,
+                    COALESCE(l.fga, 0.0) AS fga,
+                    COALESCE(l.fg3m, 0.0) AS fg3m,
+                    COALESCE(l.fg3a, 0.0) AS fg3a,
+                    COALESCE(l.ftm, 0.0) AS ftm,
+                    COALESCE(l.fta, 0.0) AS fta,
+                    COALESCE(l.plus_minus, 0.0) AS plus_minus
+                FROM player_game_logs l
+                LEFT JOIN players p ON l.player_id = p.player_id
+                WHERE l.game_id = ?
+                  AND COALESCE(l.min, 0.0) > 0
+                ORDER BY l.min DESC, l.pts DESC
+                """,
+                [db_gid],
+            ).fetchall()
+
+            if not log_rows:
+                return ActualGameBoxscoreResponse(is_final=False)
+
+            team_abbrs = dict(
+                con.execute(
+                    "SELECT team_id, abbreviation FROM teams WHERE team_id IN (?, ?)",
+                    [db_away_id, db_home_id],
+                ).fetchall()
+            )
+            away_abbr = str(team_abbrs.get(db_away_id, "AWY"))
+            home_abbr = str(team_abbrs.get(db_home_id, "HME"))
+
+            if db_away_pts is None:
+                db_away_pts = int(round(sum(float(r[6]) for r in log_rows if int(r[2]) == db_away_id)))
+            if db_home_pts is None:
+                db_home_pts = int(round(sum(float(r[6]) for r in log_rows if int(r[2]) == db_home_id)))
+
+            margin = db_home_pts - db_away_pts
+            was_blowout = abs(margin) >= 15
+
+            # Fetch tracked picks belonging to this game
+            pick_rows = con.execute(
+                """
+                SELECT
+                    pick_id, player_id, player_name, team_abbreviation, opponent_abbreviation,
+                    stat, side, line, odds_decimal, projected_value, edge,
+                    status, actual_value, profit_units
+                FROM tracked_picks
+                WHERE game_id = ?
+                   OR (
+                       CAST(game_date AS VARCHAR) = ?
+                       AND team_abbreviation IN (?, ?)
+                       AND opponent_abbreviation IN (?, ?)
+                   )
+                ORDER BY ABS(edge) DESC
+                """,
+                [db_gid, db_date_iso, away_abbr, home_abbr, away_abbr, home_abbr],
+            ).fetchall()
+
+        # Index player actual logs by player_id
+        log_by_pid: dict[int, dict[str, float]] = {}
+        away_rows: list[ActualBoxscorePlayerRow] = []
+        home_rows: list[ActualBoxscorePlayerRow] = []
+        row_by_pid: dict[int, ActualBoxscorePlayerRow] = {}
+
+        for r in log_rows:
+            pid = int(r[0])
+            tid = int(r[2])
+            m_min, pts, reb, ast, stl, blk, tov, pf = [float(x) for x in r[5:13]]
+            fgm, fga, fg3m, fg3a, ftm, fta, pm = [float(x) for x in r[13:20]]
+            pra = pts + reb + ast
+            pr = pts + reb
+            pa = pts + ast
+            ra = reb + ast
+            log_by_pid[pid] = {
+                "min": m_min,
+                "pts": pts,
+                "reb": reb,
+                "ast": ast,
+                "pra": pra,
+                "pr": pr,
+                "pa": pa,
+                "ra": ra,
+                "stl": stl,
+                "blk": blk,
+                "tov": tov,
+                "pf": pf,
+                "fg3m": fg3m,
+            }
+            item = ActualBoxscorePlayerRow(
+                player_id=pid,
+                player_name=str(r[1]),
+                pos_group=str(r[4]),
+                min=round(m_min, 1),
+                pts=round(pts, 1),
+                reb=round(reb, 1),
+                ast=round(ast, 1),
+                pra=round(pra, 1),
+                pr=round(pr, 1),
+                pa=round(pa, 1),
+                ra=round(ra, 1),
+                stl=round(stl, 1),
+                blk=round(blk, 1),
+                tov=round(tov, 1),
+                pf=round(pf, 1),
+                fgm=round(fgm, 1),
+                fga=round(fga, 1),
+                fg3m=round(fg3m, 1),
+                fg3a=round(fg3a, 1),
+                ftm=round(ftm, 1),
+                fta=round(fta, 1),
+                plus_minus=round(pm, 1),
+                foul_trouble=pf >= 5.0,
+            )
+            row_by_pid[pid] = item
+            if tid == db_away_id:
+                away_rows.append(item)
+            elif tid == db_home_id:
+                home_rows.append(item)
+
+        audited_picks: list[ActualGamePickAudit] = []
+        seen_pick_ids: set[str] = set()
+        for pr_row in pick_rows:
+            pick_id = str(pr_row[0])
+            if pick_id in seen_pick_ids:
+                continue
+            seen_pick_ids.add(pick_id)
+
+            pid = int(pr_row[1])
+            stat = str(pr_row[5])
+            side = str(pr_row[6]).upper()
+            line_val = float(pr_row[7])
+            odds_dec = float(pr_row[8])
+            proj_val = float(pr_row[9])
+            edge_val = float(pr_row[10])
+            stored_status = str(pr_row[11])
+            stored_actual = float(pr_row[12]) if pr_row[12] is not None else None
+            stored_profit = float(pr_row[13]) if pr_row[13] is not None else None
+
+            plog = log_by_pid.get(pid)
+            if stored_actual is not None:
+                actual_val: float | None = round(stored_actual, 1)
+            elif plog is not None and stat in plog:
+                actual_val = round(plog[stat], 1)
+            else:
+                actual_val = None
+
+            status = stored_status
+            profit = stored_profit
+            if status == "PENDING" and actual_val is not None:
+                if abs(actual_val - line_val) < 1e-6:
+                    status = "PUSH"
+                    profit = 0.0
+                elif (side == "OVER" and actual_val > line_val) or (
+                    side == "UNDER" and actual_val < line_val
+                ):
+                    status = "WIN"
+                    profit = round(odds_dec - 1.0, 2)
+                else:
+                    status = "LOSS"
+                    profit = -1.0
+            elif status == "PENDING" and plog is None:
+                status = "VOID"
+                profit = 0.0
+
+            proj_err = round(actual_val - proj_val, 1) if actual_val is not None else None
+
+            # Concise post-mortem diagnostic for LOSS / VOID picks
+            diag: str | None = None
+            if status == "VOID":
+                diag = "DNP (no jugó)"
+            elif status == "LOSS" and plog is not None:
+                if plog["pf"] >= 5.0 and side == "OVER":
+                    diag = f"Foul trouble ({int(plog['pf'])} faltas)"
+                elif was_blowout and plog["min"] < 26.0 and side == "OVER":
+                    diag = f"Paliza (solo {int(round(plog['min']))}m)"
+                elif actual_val is not None and abs(actual_val - line_val) <= 1.0:
+                    diag = f"Por {abs(actual_val - line_val):.1f} de la línea"
+
+            audit_item = ActualGamePickAudit(
+                pick_id=pick_id,
+                player_id=pid,
+                player_name=str(pr_row[2]),
+                team_abbreviation=str(pr_row[3]),
+                opponent_abbreviation=str(pr_row[4]),
+                stat=stat,
+                side=side,
+                line=line_val,
+                odds_decimal=round(odds_dec, 2),
+                projected_value=round(proj_val, 1),
+                edge=round(edge_val, 1),
+                actual_value=actual_val,
+                proj_error=proj_err,
+                status=status,
+                profit_units=round(profit, 2) if profit is not None else None,
+                diagnostic_note=diag,
+            )
+            audited_picks.append(audit_item)
+            if pid in row_by_pid:
+                row_by_pid[pid].picks.append(audit_item)
+
+        wins = sum(1 for p in audited_picks if p.status == "WIN")
+        losses = sum(1 for p in audited_picks if p.status == "LOSS")
+        pushes = sum(1 for p in audited_picks if p.status == "PUSH")
+        voids = sum(1 for p in audited_picks if p.status == "VOID")
+        pending = sum(1 for p in audited_picks if p.status == "PENDING")
+        decided = wins + losses
+        net_u = round(sum(float(p.profit_units or 0.0) for p in audited_picks), 2)
+        wr = round((wins / decided) * 100.0, 1) if decided > 0 else None
+
+        return ActualGameBoxscoreResponse(
+            is_final=True,
+            game_id=db_gid,
+            game_date=db_date_iso,
+            away_team_id=db_away_id,
+            away_abbreviation=away_abbr,
+            away_pts=db_away_pts,
+            home_team_id=db_home_id,
+            home_abbreviation=home_abbr,
+            home_pts=db_home_pts,
+            margin=margin,
+            was_blowout=was_blowout,
+            away_rows=away_rows,
+            home_rows=home_rows,
+            audit_summary=ActualGameAuditSummary(
+                total=len(audited_picks),
+                wins=wins,
+                losses=losses,
+                pushes=pushes,
+                voids=voids,
+                pending=pending,
+                win_rate_pct=wr,
+                net_units=net_u,
+            ),
+            picks=audited_picks,
         )
 
     @app.get("/api/v1/players/{player_id}/profile", response_model=PlayerProfileResponse)

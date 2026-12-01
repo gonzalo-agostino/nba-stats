@@ -465,6 +465,101 @@ export function simulateGame(payload: GameSimulationRequest): Promise<GameSimula
   });
 }
 
+export interface ActualGamePickAudit {
+  pick_id: string;
+  player_id: number;
+  player_name: string;
+  team_abbreviation: string;
+  opponent_abbreviation: string;
+  stat: string;
+  side: "OVER" | "UNDER" | string;
+  line: number;
+  odds_decimal: number;
+  projected_value: number;
+  edge: number;
+  actual_value: number | null;
+  proj_error: number | null;
+  status: "WIN" | "LOSS" | "PUSH" | "VOID" | "PENDING" | string;
+  profit_units: number | null;
+  diagnostic_note: string | null;
+}
+
+export interface ActualBoxscorePlayerRow {
+  player_id: number;
+  player_name: string;
+  pos_group: string;
+  min: number;
+  pts: number;
+  reb: number;
+  ast: number;
+  pra: number;
+  pr: number;
+  pa: number;
+  ra: number;
+  stl: number;
+  blk: number;
+  tov: number;
+  pf: number;
+  fgm: number;
+  fga: number;
+  fg3m: number;
+  fg3a: number;
+  ftm: number;
+  fta: number;
+  plus_minus: number;
+  foul_trouble: boolean;
+  picks: ActualGamePickAudit[];
+}
+
+export interface ActualGameAuditSummary {
+  total: number;
+  wins: number;
+  losses: number;
+  pushes: number;
+  voids: number;
+  pending: number;
+  win_rate_pct: number | null;
+  net_units: number;
+}
+
+export interface ActualGameBoxscoreResponse {
+  is_final: boolean;
+  game_id: string | null;
+  game_date: string | null;
+  away_team_id: number | null;
+  away_abbreviation: string | null;
+  away_pts: number | null;
+  home_team_id: number | null;
+  home_abbreviation: string | null;
+  home_pts: number | null;
+  margin: number | null;
+  was_blowout: boolean;
+  away_rows: ActualBoxscorePlayerRow[];
+  home_rows: ActualBoxscorePlayerRow[];
+  audit_summary: ActualGameAuditSummary;
+  picks: ActualGamePickAudit[];
+}
+
+export function fetchActualGameBoxscore(params: {
+  gameId?: string | null;
+  gameDate?: string | null;
+  awayTeamId?: number | null;
+  homeTeamId?: number | null;
+}): Promise<ActualGameBoxscoreResponse> {
+  const sp = new URLSearchParams();
+  if (params.gameId) sp.set("game_id", params.gameId);
+  if (params.gameDate) sp.set("game_date", params.gameDate);
+  if (params.awayTeamId !== null && params.awayTeamId !== undefined) {
+    sp.set("away_team_id", String(params.awayTeamId));
+  }
+  if (params.homeTeamId !== null && params.homeTeamId !== undefined) {
+    sp.set("home_team_id", String(params.homeTeamId));
+  }
+  return requestJson<ActualGameBoxscoreResponse>(
+    `/api/v1/games/actual-boxscore?${sp.toString()}`
+  );
+}
+
 export function fetchTodaySlate(gameDate?: string): Promise<TodaySlateResponse> {
   const query = gameDate ? `?game_date=${encodeURIComponent(gameDate)}` : "";
   return requestJson<TodaySlateResponse>(`/api/v1/slate/today${query}`);

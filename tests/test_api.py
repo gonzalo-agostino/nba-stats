@@ -237,6 +237,54 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     assert away_by_id[102]["market_lines"]["pts"]["line"] == 12.5
     assert len(gs["top_game_edges"]) >= 1
 
+    # Post-Partido Actual Boxscore & Picks Audit endpoint
+    with _duckdb.connect(str(settings.duckdb_path)) as con:
+        sample_game = con.execute(
+            """
+            SELECT game_id, CAST(game_date AS VARCHAR)
+            FROM player_game_logs
+            WHERE player_id = 102
+            ORDER BY game_date DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        assert sample_game is not None
+        sample_gid = str(sample_game[0])
+        sample_gdate = str(sample_game[1])[:10]
+        con.execute(
+            """
+            INSERT OR REPLACE INTO tracked_picks (
+                pick_id, game_date, game_id, player_id, player_name,
+                team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                line, side, odds_decimal, projected_value, edge,
+                status, actual_value, profit_units, created_at, graded_at
+            ) VALUES ('audit_test_1', ?, ?, 102, 'Jamal Murray', 'DEN', 'LAL',
+                      'pts', 'fanduel', 10.5, 'OVER', 1.90, 18.0, 7.5,
+                      'PENDING', NULL, NULL, ?, NULL)
+            """,
+            [sample_gdate, sample_gid, now_ts],
+        )
+
+    actual_resp = client.get(
+        "/api/v1/games/actual-boxscore",
+        params={"game_id": sample_gid},
+    )
+    assert actual_resp.status_code == 200
+    act = actual_resp.json()
+    assert act["is_final"] is True
+    assert act["away_pts"] is not None and act["home_pts"] is not None
+    assert len(act["away_rows"]) + len(act["home_rows"]) > 0
+    assert act["audit_summary"]["total"] >= 1
+    assert len(act["picks"]) >= 1
+
+    # Non-existent future game returns is_final=False cleanly
+    not_final = client.get(
+        "/api/v1/games/actual-boxscore",
+        params={"game_id": "0099999999"},
+    )
+    assert not_final.status_code == 200
+    assert not_final.json()["is_final"] is False
+
     # Player profile (splits + recent game logs)
     prof_resp = client.get("/api/v1/players/102/profile")
     assert prof_resp.status_code == 200

@@ -25,12 +25,14 @@ import {
 import {
   askAgent,
   explainScenario,
+  fetchActualGameBoxscore,
   fetchHealth,
   fetchTeams,
   fetchTodaySlate,
   searchPlayers,
   simulateGame,
   syncWarehouse,
+  type ActualGameBoxscoreResponse,
   type AskResponse,
   type ExplainResponse,
   type GameSimulationResponse,
@@ -41,6 +43,7 @@ import {
   type TeamItem,
   type TeamSimulationResponse,
 } from "@/lib/api";
+import { ActualGameBoxscoreView } from "@/components/ActualGameBoxscoreView";
 import { AiAnalysisBlock } from "@/components/AiAnalysisBlock";
 import { ChatCopilot } from "@/components/ChatCopilot";
 import { ParlayBuilderModal } from "@/components/ParlayBuilderModal";
@@ -95,8 +98,10 @@ export function App() {
   const [homeOutIds, setHomeOutIds] = useState<number[] | null>(null);
   const [autoApplyInjuries, setAutoApplyInjuries] = useState(true);
 
-  // Full game simulation result
+  // Full game simulation result & post-game actual boxscore audit
   const [gameData, setGameData] = useState<GameSimulationResponse | null>(null);
+  const [actualBoxscore, setActualBoxscore] = useState<ActualGameBoxscoreResponse | null>(null);
+  const [gameViewMode, setGameViewMode] = useState<"sim" | "actual">("sim");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -324,6 +329,41 @@ export function App() {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [awayTeamId, homeTeamId, slateDate, awayOutIds, homeOutIds, autoApplyInjuries, awayB2B, homeB2B, syncVersion]);
+
+  // Check if selected game already has final boxscore in DuckDB (auto-switch to Post-Partido Audit)
+  useEffect(() => {
+    if (awayTeamId === null || homeTeamId === null) {
+      setActualBoxscore(null);
+      setGameViewMode("sim");
+      return;
+    }
+    let cancelled = false;
+    void fetchActualGameBoxscore({
+      gameId: selectedGameId,
+      gameDate: slateDate || undefined,
+      awayTeamId,
+      homeTeamId,
+    })
+      .then((res) => {
+        if (cancelled) return;
+        if (res.is_final) {
+          setActualBoxscore(res);
+          setGameViewMode("actual");
+        } else {
+          setActualBoxscore(null);
+          setGameViewMode("sim");
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setActualBoxscore(null);
+          setGameViewMode("sim");
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedGameId, slateDate, awayTeamId, homeTeamId, syncVersion]);
 
   function handleSelectPlayerFromSearch(player: PlayerSearchItem) {
     setDropdownOpen(false);
@@ -859,11 +899,38 @@ export function App() {
               <div className="text-xs text-[var(--text-muted)]">{awayTeamObj.full_name}</div>
             </div>
 
-            <div className="flex flex-col items-center">
+            <div className="flex flex-col items-center gap-1">
               <span className="num text-xs font-medium text-[var(--text-secondary)]">
-                {activeGame?.game_status ?? ""}
+                {actualBoxscore?.is_final ? "Final" : activeGame?.game_status ?? ""}
               </span>
-              {loading ? (
+              {actualBoxscore?.is_final ? (
+                <div className="inline-flex h-7 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-0.5 text-[11px]">
+                  <button
+                    type="button"
+                    onClick={() => setGameViewMode("actual")}
+                    className={cn(
+                      "rounded px-2 font-semibold transition-colors cursor-pointer",
+                      gameViewMode === "actual"
+                        ? "bg-emerald-600 text-white"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    )}
+                  >
+                    Boxscore Real
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setGameViewMode("sim")}
+                    className={cn(
+                      "rounded px-2 font-semibold transition-colors cursor-pointer",
+                      gameViewMode === "sim"
+                        ? "bg-amber-500 text-slate-950"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    )}
+                  >
+                    Simulador
+                  </button>
+                </div>
+              ) : loading ? (
                 <span className="mt-0.5 inline-flex items-center gap-1 text-[10px] text-amber-500">
                   <Loader2 className="h-3 w-3 animate-spin" />
                   Actualizando
@@ -886,8 +953,14 @@ export function App() {
           </div>
         ) : null}
 
-        {/* 4. Pace & Defense Summary Card + Unified "Si no juegan" Bar */}
-        {gameData ? (
+        {/* 4. Post-Partido Actual Boxscore Audit OR Pre-Partido What-If Simulator */}
+        {gameViewMode === "actual" && actualBoxscore?.is_final ? (
+          <ActualGameBoxscoreView
+            data={actualBoxscore}
+            awayTeamName={awayTeamObj?.full_name}
+            homeTeamName={homeTeamObj?.full_name}
+          />
+        ) : gameData ? (
           <div className="relative mb-4">
             {loading &&
             (gameData.away.team_id !== awayTeamId || gameData.home.team_id !== homeTeamId) ? (

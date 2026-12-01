@@ -197,6 +197,81 @@ class GameSimulationResponse(BaseModel):
     injuries_fallback: bool = False
 
 
+class ActualGamePickAudit(BaseModel):
+    pick_id: str
+    player_id: int
+    player_name: str
+    team_abbreviation: str
+    opponent_abbreviation: str
+    stat: str
+    side: str
+    line: float
+    odds_decimal: float
+    projected_value: float
+    edge: float
+    actual_value: float | None = None
+    proj_error: float | None = None
+    status: str
+    profit_units: float | None = None
+    diagnostic_note: str | None = None
+
+
+class ActualBoxscorePlayerRow(BaseModel):
+    player_id: int
+    player_name: str
+    pos_group: str
+    min: float
+    pts: float
+    reb: float
+    ast: float
+    pra: float
+    pr: float
+    pa: float
+    ra: float
+    stl: float
+    blk: float
+    tov: float
+    pf: float
+    fgm: float
+    fga: float
+    fg3m: float
+    fg3a: float
+    ftm: float
+    fta: float
+    plus_minus: float
+    foul_trouble: bool = False
+    picks: list[ActualGamePickAudit] = Field(default_factory=list)
+
+
+class ActualGameAuditSummary(BaseModel):
+    total: int = 0
+    wins: int = 0
+    losses: int = 0
+    pushes: int = 0
+    voids: int = 0
+    pending: int = 0
+    win_rate_pct: float | None = None
+    net_units: float = 0.0
+
+
+class ActualGameBoxscoreResponse(BaseModel):
+    is_final: bool = False
+    game_id: str | None = None
+    game_date: str | None = None
+    away_team_id: int | None = None
+    away_abbreviation: str | None = None
+    away_pts: int | None = None
+    home_team_id: int | None = None
+    home_abbreviation: str | None = None
+    home_pts: int | None = None
+    margin: int | None = None
+    was_blowout: bool = False
+    away_rows: list[ActualBoxscorePlayerRow] = Field(default_factory=list)
+    home_rows: list[ActualBoxscorePlayerRow] = Field(default_factory=list)
+    audit_summary: ActualGameAuditSummary = Field(default_factory=ActualGameAuditSummary)
+    picks: list[ActualGamePickAudit] = Field(default_factory=list)
+
+
 class SlateGameItem(BaseModel):
     game_id: str
     away_team_id: int
