@@ -89,6 +89,8 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     settings.auth_password = "test-owner-password"
     settings.auth_token_secret = "test-signing-secret-32-bytes-minimum-key"
     settings.cron_api_token = "test-cron-secret-token-24-chars-min"
+    settings.hf_dataset_repo = None
+    settings.hf_token = None
     sim = WhatIfSimulator(settings=settings)
     graph = build_prediction_graph(
         simulator=sim,

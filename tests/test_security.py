@@ -112,6 +112,8 @@ def _build_secured_client(
         auth_bypass_local=auth_bypass_local,
         rate_limit_enabled=rate_limit_enabled,
         the_odds_api_key=None,
+        hf_dataset_repo=None,
+        hf_token=None,
     )
     mock_odds = odds_service or MagicMock(spec=OddsService)
     if odds_service is None:

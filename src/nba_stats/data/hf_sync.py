@@ -30,6 +30,8 @@ class HFStorageSync:
 
     @property
     def enabled(self) -> bool:
+        if (self.settings.app_env or "").strip().lower() == "test":
+            return False
         return bool(self.repo_id and self.token)
 
     def _get_api(self):
