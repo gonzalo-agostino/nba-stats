@@ -466,10 +466,11 @@ class ParlayService:
                     side = str(lg["side"]).upper()
 
                     gid = str(lg.get("game_id") or "").strip()
-                    if gid:
+                    is_synthetic_gid = (not gid) or gid.lower().startswith("espn_")
+                    if not is_synthetic_gid:
                         log_rows = con.execute(
                             """
-                            SELECT min, pts, reb, ast, stl, blk, tov, fg3m
+                            SELECT game_id, min, pts, reb, ast, stl, blk, tov, fg3m
                             FROM player_game_logs
                             WHERE player_id = ?
                               AND game_id = ?
@@ -480,7 +481,7 @@ class ParlayService:
                     else:
                         log_rows = con.execute(
                             """
-                            SELECT min, pts, reb, ast, stl, blk, tov, fg3m
+                            SELECT game_id, min, pts, reb, ast, stl, blk, tov, fg3m
                             FROM player_game_logs
                             WHERE player_id = ?
                               AND game_date = ?
@@ -490,13 +491,38 @@ class ParlayService:
                         ).fetchall()
 
                     if not log_rows:
-                        day_games = int(
-                            con.execute(
-                                "SELECT COUNT(*) FROM games WHERE game_date = ?",
-                                [gdate],
-                            ).fetchall()[0][0]
-                        )
-                        if day_games > 0 and gdate < date.today():
+                        if not is_synthetic_gid:
+                            game_ingested = int(
+                                con.execute(
+                                    "SELECT COUNT(*) FROM player_game_logs WHERE game_id = ?",
+                                    [gid],
+                                ).fetchall()[0][0]
+                            )
+                        else:
+                            t_abbr = str(lg.get("team_abbreviation") or "").strip().upper()
+                            o_abbr = str(lg.get("opponent_abbreviation") or "").strip().upper()
+                            if t_abbr or o_abbr:
+                                team_rows = con.execute(
+                                    """
+                                    SELECT game_id
+                                    FROM player_game_logs
+                                    WHERE game_date = ?
+                                      AND UPPER(team_abbreviation) IN (?, ?)
+                                    LIMIT 1
+                                    """,
+                                    [gdate, t_abbr, o_abbr],
+                                ).fetchall()
+                                game_ingested = len(team_rows)
+                                if team_rows:
+                                    lg["game_id"] = str(team_rows[0][0])
+                            else:
+                                game_ingested = int(
+                                    con.execute(
+                                        "SELECT COUNT(*) FROM games WHERE game_date = ?",
+                                        [gdate],
+                                    ).fetchall()[0][0]
+                                )
+                        if game_ingested > 0 and gdate < date.today():
                             lg["status"] = "VOID"
                             lg["actual_value"] = None
                             any_changed = True
@@ -506,8 +532,11 @@ class ParlayService:
                             any_changed = True
                         continue
 
+                    if is_synthetic_gid and log_rows[0][0]:
+                        lg["game_id"] = str(log_rows[0][0]).strip()
+
                     m_min, pts, reb, ast, stl, blk, tov, fg3m = [
-                        float(x or 0.0) for x in log_rows[0]
+                        float(x or 0.0) for x in log_rows[0][1:]
                     ]
                     if m_min <= 0.0:
                         lg["status"] = "VOID"
@@ -600,6 +629,135 @@ class ParlayService:
             "wins": wins,
             "losses": losses,
             "voids": voids,
+        }
+
+    def manual_grade_leg(
+        self,
+        parlay_id: str,
+        pick_id: str,
+        status: str | None = None,
+        actual_value: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Manually grade a single leg of a saved parlay and recompute overall parlay status/profit."""
+        if status is None and actual_value is None:
+            raise ValueError("Debés indicar un estado o un valor real para la pata.")
+
+        now_ts = datetime.now(UTC).replace(tzinfo=None)
+        with self._connect_rw() as con:
+            row = con.execute(
+                """
+                SELECT
+                    parlay_id, CAST(game_date AS VARCHAR), label, target_odds,
+                    combined_odds, estimated_prob, stake_units, legs_json,
+                    CAST(created_at AS VARCHAR)
+                FROM tracked_parlays
+                WHERE parlay_id = ?
+                LIMIT 1
+                """,
+                [parlay_id],
+            ).fetchone()
+            if row is None:
+                return None
+
+            legs: list[dict[str, Any]] = json.loads(row[7])
+            target_leg: dict[str, Any] | None = None
+            for lg in legs:
+                if str(lg.get("pick_id")) == pick_id:
+                    target_leg = lg
+                    break
+            if target_leg is None:
+                raise KeyError(f"Pata '{pick_id}' no encontrada en la combinada '{parlay_id}'.")
+
+            line = float(target_leg["line"])
+            side = str(target_leg["side"]).upper()
+            clean_actual = round(float(actual_value), 2) if actual_value is not None else None
+
+            if status is not None:
+                raw_status = str(status).strip().upper()
+                new_leg_status = "VOID" if raw_status == "PUSH" else raw_status
+            else:
+                assert clean_actual is not None
+                if abs(clean_actual - line) < 1e-6:
+                    new_leg_status = "VOID"
+                elif (side == "OVER" and clean_actual > line) or (
+                    side == "UNDER" and clean_actual < line
+                ):
+                    new_leg_status = "WIN"
+                else:
+                    new_leg_status = "LOSS"
+
+            if new_leg_status not in ("WIN", "LOSS", "VOID", "PENDING"):
+                raise ValueError(f"Estado inválido: {new_leg_status}")
+
+            target_leg["status"] = new_leg_status
+            target_leg["actual_value"] = None if new_leg_status == "PENDING" else clean_actual
+
+            l_won = sum(1 for lg in legs if lg.get("status") == "WIN")
+            l_lost = sum(1 for lg in legs if lg.get("status") == "LOSS")
+            l_void = sum(1 for lg in legs if lg.get("status") == "VOID")
+            l_pending = sum(1 for lg in legs if lg.get("status") in (None, "PENDING"))
+
+            eff_odds = 1.0
+            for lg in legs:
+                if lg.get("status") != "VOID":
+                    eff_odds *= max(1.01, float(lg["odds_decimal"]))
+            eff_odds = round(eff_odds, 2)
+
+            stake = float(row[6] or 1.0)
+            new_status = "PENDING"
+            profit: float | None = None
+            graded_at = None
+
+            if l_lost > 0:
+                new_status = "LOSS"
+                profit = round(-stake, 2)
+                graded_at = now_ts
+            elif l_pending == 0:
+                if l_won > 0:
+                    new_status = "WIN"
+                    profit = round(stake * (eff_odds - 1.0), 2)
+                else:
+                    new_status = "VOID"
+                    profit = 0.0
+                graded_at = now_ts
+
+            con.execute(
+                """
+                UPDATE tracked_parlays
+                SET legs_json = ?, status = ?, legs_won = ?, legs_lost = ?,
+                    legs_void = ?, effective_odds = ?, profit_units = ?, graded_at = ?
+                WHERE parlay_id = ?
+                """,
+                [
+                    json.dumps(legs, ensure_ascii=False),
+                    new_status,
+                    l_won,
+                    l_lost,
+                    l_void,
+                    eff_odds,
+                    profit,
+                    graded_at,
+                    parlay_id,
+                ],
+            )
+
+        return {
+            "parlay_id": str(row[0]),
+            "game_date": str(row[1])[:10],
+            "label": str(row[2]),
+            "target_odds": float(row[3]) if row[3] is not None else None,
+            "combined_odds": float(row[4]),
+            "estimated_prob": float(row[5]) if row[5] is not None else None,
+            "stake_units": stake,
+            "legs": legs,
+            "status": new_status,
+            "legs_won": l_won,
+            "legs_lost": l_lost,
+            "legs_void": l_void,
+            "legs_total": len(legs),
+            "effective_odds": eff_odds,
+            "profit_units": profit,
+            "created_at": str(row[8])[:19],
         }
 
     def get_parlay_history(self, limit: int = 100) -> dict[str, Any]:

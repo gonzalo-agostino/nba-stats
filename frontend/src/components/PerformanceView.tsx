@@ -1,11 +1,14 @@
 import { useEffect, useState } from "react";
-import { Calendar, CheckCircle2, Layers, Loader2, RefreshCw, ShieldCheck, Trash2, TrendingUp } from "lucide-react";
+import { Calendar, CheckCircle2, Layers, Loader2, Pencil, RefreshCw, ShieldCheck, Trash2, TrendingUp, X } from "lucide-react";
 import {
   deleteTrackedParlay,
   fetchPropsPerformance,
   fetchTrackedParlays,
   gradeTrackedPicks,
+  manualGradeParlayLeg,
+  manualGradePick,
   snapshotDailyProps,
+  type ManualGradePayload,
   type ParlayHistoryResponse,
   type PerformanceSummaryResponse,
   type PropsSnapshotResponse,
@@ -65,6 +68,10 @@ export function PerformanceView({
   const [statFilter, setStatFilter] = useState<string>("ALL");
   const [selectedDate, setSelectedDate] = useState<string>("ALL");
   const [visibleCount, setVisibleCount] = useState<number>(100);
+  const [editingPickId, setEditingPickId] = useState<string | null>(null);
+  const [editingParlayLegKey, setEditingParlayLegKey] = useState<string | null>(null);
+  const [manualActualInput, setManualActualInput] = useState<string>("");
+  const [manualSavingKey, setManualSavingKey] = useState<string | null>(null);
 
   async function loadPerformance(dateOverride?: string, silent = false) {
     if (!silent) {
@@ -99,6 +106,84 @@ export function PerformanceView({
       await loadPerformance();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error eliminando combinada.");
+    }
+  }
+
+  function openPickEditor(pickId: string, currentActual: number | null) {
+    if (editingPickId === pickId) {
+      setEditingPickId(null);
+      setManualActualInput("");
+      return;
+    }
+    setEditingParlayLegKey(null);
+    setEditingPickId(pickId);
+    setManualActualInput(currentActual !== null ? String(currentActual) : "");
+  }
+
+  function openParlayLegEditor(parlayId: string, pickId: string, currentActual?: number | null) {
+    const key = `${parlayId}::${pickId}`;
+    if (editingParlayLegKey === key) {
+      setEditingParlayLegKey(null);
+      setManualActualInput("");
+      return;
+    }
+    setEditingPickId(null);
+    setEditingParlayLegKey(key);
+    setManualActualInput(
+      currentActual !== null && currentActual !== undefined ? String(currentActual) : ""
+    );
+  }
+
+  async function handleManualGradePick(pickId: string, payload: ManualGradePayload) {
+    if (manualSavingKey) return;
+    setManualSavingKey(pickId);
+    setError(null);
+    try {
+      const updated = await manualGradePick(pickId, payload);
+      setEditingPickId(null);
+      setManualActualInput("");
+      const statusLabel =
+        updated.status === "WIN"
+          ? "GANADO"
+          : updated.status === "LOSS"
+          ? "PERDIDO"
+          : updated.status === "PENDING"
+          ? "PENDIENTE"
+          : updated.status;
+      setBanner(
+        `Pick calificado manualmente (0 créditos): ${updated.player_name} ${updated.side} ${updated.line.toFixed(1)} ${updated.stat.toUpperCase()} → ${statusLabel}${
+          updated.actual_value !== null ? ` (Real: ${updated.actual_value})` : ""
+        }.`
+      );
+      await loadPerformance(selectedDate, true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error calificando pick manualmente.");
+    } finally {
+      setManualSavingKey(null);
+    }
+  }
+
+  async function handleManualGradeParlayLeg(
+    parlayId: string,
+    pickId: string,
+    payload: ManualGradePayload
+  ) {
+    const key = `${parlayId}::${pickId}`;
+    if (manualSavingKey) return;
+    setManualSavingKey(key);
+    setError(null);
+    try {
+      const updated = await manualGradeParlayLeg(parlayId, pickId, payload);
+      setEditingParlayLegKey(null);
+      setManualActualInput("");
+      setBanner(
+        `Pata calificada manualmente (0 créditos) · Combinada "${updated.label}": ${updated.status}.`
+      );
+      await loadPerformance(selectedDate, true);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Error calificando pata manualmente.");
+    } finally {
+      setManualSavingKey(null);
     }
   }
 
@@ -494,68 +579,154 @@ export function PerformanceView({
                   </div>
 
                   <div className="divide-y divide-[var(--border-hairline)]">
-                    {parlay.legs.map((lg) => (
-                      <div
-                        key={lg.pick_id}
-                        className="flex items-center justify-between gap-2 py-1.5 text-xs"
-                      >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <PlayerAvatar playerId={lg.player_id} name={lg.player_name} size="sm" />
-                          <div className="min-w-0">
-                            <span className="font-medium text-[var(--text-primary)]">
-                              {lg.player_name}
-                            </span>{" "}
-                            <span className="num text-[10px] text-[var(--text-muted)]">
-                              ({lg.team_abbreviation} vs {lg.opponent_abbreviation})
-                            </span>
-                            <div className="num text-[11px]">
-                              <span
-                                className={cn(
-                                  "font-semibold",
-                                  lg.side === "OVER"
-                                    ? "text-emerald-600 dark:text-emerald-400"
-                                    : "text-sky-600 dark:text-sky-400"
-                                )}
-                              >
-                                {lg.side} {lg.line.toFixed(1)}{" "}
-                                {lg.stat === "fg3m" ? "3PM" : lg.stat.toUpperCase()}
+                    {parlay.legs.map((lg) => {
+                      const legKey = `${parlay.parlay_id}::${lg.pick_id}`;
+                      const isEditingLeg = editingParlayLegKey === legKey;
+                      const isSavingLeg = manualSavingKey === legKey;
+                      return (
+                      <div key={lg.pick_id} className="py-1.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <PlayerAvatar playerId={lg.player_id} name={lg.player_name} size="sm" />
+                            <div className="min-w-0">
+                              <span className="font-medium text-[var(--text-primary)]">
+                                {lg.player_name}
                               </span>{" "}
-                              <span className="text-[var(--text-muted)]">
-                                @{lg.odds_decimal.toFixed(2)}
+                              <span className="num text-[10px] text-[var(--text-muted)]">
+                                ({lg.team_abbreviation} vs {lg.opponent_abbreviation})
                               </span>
+                              <div className="num text-[11px]">
+                                <span
+                                  className={cn(
+                                    "font-semibold",
+                                    lg.side === "OVER"
+                                      ? "text-emerald-600 dark:text-emerald-400"
+                                      : "text-sky-600 dark:text-sky-400"
+                                  )}
+                                >
+                                  {lg.side} {lg.line.toFixed(1)}{" "}
+                                  {lg.stat === "fg3m" ? "3PM" : lg.stat.toUpperCase()}
+                                </span>{" "}
+                                <span className="text-[var(--text-muted)]">
+                                  @{lg.odds_decimal.toFixed(2)}
+                                </span>
+                              </div>
                             </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 num text-[11px] shrink-0">
+                            {lg.actual_value !== null && lg.actual_value !== undefined ? (
+                              <span className="font-semibold text-[var(--text-primary)]">
+                                Real: {lg.actual_value.toFixed(0)}
+                              </span>
+                            ) : null}
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openParlayLegEditor(parlay.parlay_id, lg.pick_id, lg.actual_value)
+                              }
+                              title="Calificar pata manualmente (0 créditos)"
+                              className={cn(
+                                "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer hover:opacity-80",
+                                lg.status === "WIN"
+                                  ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                                  : lg.status === "LOSS"
+                                  ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                                  : lg.status === "VOID"
+                                  ? "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                                  : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                              )}
+                            >
+                              <span>
+                                {lg.status === "WIN"
+                                  ? "✓"
+                                  : lg.status === "LOSS"
+                                  ? "✕"
+                                  : lg.status === "VOID"
+                                  ? "VOID"
+                                  : "PEND"}
+                              </span>
+                              <Pencil className="h-2.5 w-2.5 opacity-70" />
+                            </button>
                           </div>
                         </div>
 
-                        <div className="flex items-center gap-2 num text-[11px] shrink-0">
-                          {lg.actual_value !== null && lg.actual_value !== undefined ? (
-                            <span className="font-semibold text-[var(--text-primary)]">
-                              Real: {lg.actual_value.toFixed(0)}
-                            </span>
-                          ) : null}
-                          <span
-                            className={cn(
-                              "rounded px-1.5 py-0.5 text-[10px] font-semibold",
-                              lg.status === "WIN"
-                                ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                                : lg.status === "LOSS"
-                                ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                                : lg.status === "VOID"
-                                ? "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
-                                : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                            )}
-                          >
-                            {lg.status === "WIN"
-                              ? "✓"
-                              : lg.status === "LOSS"
-                              ? "✕"
-                              : lg.status === "VOID"
-                              ? "VOID"
-                              : "PEND"}
-                          </span>
-                        </div>
+                        {isEditingLeg ? (
+                          <div className="mt-2 flex flex-wrap items-center justify-end gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5">
+                            <form
+                              onSubmit={(e) => {
+                                e.preventDefault();
+                                const parsed = Number(manualActualInput.replace(",", "."));
+                                if (!Number.isFinite(parsed) || parsed < 0) {
+                                  setError("Ingresá un valor numérico válido (ej. 24).");
+                                  return;
+                                }
+                                void handleManualGradeParlayLeg(parlay.parlay_id, lg.pick_id, {
+                                  actual_value: parsed,
+                                });
+                              }}
+                              className="flex items-center gap-1"
+                            >
+                              <input
+                                type="number"
+                                step="any"
+                                min="0"
+                                value={manualActualInput}
+                                onChange={(e) => setManualActualInput(e.target.value)}
+                                placeholder="Real"
+                                aria-label="Valor real de la pata"
+                                className="num h-6 w-16 rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1.5 text-[11px] text-[var(--text-primary)]"
+                              />
+                              <button
+                                type="submit"
+                                disabled={isSavingLeg}
+                                className="h-6 rounded bg-[var(--accent)] px-2 text-[10px] font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                              >
+                                OK
+                              </button>
+                            </form>
+                            <span className="text-[10px] text-[var(--text-muted)]">o</span>
+                            {(
+                              [
+                                { st: "WIN", label: "✓", cls: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/25" },
+                                { st: "LOSS", label: "✕", cls: "bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25" },
+                                { st: "VOID", label: "VOID", cls: "bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:bg-[var(--border-hairline)]" },
+                                { st: "PENDING", label: "PEND", cls: "bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25" },
+                              ] as const
+                            ).map((opt) => (
+                              <button
+                                key={opt.st}
+                                type="button"
+                                disabled={isSavingLeg}
+                                onClick={() =>
+                                  void handleManualGradeParlayLeg(parlay.parlay_id, lg.pick_id, {
+                                    status: opt.st,
+                                  })
+                                }
+                                className={cn(
+                                  "h-6 rounded px-2 text-[10px] font-semibold disabled:opacity-50 cursor-pointer",
+                                  opt.cls
+                                )}
+                              >
+                                {opt.label}
+                              </button>
+                            ))}
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingParlayLegKey(null);
+                                setManualActualInput("");
+                              }}
+                              aria-label="Cerrar editor"
+                              className="inline-flex h-6 w-6 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                            >
+                              <X className="h-3 w-3" />
+                            </button>
+                          </div>
+                        ) : null}
                       </div>
-                    ))}
+                      );
+                    })}
                   </div>
                 </div>
               ))}
@@ -898,7 +1069,10 @@ export function PerformanceView({
           <>
             {/* Mobile Pick Cards (< md) */}
             <div className="divide-y divide-[var(--border-hairline)] md:hidden">
-              {visiblePicks.map((p) => (
+              {visiblePicks.map((p) => {
+                const isEditing = editingPickId === p.pick_id;
+                const isSaving = manualSavingKey === p.pick_id;
+                return (
                 <div key={p.pick_id} className="space-y-2 px-3.5 py-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-2 min-w-0">
@@ -912,9 +1086,12 @@ export function PerformanceView({
                         </div>
                       </div>
                     </div>
-                    <span
+                    <button
+                      type="button"
+                      onClick={() => openPickEditor(p.pick_id, p.actual_value)}
+                      title="Calificar manualmente (0 créditos)"
                       className={cn(
-                        "shrink-0 rounded px-1.5 py-0.5 text-[10px] font-semibold",
+                        "inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer hover:opacity-80",
                         p.status === "WIN"
                           ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                           : p.status === "LOSS"
@@ -924,14 +1101,17 @@ export function PerformanceView({
                           : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
                       )}
                     >
-                      {p.status === "WIN"
-                        ? "GANADO"
-                        : p.status === "LOSS"
-                        ? "PERDIDO"
-                        : p.status === "PENDING"
-                        ? "PENDIENTE"
-                        : p.status}
-                    </span>
+                      <span>
+                        {p.status === "WIN"
+                          ? "GANADO"
+                          : p.status === "LOSS"
+                          ? "PERDIDO"
+                          : p.status === "PENDING"
+                          ? "PENDIENTE"
+                          : p.status}
+                      </span>
+                      <Pencil className="h-2.5 w-2.5 opacity-70" />
+                    </button>
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] num">
@@ -973,8 +1153,79 @@ export function PerformanceView({
                       ) : null}
                     </div>
                   </div>
+
+                  {isEditing ? (
+                    <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-2">
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const parsed = Number(manualActualInput.replace(",", "."));
+                          if (!Number.isFinite(parsed) || parsed < 0) {
+                            setError("Ingresá un valor numérico válido (ej. 24).");
+                            return;
+                          }
+                          void handleManualGradePick(p.pick_id, { actual_value: parsed });
+                        }}
+                        className="flex items-center gap-1"
+                      >
+                        <input
+                          type="number"
+                          step="any"
+                          min="0"
+                          value={manualActualInput}
+                          onChange={(e) => setManualActualInput(e.target.value)}
+                          placeholder="Valor real"
+                          aria-label="Valor real del jugador"
+                          className="num h-7 w-20 rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 text-xs text-[var(--text-primary)]"
+                        />
+                        <button
+                          type="submit"
+                          disabled={isSaving}
+                          className="h-7 rounded bg-[var(--accent)] px-2.5 text-[11px] font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                        >
+                          {isSaving ? "..." : "OK"}
+                        </button>
+                      </form>
+                      <div className="flex flex-wrap items-center gap-1">
+                        {(
+                          [
+                            { st: "WIN", label: "G", cls: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400" },
+                            { st: "LOSS", label: "P", cls: "bg-rose-500/15 text-rose-600 dark:text-rose-400" },
+                            { st: "PUSH", label: "E", cls: "bg-[var(--bg-panel)] text-[var(--text-secondary)]" },
+                            { st: "VOID", label: "VOID", cls: "bg-[var(--bg-panel)] text-[var(--text-muted)]" },
+                            { st: "PENDING", label: "PEND", cls: "bg-amber-500/15 text-amber-600 dark:text-amber-400" },
+                          ] as const
+                        ).map((opt) => (
+                          <button
+                            key={opt.st}
+                            type="button"
+                            disabled={isSaving}
+                            onClick={() => void handleManualGradePick(p.pick_id, { status: opt.st })}
+                            className={cn(
+                              "h-7 rounded px-2 text-[10px] font-semibold disabled:opacity-50 cursor-pointer",
+                              opt.cls
+                            )}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingPickId(null);
+                            setManualActualInput("");
+                          }}
+                          aria-label="Cerrar"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                        >
+                          <X className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  ) : null}
                 </div>
-              ))}
+                );
+              })}
             </div>
 
             {/* Desktop Table (>= md) */}
@@ -992,11 +1243,14 @@ export function PerformanceView({
                   <th className="px-2 py-2 text-right">Edge</th>
                   <th className="px-2 py-2 text-right">Cuota</th>
                   <th className="px-2 py-2 text-right">Real</th>
-                  <th className="px-3 py-2 text-center">Estado</th>
+                  <th className="px-3 py-2 text-center">Estado (manual)</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-hairline)] num">
-                {visiblePicks.map((p) => (
+                {visiblePicks.map((p) => {
+                  const isEditing = editingPickId === p.pick_id;
+                  const isSaving = manualSavingKey === p.pick_id;
+                  return (
                   <tr key={p.pick_id} className="hover:bg-[var(--bg-subtle)]">
                     <td className="px-3 py-2 text-[var(--text-muted)]">{p.game_date}</td>
                     <td className="px-2 py-2 font-sans">
@@ -1042,29 +1296,105 @@ export function PerformanceView({
                       {p.actual_value !== null ? p.actual_value.toFixed(0) : "—"}
                     </td>
                     <td className="px-3 py-2 text-center">
-                      <span
-                        className={cn(
-                          "rounded px-1.5 py-0.5 text-[10px] font-semibold",
-                          p.status === "WIN"
-                            ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
-                            : p.status === "LOSS"
-                            ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                            : p.status === "PENDING"
-                            ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
-                            : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
-                        )}
-                      >
-                        {p.status === "WIN"
-                          ? "GANADO"
-                          : p.status === "LOSS"
-                          ? "PERDIDO"
-                          : p.status === "PENDING"
-                          ? "PENDIENTE"
-                          : p.status}
-                      </span>
+                      {isEditing ? (
+                        <div className="inline-flex flex-wrap items-center justify-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-1.5 py-1">
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const parsed = Number(manualActualInput.replace(",", "."));
+                              if (!Number.isFinite(parsed) || parsed < 0) {
+                                setError("Ingresá un valor numérico válido (ej. 24).");
+                                return;
+                              }
+                              void handleManualGradePick(p.pick_id, { actual_value: parsed });
+                            }}
+                            className="inline-flex items-center gap-1"
+                          >
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={manualActualInput}
+                              onChange={(e) => setManualActualInput(e.target.value)}
+                              placeholder="Real"
+                              aria-label="Valor real"
+                              className="num h-6 w-14 rounded border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-1 text-[11px] text-[var(--text-primary)]"
+                            />
+                            <button
+                              type="submit"
+                              disabled={isSaving}
+                              className="h-6 rounded bg-[var(--accent)] px-1.5 text-[10px] font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                            >
+                              OK
+                            </button>
+                          </form>
+                          {(
+                            [
+                              { st: "WIN", label: "G", title: "Marcar GANADO", cls: "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 hover:bg-emerald-500/25" },
+                              { st: "LOSS", label: "P", title: "Marcar PERDIDO", cls: "bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-500/25" },
+                              { st: "PUSH", label: "E", title: "Marcar PUSH (Empate)", cls: "bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:bg-[var(--border-hairline)]" },
+                              { st: "VOID", label: "V", title: "Marcar VOID (Anulado/DNP)", cls: "bg-[var(--bg-panel)] text-[var(--text-muted)] hover:bg-[var(--border-hairline)]" },
+                              { st: "PENDING", label: "?", title: "Volver a PENDIENTE", cls: "bg-amber-500/15 text-amber-600 dark:text-amber-400 hover:bg-amber-500/25" },
+                            ] as const
+                          ).map((opt) => (
+                            <button
+                              key={opt.st}
+                              type="button"
+                              title={opt.title}
+                              disabled={isSaving}
+                              onClick={() => void handleManualGradePick(p.pick_id, { status: opt.st })}
+                              className={cn(
+                                "h-6 min-w-5 rounded px-1.5 text-[10px] font-semibold disabled:opacity-50 cursor-pointer",
+                                opt.cls
+                              )}
+                            >
+                              {opt.label}
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setEditingPickId(null);
+                              setManualActualInput("");
+                            }}
+                            aria-label="Cerrar editor"
+                            className="inline-flex h-6 w-5 items-center justify-center text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                          >
+                            <X className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => openPickEditor(p.pick_id, p.actual_value)}
+                          title="Clic para calificar o corregir manualmente (0 créditos)"
+                          className={cn(
+                            "inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[10px] font-semibold cursor-pointer hover:opacity-80",
+                            p.status === "WIN"
+                              ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                              : p.status === "LOSS"
+                              ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
+                              : p.status === "PENDING"
+                              ? "bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                              : "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
+                          )}
+                        >
+                          <span>
+                            {p.status === "WIN"
+                              ? "GANADO"
+                              : p.status === "LOSS"
+                              ? "PERDIDO"
+                              : p.status === "PENDING"
+                              ? "PENDIENTE"
+                              : p.status}
+                          </span>
+                          <Pencil className="h-2.5 w-2.5 opacity-60" />
+                        </button>
+                      )}
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
               </tbody>
             </table>
           </div>

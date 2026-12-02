@@ -44,6 +44,7 @@ from nba_stats.api.schemas import (
     GamePaceSummary,
     GameSimulationRequest,
     GameSimulationResponse,
+    ManualGradePickRequest,
     ParlayBuildRequest,
     PlayerGameLogItem,
     PlayerMarketLine,
@@ -409,6 +410,52 @@ def create_app(
             "latest_game_date": _get_latest_game_date(),
             "sync_error": sync_error,
         }
+
+    @app.patch("/api/v1/props/picks/{pick_id}/grade")
+    def manual_grade_tracked_pick(
+        pick_id: str,
+        request: ManualGradePickRequest,
+    ) -> dict[str, Any]:
+        """Manually grade or reset a single tracked pick (0 Odds API credits)."""
+        svc: OddsService = state["odds_service"]
+        try:
+            updated = svc.manual_grade_pick(
+                pick_id=pick_id,
+                status=request.status,
+                actual_value=request.actual_value,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Pick no encontrado.")
+        hf_sync.push_db(commit_message=f"Manual grade pick ({pick_id} -> {updated['status']})")
+        return updated
+
+    @app.patch("/api/v1/props/parlays/{parlay_id}/legs/{pick_id}/grade")
+    def manual_grade_parlay_leg(
+        parlay_id: str,
+        pick_id: str,
+        request: ManualGradePickRequest,
+    ) -> dict[str, Any]:
+        """Manually grade a single leg of a saved parlay and recompute its status/ROI."""
+        parlay_svc: ParlayService = state["parlay_service"]
+        try:
+            updated = parlay_svc.manual_grade_leg(
+                parlay_id=parlay_id,
+                pick_id=pick_id,
+                status=request.status,
+                actual_value=request.actual_value,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        if updated is None:
+            raise HTTPException(status_code=404, detail="Combinada no encontrada.")
+        hf_sync.push_db(
+            commit_message=f"Manual grade parlay leg ({parlay_id}/{pick_id} -> {updated['status']})"
+        )
+        return updated
 
     @app.post("/api/v1/props/build-parlay")
     def build_parlay(request: ParlayBuildRequest) -> dict[str, Any]:

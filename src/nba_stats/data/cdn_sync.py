@@ -93,25 +93,49 @@ def sync_finished_games_from_cdn(
                 if g and g.isdigit():
                     candidate_ids.add(g)
 
-        # 1. Include game_ids from PENDING tracked_picks
+        # 1. Include numeric game_ids from PENDING tracked_picks, and detect
+        #    synthetic (e.g. 'espn_*') or missing game_ids on uningested dates.
         pending_rows = con.execute(
             """
-            SELECT DISTINCT game_id
+            SELECT DISTINCT game_id, game_date
             FROM tracked_picks
             WHERE status = 'PENDING'
-              AND game_id IS NOT NULL
-              AND TRIM(game_id) <> ''
             """
         ).fetchall()
-        for (gid,) in pending_rows:
-            g = str(gid).strip()
+        has_synthetic_pending_on_missing_date = False
+        today_utc = datetime.now(UTC).date()
+        for gid_raw, gdate_val in pending_rows:
+            g = str(gid_raw or "").strip()
             if g and g.isdigit():
                 candidate_ids.add(g)
+            elif gdate_val is not None and gdate_val <= today_utc:
+                has_synthetic_pending_on_missing_date = True
 
         # 2. Include finished games currently on the NBA live scoreboard
-        for gid in _discover_live_final_game_ids():
+        live_final_ids = _discover_live_final_game_ids()
+        for gid in live_final_ids:
             if gid.isdigit():
                 candidate_ids.add(gid)
+
+        # 3. Fallback gap-fill for PENDING picks captured with synthetic ESPN IDs:
+        #    probe the next sequential NBA regular-season game_ids after the latest
+        #    ingested regular-season game so finished games from yesterday still sync
+        #    even after the live scoreboard rolls over to the next day.
+        if has_synthetic_pending_on_missing_date:
+            max_row = con.execute(
+                """
+                SELECT MAX(game_id)
+                FROM games
+                WHERE LENGTH(game_id) = 10
+                  AND game_id LIKE '002%'
+                """
+            ).fetchone()
+            max_gid = str(max_row[0]).strip() if max_row and max_row[0] else ""
+            if max_gid.isdigit():
+                prefix = max_gid[:5]
+                base_num = int(max_gid[5:])
+                for offset in range(1, 21):
+                    candidate_ids.add(f"{prefix}{base_num + offset:05d}")
 
         if not candidate_ids:
             return {"games_ingested": 0, "player_logs_ingested": 0, "checked": 0}

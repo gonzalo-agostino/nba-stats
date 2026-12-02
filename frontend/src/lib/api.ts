@@ -671,6 +671,38 @@ export function gradeTrackedPicks(
   return requestJson(`/api/v1/props/grade${qs}`, { method: "POST" });
 }
 
+export interface ManualGradePayload {
+  status?: "WIN" | "LOSS" | "PUSH" | "VOID" | "PENDING" | null;
+  actual_value?: number | null;
+}
+
+export function manualGradePick(
+  pickId: string,
+  payload: ManualGradePayload
+): Promise<TrackedPickItem> {
+  return requestJson<TrackedPickItem>(
+    `/api/v1/props/picks/${encodeURIComponent(pickId)}/grade`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
+export function manualGradeParlayLeg(
+  parlayId: string,
+  pickId: string,
+  payload: ManualGradePayload
+): Promise<TrackedParlayItem> {
+  return requestJson<TrackedParlayItem>(
+    `/api/v1/props/parlays/${encodeURIComponent(parlayId)}/legs/${encodeURIComponent(pickId)}/grade`,
+    {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }
+  );
+}
+
 export interface HitRateSummary {
   hits: number;
   total: number;

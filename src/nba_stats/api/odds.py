@@ -687,22 +687,39 @@ class OddsService:
 
             pending = con.execute(
                 f"""
-                SELECT pick_id, game_date, game_id, player_id, stat, line, side, odds_decimal, status
+                SELECT
+                    pick_id, game_date, game_id, player_id,
+                    team_abbreviation, opponent_abbreviation,
+                    stat, line, side, odds_decimal, status
                 FROM tracked_picks
                 {where_sql}
                 """,
                 params,
             ).fetchall()
 
-            for pick_id, gdate, game_id, pid, stat, line, side, odds, prev_status in pending:
-                # Match exact game_id when available, otherwise exact game_date.
+            for (
+                pick_id,
+                gdate,
+                game_id,
+                pid,
+                team_abbr,
+                opp_abbr,
+                stat,
+                line,
+                side,
+                odds,
+                prev_status,
+            ) in pending:
+                # Match exact official game_id when available; if game_id is missing or
+                # synthetic (e.g. 'espn_...'), match exact game_date and heal game_id.
                 # Never use a +/- 1 day window: back-to-back games would grade
                 # today's unplayed pick with yesterday's boxscore.
                 gid = str(game_id).strip() if game_id is not None else ""
-                if gid:
+                is_synthetic_gid = (not gid) or gid.lower().startswith("espn_")
+                if not is_synthetic_gid:
                     log_rows = con.execute(
                         """
-                        SELECT min, pts, reb, ast, stl, blk, tov, fg3m
+                        SELECT game_id, min, pts, reb, ast, stl, blk, tov, fg3m
                         FROM player_game_logs
                         WHERE player_id = ?
                           AND game_id = ?
@@ -713,7 +730,7 @@ class OddsService:
                 else:
                     log_rows = con.execute(
                         """
-                        SELECT min, pts, reb, ast, stl, blk, tov, fg3m
+                        SELECT game_id, min, pts, reb, ast, stl, blk, tov, fg3m
                         FROM player_game_logs
                         WHERE player_id = ?
                           AND game_date = ?
@@ -723,9 +740,10 @@ class OddsService:
                     ).fetchall()
 
                 if not log_rows:
-                    # Only mark DNP (VOID) if that specific game (or that exact past date)
-                    # has already been ingested into DuckDB.
-                    if gid:
+                    # Only mark DNP (VOID) if that specific game (or that team's game on
+                    # that exact past date) has already been ingested into DuckDB.
+                    resolved_void_gid: str | None = None
+                    if not is_synthetic_gid:
                         game_ingested = int(
                             con.execute(
                                 "SELECT COUNT(*) FROM player_game_logs WHERE game_id = ?",
@@ -733,20 +751,39 @@ class OddsService:
                             ).fetchall()[0][0]
                         )
                     else:
-                        game_ingested = int(
-                            con.execute(
-                                "SELECT COUNT(*) FROM games WHERE game_date = ?",
-                                [gdate],
-                            ).fetchall()[0][0]
-                        )
+                        t_abbr = str(team_abbr or "").strip().upper()
+                        o_abbr = str(opp_abbr or "").strip().upper()
+                        if t_abbr or o_abbr:
+                            team_rows = con.execute(
+                                """
+                                SELECT game_id
+                                FROM player_game_logs
+                                WHERE game_date = ?
+                                  AND UPPER(team_abbreviation) IN (?, ?)
+                                LIMIT 1
+                                """,
+                                [gdate, t_abbr, o_abbr],
+                            ).fetchall()
+                            game_ingested = len(team_rows)
+                            if team_rows:
+                                resolved_void_gid = str(team_rows[0][0])
+                        else:
+                            game_ingested = int(
+                                con.execute(
+                                    "SELECT COUNT(*) FROM games WHERE game_date = ?",
+                                    [gdate],
+                                ).fetchall()[0][0]
+                            )
                     if game_ingested > 0 and gdate < date.today():
+                        final_gid = resolved_void_gid or (gid or None)
                         con.execute(
                             """
                             UPDATE tracked_picks
-                            SET status = 'VOID', actual_value = NULL, profit_units = 0.0, graded_at = ?
+                            SET game_id = ?, status = 'VOID', actual_value = NULL,
+                                profit_units = 0.0, graded_at = ?
                             WHERE pick_id = ?
                             """,
-                            [now_ts, pick_id],
+                            [final_gid, now_ts, pick_id],
                         )
                         graded += 1
                         voids += 1
@@ -762,15 +799,19 @@ class OddsService:
                         reset_to_pending += 1
                     continue
 
-                m_min, pts, reb, ast, stl, blk, tov, fg3m = [float(x or 0.0) for x in log_rows[0]]
+                resolved_gid = str(log_rows[0][0]).strip() if is_synthetic_gid else gid
+                m_min, pts, reb, ast, stl, blk, tov, fg3m = [
+                    float(x or 0.0) for x in log_rows[0][1:]
+                ]
                 if m_min <= 0.0:
                     con.execute(
                         """
                         UPDATE tracked_picks
-                        SET status = 'VOID', actual_value = 0.0, profit_units = 0.0, graded_at = ?
+                        SET game_id = ?, status = 'VOID', actual_value = 0.0,
+                            profit_units = 0.0, graded_at = ?
                         WHERE pick_id = ?
                         """,
-                        [now_ts, pick_id],
+                        [resolved_gid or None, now_ts, pick_id],
                     )
                     graded += 1
                     voids += 1
@@ -810,10 +851,10 @@ class OddsService:
                 con.execute(
                     """
                     UPDATE tracked_picks
-                    SET status = ?, actual_value = ?, profit_units = ?, graded_at = ?
+                    SET game_id = ?, status = ?, actual_value = ?, profit_units = ?, graded_at = ?
                     WHERE pick_id = ?
                     """,
-                    [status, actual, profit, now_ts, pick_id],
+                    [resolved_gid or None, status, actual, profit, now_ts, pick_id],
                 )
                 graded += 1
 
@@ -824,6 +865,100 @@ class OddsService:
             "pushes": pushes,
             "voids": voids,
             "reset_to_pending": reset_to_pending,
+        }
+
+    def manual_grade_pick(
+        self,
+        pick_id: str,
+        status: str | None = None,
+        actual_value: float | None = None,
+    ) -> dict[str, Any] | None:
+        """Manually grade or reset a single tracked pick (0 Odds API credits).
+
+        If `actual_value` is supplied without `status`, derives WIN/LOSS/PUSH from
+        (actual_value, line, side). Always recomputes `profit_units` consistently.
+        """
+        if status is None and actual_value is None:
+            raise ValueError("Debés indicar un estado (WIN/LOSS/PUSH/VOID/PENDING) o un valor real.")
+
+        now_ts = datetime.now(UTC).replace(tzinfo=None)
+        with self._connect_rw() as con:
+            row = con.execute(
+                """
+                SELECT
+                    pick_id, CAST(game_date AS VARCHAR), game_id, player_id, player_name,
+                    team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                    line, side, odds_decimal, projected_value, edge
+                FROM tracked_picks
+                WHERE pick_id = ?
+                LIMIT 1
+                """,
+                [pick_id],
+            ).fetchone()
+            if row is None:
+                return None
+
+            line = float(row[9])
+            side = str(row[10]).upper()
+            odds = float(row[11])
+
+            clean_actual = round(float(actual_value), 2) if actual_value is not None else None
+            if status is not None:
+                new_status = str(status).strip().upper()
+            else:
+                assert clean_actual is not None
+                if abs(clean_actual - line) < 1e-6:
+                    new_status = "PUSH"
+                elif (side == "OVER" and clean_actual > line) or (
+                    side == "UNDER" and clean_actual < line
+                ):
+                    new_status = "WIN"
+                else:
+                    new_status = "LOSS"
+
+            if new_status == "PENDING":
+                clean_actual = None
+                profit: float | None = None
+                graded_at = None
+            elif new_status == "WIN":
+                profit = round(odds - 1.0, 4)
+                graded_at = now_ts
+            elif new_status == "LOSS":
+                profit = -1.0
+                graded_at = now_ts
+            elif new_status in ("PUSH", "VOID"):
+                profit = 0.0
+                graded_at = now_ts
+            else:
+                raise ValueError(f"Estado inválido: {new_status}")
+
+            con.execute(
+                """
+                UPDATE tracked_picks
+                SET status = ?, actual_value = ?, profit_units = ?, graded_at = ?
+                WHERE pick_id = ?
+                """,
+                [new_status, clean_actual, profit, graded_at, pick_id],
+            )
+
+        return {
+            "pick_id": str(row[0]),
+            "game_date": str(row[1])[:10],
+            "game_id": str(row[2]) if row[2] is not None else None,
+            "player_id": int(row[3]),
+            "player_name": str(row[4]),
+            "team_abbreviation": str(row[5]),
+            "opponent_abbreviation": str(row[6]),
+            "stat": str(row[7]),
+            "bookmaker": str(row[8]),
+            "line": line,
+            "side": side,
+            "odds_decimal": odds,
+            "projected_value": float(row[12]),
+            "edge": float(row[13]),
+            "status": new_status,
+            "actual_value": clean_actual,
+            "profit_units": profit,
         }
 
     def get_performance_summary(

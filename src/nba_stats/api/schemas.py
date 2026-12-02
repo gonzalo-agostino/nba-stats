@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -389,6 +389,11 @@ class SaveParlayRequest(BaseModel):
     estimated_prob: float | None = None
     stake_units: float = Field(default=1.0, gt=0.0, le=100.0)
     legs: list[SaveParlayLegInput] = Field(min_length=1, max_length=15)
+
+
+class ManualGradePickRequest(BaseModel):
+    status: Literal["WIN", "LOSS", "PUSH", "VOID", "PENDING"] | None = None
+    actual_value: float | None = Field(default=None, ge=0.0, le=300.0)
 
 
 class ChatMessageItem(BaseModel):

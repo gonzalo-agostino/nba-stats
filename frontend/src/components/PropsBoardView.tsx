@@ -147,6 +147,7 @@ export function PropsBoardView({
   const [sideFilter, setSideFilter] = useState<"ALL" | "OVER" | "UNDER">("ALL");
   const [gameFilter, setGameFilter] = useState<string>("ALL");
   const [teamFilter, setTeamFilter] = useState<string>("ALL");
+  const [onlyMlAgrees, setOnlyMlAgrees] = useState<boolean>(true);
   const [sortBy, setSortBy] = useState<"conviction" | "l10" | "edge">("conviction");
 
   // Selected Prop & Interactive Evidence State
@@ -212,14 +213,18 @@ export function PropsBoardView({
 
   useEffect(() => {
     if (!externalSelectedPlayer) return;
-    const match = (board?.items ?? []).find(
-      (it) => it.player_id === externalSelectedPlayer.playerId
-    );
+    const items = board?.items ?? [];
+    const match =
+      items.find((it) => it.player_id === externalSelectedPlayer.playerId && it.ml_agrees) ??
+      items.find((it) => it.player_id === externalSelectedPlayer.playerId);
     if (!match) return;
     setStatFilter("ALL");
     setSideFilter("ALL");
     setGameFilter("ALL");
     setTeamFilter("ALL");
+    if (!match.ml_agrees) {
+      setOnlyMlAgrees(false);
+    }
     setSelectedId(match.id);
     setMobileDetailOpen(true);
     window.setTimeout(() => {
@@ -241,7 +246,7 @@ export function PropsBoardView({
 
   useEffect(() => {
     setVisiblePropsCount(50);
-  }, [statFilter, sideFilter, gameFilter, teamFilter, sortBy]);
+  }, [statFilter, sideFilter, gameFilter, teamFilter, onlyMlAgrees, sortBy]);
 
   useEffect(() => {
     if (syncVersion > 0) {
@@ -290,8 +295,12 @@ export function PropsBoardView({
     )
   ).sort();
 
+  const favorableEdge = (item: PropBoardItem) =>
+    item.recommended_side === "OVER" ? item.ml_edge : -item.ml_edge;
+
   const filteredItems = allItems
     .filter((i) => {
+      if (onlyMlAgrees && !i.ml_agrees) return false;
       if (statFilter !== "ALL" && i.stat !== statFilter) return false;
       if (sideFilter !== "ALL" && i.recommended_side !== sideFilter) return false;
       if (gameFilter !== "ALL" && i.game_id !== gameFilter) return false;
@@ -300,7 +309,10 @@ export function PropsBoardView({
     })
     .sort((a, b) => {
       if (sortBy === "l10") return b.l10.pct - a.l10.pct || b.conviction_score - a.conviction_score;
-      if (sortBy === "edge") return Math.abs(b.ml_edge) - Math.abs(a.ml_edge);
+      if (sortBy === "edge") {
+        if (a.ml_agrees !== b.ml_agrees) return a.ml_agrees ? -1 : 1;
+        return favorableEdge(b) - favorableEdge(a) || b.conviction_score - a.conviction_score;
+      }
       return b.conviction_score - a.conviction_score || b.l10.pct - a.l10.pct;
     });
 
@@ -616,6 +628,22 @@ export function PropsBoardView({
             <option value="l10">Orden: Mejor Hit Rate L10</option>
             <option value="edge">Orden: Mayor Edge ML</option>
           </select>
+
+          {/* ML Agreement Toggle */}
+          <button
+            type="button"
+            onClick={() => setOnlyMlAgrees((v) => !v)}
+            title="Oculta contradicciones (ej. OVER por L10 con Edge ML negativo). Solo muestra props donde L10 y LightGBM coinciden."
+            className={cn(
+              "col-span-2 inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border px-2.5 text-xs font-semibold transition-colors sm:col-span-1 sm:h-8 cursor-pointer",
+              onlyMlAgrees
+                ? "border-emerald-500/50 bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
+                : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+            )}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            <span>Solo acuerdo ML</span>
+          </button>
         </div>
       </div>
 
@@ -726,13 +754,21 @@ export function PropsBoardView({
                       <div className="flex items-center gap-1">
                         {item.ml_agrees ? (
                           <span
-                            title={`LightGBM coincide: proyecta ${item.ml_projection.toFixed(1)}`}
+                            title={`LightGBM coincide: proyecta ${item.ml_projection.toFixed(1)} (${formatSigned(item.ml_edge, 1)})`}
                             className="inline-flex items-center gap-0.5 rounded bg-emerald-500/15 px-1 py-px text-[9px] font-semibold text-emerald-500"
                           >
                             <CheckCircle2 className="h-2.5 w-2.5" />
                             ML
                           </span>
-                        ) : null}
+                        ) : (
+                          <span
+                            title={`El modelo ML discrepa: proyecta ${item.ml_projection.toFixed(1)} (${formatSigned(item.ml_edge, 1)})`}
+                            className="inline-flex items-center gap-0.5 rounded bg-rose-500/15 px-1 py-px text-[9px] font-semibold text-rose-500"
+                          >
+                            <AlertTriangle className="h-2.5 w-2.5" />
+                            ML {item.ml_edge >= 0 ? "O" : "U"}
+                          </span>
+                        )}
                         <span
                           className={cn(
                             "num rounded border px-1.5 py-0.5 text-[11px] font-bold",
@@ -987,27 +1023,69 @@ export function PropsBoardView({
                 ))}
 
                 {/* ML Projection Card */}
-                <div className="rounded-md border border-amber-500/35 bg-amber-500/8 px-3 py-2">
-                  <div className="text-[10px] text-amber-600 dark:text-amber-400 font-semibold">
-                    Proyección ML
-                  </div>
-                  <div className="mt-0.5 flex items-baseline justify-between">
-                    <span className="num text-base font-bold text-amber-500">
-                      {selected.ml_projection.toFixed(1)}
-                    </span>
-                    <span
+                {(() => {
+                  const effMlAgrees =
+                    (effectiveSide === "OVER" && effectiveEdge > 0.3) ||
+                    (effectiveSide === "UNDER" && effectiveEdge < -0.3);
+                  const effMlOpposes =
+                    (effectiveSide === "OVER" && effectiveEdge < -0.3) ||
+                    (effectiveSide === "UNDER" && effectiveEdge > 0.3);
+                  return (
+                    <div
                       className={cn(
-                        "num text-xs font-semibold",
-                        effectiveEdge >= 0 ? "text-emerald-500" : "text-rose-500"
+                        "rounded-md border px-3 py-2",
+                        effMlOpposes
+                          ? "border-rose-500/40 bg-rose-500/8"
+                          : "border-amber-500/35 bg-amber-500/8"
                       )}
                     >
-                      {formatSigned(effectiveEdge, 1)}
-                    </span>
-                  </div>
-                  <div className="text-[10px] text-[var(--text-muted)]">
-                    Convicción: <strong>{selected.conviction_score}/100</strong>
-                  </div>
-                </div>
+                      <div className="flex items-center justify-between gap-1 text-[10px] font-semibold">
+                        <span
+                          className={
+                            effMlOpposes
+                              ? "text-rose-600 dark:text-rose-400"
+                              : "text-amber-600 dark:text-amber-400"
+                          }
+                        >
+                          Proyección ML
+                        </span>
+                        {effMlOpposes ? (
+                          <span className="text-[9px] text-rose-500">En contra</span>
+                        ) : effMlAgrees ? (
+                          <span className="text-[9px] text-emerald-500">Coincide</span>
+                        ) : null}
+                      </div>
+                      <div className="mt-0.5 flex items-baseline justify-between">
+                        <span className="num text-base font-bold text-amber-500">
+                          {selected.ml_projection.toFixed(1)}
+                        </span>
+                        <span
+                          className={cn(
+                            "num text-xs font-semibold",
+                            effMlAgrees
+                              ? "text-emerald-500"
+                              : effMlOpposes
+                              ? "text-rose-500"
+                              : "text-[var(--text-muted)]"
+                          )}
+                        >
+                          {formatSigned(effectiveEdge, 1)}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-[var(--text-muted)]">
+                        {effMlOpposes ? (
+                          <span className="text-rose-500 font-medium">
+                            ML apunta a {effectiveEdge >= 0 ? "OVER" : "UNDER"}
+                          </span>
+                        ) : (
+                          <>
+                            Convicción: <strong>{selected.conviction_score}/100</strong>
+                          </>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
               </div>
 
               {/* Window Selector + Visual WOWY Filter ("Sin compañero") */}

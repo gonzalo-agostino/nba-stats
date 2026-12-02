@@ -346,3 +346,59 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     ask_data = ask_resp.json()
     assert ask_data["ml_result"]["player_name"] == "Jamal Murray"
     assert ask_data["verification_passed"] is True
+
+    # Auto-grading heals synthetic 'espn_*' game_id using exact (player_id, game_date)
+    with _duckdb.connect(str(settings.duckdb_path)) as con:
+        con.execute(
+            """
+            INSERT OR REPLACE INTO tracked_picks (
+                pick_id, game_date, game_id, player_id, player_name,
+                team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                line, side, odds_decimal, projected_value, edge,
+                status, actual_value, profit_units, created_at, graded_at
+            ) VALUES ('espn_heal_test_1', ?, 'espn_999999', 102, 'Jamal Murray', 'DEN', 'LAL',
+                      'pts', 'fanduel', 10.5, 'OVER', 1.90, 18.0, 7.5,
+                      'PENDING', NULL, NULL, ?, NULL)
+            """,
+            [sample_gdate, now_ts],
+        )
+
+    grade_resp = client.post("/api/v1/props/grade", params={"sync_boxscores": "false"})
+    assert grade_resp.status_code == 200
+    assert grade_resp.json()["graded"] >= 1
+
+    with _duckdb.connect(str(settings.duckdb_path)) as con:
+        healed = con.execute(
+            "SELECT game_id, status, actual_value FROM tracked_picks WHERE pick_id = 'espn_heal_test_1'"
+        ).fetchone()
+    assert healed is not None
+    assert healed[0] == sample_gid
+    assert healed[1] in ("WIN", "LOSS", "PUSH")
+    assert healed[2] is not None
+
+    # Manual grading endpoint (0 credits): by actual_value, by explicit status, and reset to PENDING
+    man_val = client.patch(
+        "/api/v1/props/picks/espn_heal_test_1/grade",
+        json={"actual_value": 25.0},
+    )
+    assert man_val.status_code == 200
+    assert man_val.json()["status"] == "WIN"
+    assert man_val.json()["actual_value"] == 25.0
+    assert man_val.json()["profit_units"] == 0.9
+
+    man_void = client.patch(
+        "/api/v1/props/picks/espn_heal_test_1/grade",
+        json={"status": "VOID"},
+    )
+    assert man_void.status_code == 200
+    assert man_void.json()["status"] == "VOID"
+    assert man_void.json()["profit_units"] == 0.0
+
+    man_pend = client.patch(
+        "/api/v1/props/picks/espn_heal_test_1/grade",
+        json={"status": "PENDING"},
+    )
+    assert man_pend.status_code == 200
+    assert man_pend.json()["status"] == "PENDING"
+    assert man_pend.json()["actual_value"] is None
+    assert man_pend.json()["profit_units"] is None

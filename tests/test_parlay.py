@@ -202,3 +202,27 @@ def test_parlay_persistence_and_automatic_grading(tmp_path: Path) -> None:
     assert history["overall"]["win_rate_pct"] == 100.0
     assert history["overall"]["net_units"] == 2.65
     assert history["parlays"][0]["legs_won"] == 2
+
+    # Manual override on a single leg recomputes parlay status & effective odds
+    updated = svc.manual_grade_leg(
+        parlay_id=saved["parlay_id"],
+        pick_id="2026-11-27_202_pts",
+        status="VOID",
+    )
+    assert updated is not None
+    assert updated["status"] == "WIN"
+    assert updated["legs_won"] == 1
+    assert updated["legs_void"] == 1
+    assert updated["effective_odds"] == 1.90
+    assert updated["profit_units"] == 0.90
+
+    # Manual grade via actual_value auto-derives LOSS
+    updated_loss = svc.manual_grade_leg(
+        parlay_id=saved["parlay_id"],
+        pick_id="2026-11-27_202_pts",
+        actual_value=18.0,
+    )
+    assert updated_loss is not None
+    assert updated_loss["status"] == "LOSS"
+    assert updated_loss["legs_lost"] == 1
+    assert updated_loss["profit_units"] == -1.0
