@@ -6,9 +6,8 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from datetime import UTC, date, datetime, timedelta, timezone
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import duckdb
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -29,6 +28,7 @@ from nba_stats.api.odds import (
     SAVER_MARKETS,
     OddsService,
 )
+from nba_stats.api.paper_trading import nba_now, nba_today, resolve_odds_with_source
 from nba_stats.api.parlay import ParlayService, build_parlay_recommendations
 from nba_stats.api.schemas import (
     ActualBoxscorePlayerRow,
@@ -66,6 +66,7 @@ from nba_stats.api.security import (
     ALLOWED_CORS_HEADERS,
     ALLOWED_CORS_METHODS,
     AuthManager,
+    AuthPrincipal,
     InFlightOperationGuard,
     InMemoryRateLimiter,
     get_client_ip,
@@ -139,11 +140,8 @@ def create_app(
         return None
 
     def _now_nba_et() -> datetime:
-        """Return current time in US Eastern (NBA schedule timezone), safe on Windows & Linux."""
-        try:
-            return datetime.now(ZoneInfo("America/New_York"))
-        except ZoneInfoNotFoundError:
-            return datetime.now(timezone(timedelta(hours=-5)))
+        """Return current time in US Eastern (America/New_York via zoneinfo)."""
+        return nba_now()
 
     def _run_cdn_boxscore_sync() -> dict[str, Any]:
         """Fast (~1-3s), Cloud-Run-safe boxscore sync via official cdn.nba.com live endpoints."""
@@ -210,8 +208,20 @@ def create_app(
                     if latest is None or latest < yesterday_iso:
                         logger.info("Auto-scheduler: running morning incremental sync & pick grading...")
                         await asyncio.to_thread(_run_incremental_sync)
-                    grade_res = await asyncio.to_thread(state["odds_service"].grade_pending_picks)
-                    await asyncio.to_thread(state["parlay_service"].grade_pending_parlays)
+                    grade_res = await asyncio.to_thread(
+                        state["odds_service"].grade_pending_picks,
+                        False,
+                        None,
+                        False,
+                        "scheduler",
+                    )
+                    await asyncio.to_thread(
+                        state["parlay_service"].grade_pending_parlays,
+                        False,
+                        None,
+                        False,
+                        "scheduler",
+                    )
                     if grade_res.get("graded", 0) > 0:
                         logger.info("Auto-scheduler: graded %d pending picks.", grade_res["graded"])
                     await asyncio.to_thread(hf_sync.push_db, f"Auto-sync & grade ({today})")
@@ -246,9 +256,25 @@ def create_app(
                 if now_et.hour >= 23 and last_night_sync_day != today and _has_ungraded_recent_picks():
                     logger.info("Auto-scheduler: running late-night sync & grading for finished games...")
                     await asyncio.to_thread(_run_incremental_sync)
-                    grade_res = await asyncio.to_thread(state["odds_service"].grade_pending_picks)
-                    parlay_res = await asyncio.to_thread(state["parlay_service"].grade_pending_parlays)
-                    if grade_res.get("graded", 0) > 0 or parlay_res.get("graded", 0) > 0:
+                    grade_res = await asyncio.to_thread(
+                        state["odds_service"].grade_pending_picks,
+                        False,
+                        None,
+                        False,
+                        "scheduler",
+                    )
+                    parlay_res = await asyncio.to_thread(
+                        state["parlay_service"].grade_pending_parlays,
+                        False,
+                        None,
+                        False,
+                        "scheduler",
+                    )
+                    if (
+                        grade_res.get("graded", 0) > 0
+                        or parlay_res.get("graded", 0) > 0
+                        or parlay_res.get("legs_graded", 0) > 0
+                    ):
                         await asyncio.to_thread(hf_sync.push_db, f"Late-night auto-grade ({today})")
                     last_night_sync_day = today
             except Exception as exc:  # noqa: BLE001
@@ -395,9 +421,11 @@ def create_app(
 
     @app.post(
         "/api/v1/sync",
-        dependencies=[require_operator_auth, limit_sync_admin],
+        dependencies=[limit_sync_admin],
     )
-    def sync_warehouse() -> dict[str, Any]:
+    def sync_warehouse(
+        principal: AuthPrincipal = require_operator_auth,
+    ) -> dict[str, Any]:
         """Run incremental ingestion for the active season and invalidate in-memory caches."""
         with in_flight.acquire("sync", "Ya hay una sincronización en curso. Esperá a que finalice."):
             try:
@@ -410,8 +438,12 @@ def create_app(
                 ) from exc
 
             state["injury_service"].get_injuries(force_refresh=True)
-            grade_summary = state["odds_service"].grade_pending_picks()
-            parlay_grade_summary = state["parlay_service"].grade_pending_parlays()
+            grade_summary = state["odds_service"].grade_pending_picks(
+                actor_role=principal.role,
+            )
+            parlay_grade_summary = state["parlay_service"].grade_pending_parlays(
+                actor_role=principal.role,
+            )
             hf_sync.push_db(commit_message="API sync & grade")
 
             return {
@@ -425,11 +457,9 @@ def create_app(
     def get_prop_lines(
         game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD."),
     ) -> dict[str, Any]:
-        from datetime import date as _date
-
         svc: OddsService = state["odds_service"]
         try:
-            ref_date = _date.fromisoformat(game_date[:10]) if game_date else _date.today()
+            ref_date = date.fromisoformat(game_date[:10]) if game_date else nba_today()
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="Formato de fecha inválido. Usá YYYY-MM-DD.") from exc
         lines = svc.get_lines_for_date(ref_date)
@@ -480,21 +510,31 @@ def create_app(
 
     @app.post(
         "/api/v1/props/grade",
-        dependencies=[require_operator_auth, limit_sync_admin],
+        dependencies=[limit_sync_admin],
     )
     def grade_picks(
         force_regrade: bool = Query(default=False, description="Re-verificar todos los picks contra boxscores exactos."),
+        override_manual: bool = Query(default=False, description="Sobrescribir también calificaciones manuales (solo usuario autenticado)."),
+        override_unknown: bool = Query(default=False, description="Sobrescribir también calificaciones históricas UNKNOWN (solo usuario autenticado)."),
+        dry_run: bool = Query(default=False, description="Simular y listar registros afectados sin modificar la base de datos."),
         game_date: str | None = Query(default=None, description="Fecha opcional YYYY-MM-DD a verificar."),
         sync_boxscores: bool = Query(default=True, description="Sincronizar boxscores nuevos de NBA antes de calificar."),
+        principal: AuthPrincipal = require_operator_auth,
     ) -> dict[str, Any]:
         """Sync latest NBA boxscores (when needed) and grade PENDING tracked picks & parlays."""
+        if (override_manual or override_unknown) and principal.role == "cron":
+            raise HTTPException(
+                status_code=403,
+                detail="El token de tareas programadas no puede sobrescribir calificaciones manuales ni históricas UNKNOWN.",
+            )
+
         svc: OddsService = state["odds_service"]
         parlay_svc: ParlayService = state["parlay_service"]
         synced_logs = 0
         sync_error: str | None = None
 
         with in_flight.acquire("grade", "Ya hay una calificación en curso. Esperá a que finalice."):
-            if sync_boxscores and (_has_ungraded_recent_picks() or force_regrade):
+            if not dry_run and sync_boxscores and (_has_ungraded_recent_picks() or force_regrade):
                 try:
                     sync_info = _run_incremental_sync()
                     synced_logs = int(sync_info.get("player_logs_ingested", 0))
@@ -502,13 +542,28 @@ def create_app(
                     logger.warning("Pre-grade boxscore sync failed (continuing with local DB): %s", exc)
                     sync_error = "No se pudieron sincronizar los boxscores recientes; se calificó con datos locales."
 
-            res = svc.grade_pending_picks(force_regrade=force_regrade, game_date_str=game_date)
-            parlay_res = parlay_svc.grade_pending_parlays(force_regrade=force_regrade, game_date_str=game_date)
-            if (
+            res = svc.grade_pending_picks(
+                force_regrade=force_regrade,
+                game_date_str=game_date,
+                override_manual=override_manual,
+                actor_role=principal.role,
+                override_unknown=override_unknown,
+                dry_run=dry_run,
+            )
+            parlay_res = parlay_svc.grade_pending_parlays(
+                force_regrade=force_regrade,
+                game_date_str=game_date,
+                override_manual=override_manual,
+                actor_role=principal.role,
+                override_unknown=override_unknown,
+                dry_run=dry_run,
+            )
+            if not dry_run and (
                 synced_logs > 0
                 or res.get("graded", 0) > 0
                 or res.get("reset_to_pending", 0) > 0
                 or parlay_res.get("graded", 0) > 0
+                or parlay_res.get("legs_graded", 0) > 0
                 or force_regrade
             ):
                 hf_sync.push_db(
@@ -524,11 +579,12 @@ def create_app(
 
     @app.patch(
         "/api/v1/props/picks/{pick_id}/grade",
-        dependencies=[require_user_auth, limit_paper_write],
+        dependencies=[limit_paper_write],
     )
     def manual_grade_tracked_pick(
         pick_id: str,
         request: ManualGradePickRequest,
+        principal: AuthPrincipal = require_user_auth,
     ) -> dict[str, Any]:
         """Manually grade or reset a single tracked pick (0 Odds API credits)."""
         svc: OddsService = state["odds_service"]
@@ -537,6 +593,7 @@ def create_app(
                 pick_id=pick_id,
                 status=request.status,
                 actual_value=request.actual_value,
+                actor_role=principal.role,
             )
         except ValueError as exc:
             logger.warning("Manual grade pick validation error: %s", exc)
@@ -548,12 +605,13 @@ def create_app(
 
     @app.patch(
         "/api/v1/props/parlays/{parlay_id}/legs/{pick_id}/grade",
-        dependencies=[require_user_auth, limit_paper_write],
+        dependencies=[limit_paper_write],
     )
     def manual_grade_parlay_leg(
         parlay_id: str,
         pick_id: str,
         request: ManualGradePickRequest,
+        principal: AuthPrincipal = require_user_auth,
     ) -> dict[str, Any]:
         """Manually grade a single leg of a saved parlay and recompute its status/ROI."""
         parlay_svc: ParlayService = state["parlay_service"]
@@ -563,6 +621,7 @@ def create_app(
                 pick_id=pick_id,
                 status=request.status,
                 actual_value=request.actual_value,
+                actor_role=principal.role,
             )
         except ValueError as exc:
             logger.warning("Manual grade parlay leg validation error: %s", exc)
@@ -633,14 +692,16 @@ def create_app(
 
     @app.post(
         "/api/v1/props/parlays/grade",
-        dependencies=[require_operator_auth, limit_sync_admin],
+        dependencies=[limit_sync_admin],
     )
-    def grade_parlays() -> dict[str, Any]:
-        """Grade all PENDING saved parlays against actual NBA boxscores."""
+    def grade_parlays(
+        principal: AuthPrincipal = require_operator_auth,
+    ) -> dict[str, Any]:
+        """Grade all PENDING saved parlays (and pending legs) against actual NBA boxscores."""
         parlay_svc: ParlayService = state["parlay_service"]
         with in_flight.acquire("grade", "Ya hay una calificación en curso. Esperá a que finalice."):
-            res = parlay_svc.grade_pending_parlays()
-            if res.get("graded", 0) > 0:
+            res = parlay_svc.grade_pending_parlays(actor_role=principal.role)
+            if res.get("graded", 0) > 0 or res.get("legs_graded", 0) > 0:
                 hf_sync.push_db(commit_message=f"Grade parlays ({res['graded']})")
             return res
 
@@ -1041,7 +1102,8 @@ def create_app(
                     edge_delta = round(edge - base_edge, 2)
                     side = "OVER" if edge >= 0 else "UNDER"
                     raw_odds = ln["over_odds"] if side == "OVER" else ln["under_odds"]
-                    odds_dec = round(float(raw_odds), 2) if raw_odds and float(raw_odds) > 1.01 else 1.87
+                    odds_dec, odds_src = resolve_odds_with_source(raw_odds)
+                    odds_dec = round(odds_dec, 2)
                     pick_id = f"{ref_date_iso}_{pid}_{stat}"
 
                     stat_thr = max(0.8, 0.8 * DEFAULT_MIN_EDGE_BY_STAT.get(stat, 1.5))
@@ -1061,6 +1123,7 @@ def create_app(
                         over_odds=ln["over_odds"],
                         under_odds=ln["under_odds"],
                         odds_decimal=odds_dec,
+                        odds_source=odds_src,
                         side=side,
                         base_projected=base_proj,
                         projected=scen_proj,
@@ -1084,6 +1147,7 @@ def create_app(
                         line=line_val,
                         side=side,
                         odds_decimal=odds_dec,
+                        odds_source=odds_src,
                         base_projected=base_proj,
                         projected=scen_proj,
                         base_edge=base_edge,

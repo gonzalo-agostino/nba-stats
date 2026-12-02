@@ -279,6 +279,8 @@ export interface SlateGameItem {
   home_team_id: number;
   home_abbr: string;
   game_status: string;
+  commence_time_utc?: string | null;
+  game_state?: string | null;
   away_b2b: boolean;
   home_b2b: boolean;
 }
@@ -656,11 +658,13 @@ export interface TrackedPickItem {
   line: number;
   side: "OVER" | "UNDER";
   odds_decimal: number;
+  odds_source?: "BOOKMAKER" | "ESTIMATED_FALLBACK" | "THEORETICAL" | "UNKNOWN" | string;
   projected_value: number;
   edge: number;
   status: "PENDING" | "WIN" | "LOSS" | "PUSH" | "VOID";
   actual_value: number | null;
   profit_units: number | null;
+  grading_method?: "AUTO" | "MANUAL" | "UNKNOWN" | string | null;
 }
 
 export interface PerformanceBucket {
@@ -671,9 +675,22 @@ export interface PerformanceBucket {
   pushes: number;
   voids: number;
   pending: number;
+  stake_win_loss?: number;
+  stake_push?: number;
+  stake_settled?: number;
   win_rate_pct: number | null;
   roi_pct: number | null;
+  yield_pct?: number | null;
   net_units: number;
+}
+
+export interface OddsTransparency {
+  bookmaker_count: number;
+  estimated_count: number;
+  theoretical_count: number;
+  unknown_count: number;
+  includes_estimated_odds: boolean;
+  includes_unknown_odds: boolean;
 }
 
 export interface PerformanceSummaryResponse {
@@ -682,6 +699,8 @@ export interface PerformanceSummaryResponse {
   by_stat: PerformanceBucket[];
   by_edge_bucket: PerformanceBucket[];
   by_date?: PerformanceBucket[];
+  by_odds_source?: PerformanceBucket[];
+  odds_transparency?: OddsTransparency;
   requests_remaining: number | null;
   picks: TrackedPickItem[];
 }
@@ -689,10 +708,15 @@ export interface PerformanceSummaryResponse {
 export interface PropsSnapshotResponse {
   game_date: string;
   games_analyzed: number;
+  games_total?: number;
+  games_skipped_ineligible?: number;
+  skipped_games_reasons?: Record<string, string>;
   lines_available: number;
   lines_from_cache: boolean;
   matched_players: number;
   picks_registered: number;
+  picks_skipped_existing?: number;
+  picks_candidates?: number;
   requests_remaining: number | null;
   requests_used: number | null;
 }
@@ -731,6 +755,8 @@ export function gradeTrackedPicks(
   pushes: number;
   voids: number;
   reset_to_pending?: number;
+  skipped_manual?: number;
+  skipped_unknown?: number;
   synced_logs?: number;
   latest_game_date?: string | null;
   sync_error?: string | null;
@@ -778,6 +804,14 @@ export interface HitRateSummary {
   hits: number;
   total: number;
   pct: number;
+  over_hits?: number;
+  under_hits?: number;
+  pushes?: number;
+  decided?: number;
+  over_pct?: number;
+  under_pct?: number;
+  push_pct?: number;
+  pct_excluding_push?: number | null;
   avg: number;
   avg_min: number;
 }
@@ -791,6 +825,7 @@ export interface PropGamePoint {
   min: number;
   value: number;
   hit: boolean;
+  push?: boolean;
 }
 
 export interface PropTeammateOption {
@@ -912,7 +947,8 @@ export function fetchPlayerProfile(playerId: number, limit = 15): Promise<Player
 
 export interface ParlayLeg {
   pick_id: string;
-  game_id?: string;
+  game_id?: string | null;
+  game_date?: string | null;
   player_id: number;
   player_name: string;
   team_abbreviation: string;
@@ -926,6 +962,7 @@ export interface ParlayLeg {
   line: number;
   side: "OVER" | "UNDER" | string;
   odds_decimal: number;
+  odds_source?: string | null;
   ml_projection: number | null;
   ml_edge: number | null;
   ml_agrees?: boolean;
@@ -935,8 +972,10 @@ export interface ParlayLeg {
   conviction_score: number | null;
   est_prob?: number;
   locked: boolean;
-  status?: "PENDING" | "WIN" | "LOSS" | "VOID" | string;
+  status?: "PENDING" | "WIN" | "LOSS" | "PUSH" | "VOID" | string;
   actual_value?: number | null;
+  grading_method?: string | null;
+  graded_at?: string | null;
 }
 
 export interface ParlaySuggestion {
@@ -986,12 +1025,14 @@ export interface TrackedParlayItem {
   label: string;
   target_odds: number | null;
   combined_odds: number;
+  odds_source?: "THEORETICAL" | "ESTIMATED_FALLBACK" | "UNKNOWN" | string;
   estimated_prob: number | null;
   stake_units: number;
   legs: ParlayLeg[];
   status: "PENDING" | "WIN" | "LOSS" | "VOID" | string;
   legs_won: number;
   legs_lost: number;
+  legs_push?: number;
   legs_void: number;
   legs_total: number;
   effective_odds: number;
@@ -1004,13 +1045,18 @@ export interface ParlayHistoryResponse {
     total: number;
     wins: number;
     losses: number;
+    pushes?: number;
     voids: number;
     pending: number;
+    stake_win_loss?: number;
+    stake_settled?: number;
     win_rate_pct: number | null;
     roi_pct: number | null;
+    yield_pct?: number | null;
     net_units: number;
     avg_odds: number | null;
   };
+  odds_transparency?: OddsTransparency;
   parlays: TrackedParlayItem[];
 }
 

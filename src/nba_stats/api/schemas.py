@@ -72,6 +72,7 @@ class PlayerMarketLine(BaseModel):
     over_odds: float | None = None
     under_odds: float | None = None
     odds_decimal: float
+    odds_source: str = "BOOKMAKER"
     side: str
     base_projected: float
     projected: float
@@ -174,6 +175,7 @@ class GameEdgeOpportunity(BaseModel):
     line: float
     side: str
     odds_decimal: float
+    odds_source: str = "BOOKMAKER"
     base_projected: float
     projected: float
     base_edge: float
@@ -279,6 +281,8 @@ class SlateGameItem(BaseModel):
     home_team_id: int
     home_abbr: str
     game_status: str
+    commence_time_utc: str | None = None
+    game_state: str | None = None
     away_b2b: bool = False
     home_b2b: bool = False
 
@@ -366,6 +370,8 @@ class ParlayBuildRequest(BaseModel):
 
 class SaveParlayLegInput(BaseModel):
     pick_id: str
+    game_id: str | None = None
+    game_date: str | None = None
     player_id: int
     player_name: str
     team_abbreviation: str
@@ -374,6 +380,7 @@ class SaveParlayLegInput(BaseModel):
     side: str
     line: float
     odds_decimal: float
+    odds_source: str | None = None
     ml_projection: float | None = None
     ml_edge: float | None = None
     l10_pct: float | None = None

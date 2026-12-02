@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +13,27 @@ import duckdb
 import requests
 
 from nba_stats.api.injuries import ESPN_TO_NBA_ABBR, InjuryService, normalize_name
+from nba_stats.api.paper_trading import (
+    EPSILON,
+    GRADING_METHOD_AUTO,
+    GRADING_METHOD_MANUAL,
+    GRADING_METHOD_UNKNOWN,
+    PAPER_TRADING_WRITE_LOCK,
+    compute_odds_transparency,
+    compute_pick_profit,
+    evaluate_pregame_eligibility,
+    event_nba_date,
+    extract_stat_value,
+    is_dnp,
+    is_game_finalized,
+    is_synthetic_game_id,
+    record_grading_audit,
+    resolve_odds_with_source,
+    settle_pick_outcome,
+    summarize_performance,
+    utc_now,
+    utc_now_naive,
+)
 from nba_stats.api.slate import SlateService
 from nba_stats.data.schema import init_schema
 from nba_stats.simulator.what_if import WhatIfSimulator
@@ -167,7 +188,7 @@ class OddsService:
         )
         resp.raise_for_status()
         payload = resp.json()
-        now_ts = datetime.now(UTC).replace(tzinfo=None)
+        now_ts = utc_now_naive()
         rows: list[tuple[Any, ...]] = []
 
         for ev in payload.get("events") or []:
@@ -282,15 +303,8 @@ class OddsService:
         return by_key
 
     def _event_local_date(self, commence_time_iso: str) -> date | None:
-        """Convert UTC ISO commence_time to US Eastern NBA schedule date (UTC-5)."""
-        if not commence_time_iso:
-            return None
-        try:
-            dt_utc = datetime.fromisoformat(commence_time_iso)
-            dt_et = dt_utc - timedelta(hours=5)
-            return dt_et.date()
-        except ValueError:
-            return None
+        """Convert UTC ISO commence_time to US Eastern NBA schedule date via zoneinfo (EST/EDT)."""
+        return event_nba_date(commence_time_iso)
 
     def fetch_and_cache_lines(
         self,
@@ -319,7 +333,7 @@ class OddsService:
             if self._event_local_date(str(ev.get("commence_time") or "")) == target_date
         ]
 
-        now_ts = datetime.now(UTC).replace(tzinfo=None)
+        now_ts = utc_now_naive()
         rows_to_insert: list[tuple[Any, ...]] = []
 
         for ev in matching_events:
@@ -497,8 +511,19 @@ class OddsService:
         markets: tuple[str, ...] = DEFAULT_MARKETS,
         force_refresh: bool = False,
         min_edge_override: float | None = None,
+        now_utc: datetime | None = None,
     ) -> dict[str, Any]:
-        """Automated daily workflow: fetch prop lines, run ML projections, register high-edge picks."""
+        """Automated daily workflow: fetch prop lines, run ML projections, register pre-game high-edge picks.
+
+        Temporal integrity guard: only games strictly eligible as pre-game (verifiable future
+        UTC commence_time, not started/in-progress/finished/postponed, not historical date)
+        can register new picks in tracked_picks.
+        """
+        ref_now_utc = now_utc if now_utc is not None else utc_now()
+        if ref_now_utc.tzinfo is None:
+            ref_now_utc = ref_now_utc.replace(tzinfo=UTC)
+        now_ts = ref_now_utc.replace(tzinfo=None)
+
         slate = slate_service.get_today_slate(game_date=game_date_str)
         ref_date = date.fromisoformat(str(slate["game_date"])[:10])
         games = slate.get("games") or []
@@ -520,14 +545,20 @@ class OddsService:
         inj_data = injury_service.get_injuries()
         by_name: dict[str, dict[str, str]] = inj_data.get("by_name") or {}
 
-        now_ts = datetime.now(UTC).replace(tzinfo=None)
-        picks_to_upsert: list[tuple[Any, ...]] = []
+        picks_by_id: dict[str, tuple[Any, ...]] = {}
         matched_players = 0
+        eligible_games = 0
+        skipped_games_reasons: dict[str, str] = {}
 
         for g in games:
+            game_id = str(g["game_id"])
+            eligible, reason = evaluate_pregame_eligibility(g, ref_date=ref_date, now_utc=ref_now_utc)
+            if not eligible:
+                skipped_games_reasons[game_id] = reason
+                continue
+            eligible_games += 1
             away_id = int(g["away_team_id"])
             home_id = int(g["home_team_id"])
-            game_id = str(g["game_id"])
 
             # Auto-detect official ESPN OUT players for both teams via fast cached roster lookup
             away_outs = self._resolve_out_player_ids(
@@ -600,17 +631,16 @@ class OddsService:
                             continue
 
                         side = "OVER" if edge > 0 else "UNDER"
-                        odds = (
+                        raw_odds = (
                             ln["over_odds"]
                             if side == "OVER"
                             else ln["under_odds"]
                         )
-                        if odds is None or odds <= 1.01:
-                            odds = 1.87  # Standard fallback decimal odds (-115)
+                        odds, odds_source = resolve_odds_with_source(raw_odds)
 
                         pick_id = f"{ref_date.isoformat()}_{row['player_id']}_{stat}"
-                        picks_to_upsert.append(
-                            (
+                        if pick_id not in picks_by_id:
+                            picks_by_id[pick_id] = (
                                 pick_id,
                                 ref_date,
                                 game_id,
@@ -622,7 +652,7 @@ class OddsService:
                                 ln["bookmaker"],
                                 line_val,
                                 side,
-                                round(float(odds), 3),
+                                odds,
                                 round(proj_val, 2),
                                 edge,
                                 "PENDING",
@@ -630,30 +660,59 @@ class OddsService:
                                 None,
                                 now_ts,
                                 None,
+                                None,
+                                odds_source,
                             )
-                        )
 
-        if picks_to_upsert:
-            with self._connect_rw() as con:
-                con.executemany(
-                    """
-                    INSERT OR REPLACE INTO tracked_picks (
-                        pick_id, game_date, game_id, player_id, player_name,
-                        team_abbreviation, opponent_abbreviation, stat, bookmaker,
-                        line, side, odds_decimal, projected_value, edge,
-                        status, actual_value, profit_units, created_at, graded_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    picks_to_upsert,
-                )
+        picks_candidates = list(picks_by_id.values())
+        picks_inserted = 0
+        picks_skipped_existing = 0
+
+        if picks_candidates:
+            candidate_ids = list(picks_by_id.keys())
+            placeholders = ", ".join(["?"] * len(candidate_ids))
+            with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    existing_rows = con.execute(
+                        f"SELECT pick_id FROM tracked_picks WHERE pick_id IN ({placeholders})",
+                        candidate_ids,
+                    ).fetchall()
+                    existing_ids = {str(r[0]) for r in existing_rows}
+                    new_picks = [row for row in picks_candidates if row[0] not in existing_ids]
+                    picks_skipped_existing = len(picks_candidates) - len(new_picks)
+                    if new_picks:
+                        con.executemany(
+                            """
+                            INSERT INTO tracked_picks (
+                                pick_id, game_date, game_id, player_id, player_name,
+                                team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                                line, side, odds_decimal, projected_value, edge,
+                                status, actual_value, profit_units, created_at, graded_at,
+                                grading_method, odds_source
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            ON CONFLICT (pick_id) DO NOTHING
+                            """,
+                            new_picks,
+                        )
+                        picks_inserted = len(new_picks)
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
 
         return {
             "game_date": ref_date.isoformat(),
-            "games_analyzed": len(games),
+            "games_analyzed": eligible_games,
+            "games_total": len(games),
+            "games_skipped_ineligible": len(skipped_games_reasons),
+            "skipped_games_reasons": skipped_games_reasons,
             "lines_available": lines_count,
             "lines_from_cache": from_cache,
             "matched_players": matched_players,
-            "picks_registered": len(picks_to_upsert),
+            "picks_registered": picks_inserted,
+            "picks_skipped_existing": picks_skipped_existing,
+            "picks_candidates": len(picks_candidates),
             "requests_remaining": self.requests_remaining,
             "requests_used": self.requests_used,
         }
@@ -662,20 +721,34 @@ class OddsService:
         self,
         force_regrade: bool = False,
         game_date_str: str | None = None,
+        override_manual: bool = False,
+        actor_role: str = "system",
+        override_unknown: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Automatically grade PENDING picks (or re-verify all when force_regrade=True)
-        against exact NBA boxscores in player_game_logs.
+        """Automatically grade PENDING picks (or re-verify when force_regrade=True)
+        against finalized NBA boxscores in DuckDB.
+
+        Safety policies:
+        - Manual grades (grading_method='MANUAL') are preserved unless override_manual=True.
+        - Historical settled grades of unknown origin (grading_method='UNKNOWN' or NULL on non-PENDING)
+          are conservatively preserved unless override_unknown=True.
+        - A pick is ONLY settled when the game has verifiable finalized evidence (`is_game_finalized`).
+        - Each pick update + grading_audit_log insert executes atomically inside a DuckDB transaction.
         """
-        now_ts = datetime.now(UTC).replace(tzinfo=None)
+        now_ts = utc_now_naive()
         graded = 0
         wins = 0
         losses = 0
         pushes = 0
         voids = 0
         reset_to_pending = 0
+        skipped_manual = 0
+        skipped_unknown = 0
+        affected_pick_ids: list[str] = []
         target_date = date.fromisoformat(game_date_str[:10]) if game_date_str else None
 
-        with self._connect_rw() as con:
+        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
             clauses: list[str] = []
             params: list[Any] = []
             if not force_regrade:
@@ -690,7 +763,8 @@ class OddsService:
                 SELECT
                     pick_id, game_date, game_id, player_id,
                     team_abbreviation, opponent_abbreviation,
-                    stat, line, side, odds_decimal, status
+                    stat, line, side, odds_decimal, status,
+                    actual_value, profit_units, grading_method
                 FROM tracked_picks
                 {where_sql}
                 """,
@@ -709,14 +783,28 @@ class OddsService:
                 side,
                 odds,
                 prev_status,
+                prev_actual,
+                prev_profit,
+                prev_method,
             ) in pending:
+                if prev_method == GRADING_METHOD_MANUAL and not override_manual:
+                    skipped_manual += 1
+                    continue
+                is_unknown_settled = (
+                    str(prev_status or "PENDING") != "PENDING"
+                    and (prev_method is None or prev_method == GRADING_METHOD_UNKNOWN)
+                )
+                if is_unknown_settled and not override_unknown:
+                    skipped_unknown += 1
+                    continue
+
                 # Match exact official game_id when available; if game_id is missing or
                 # synthetic (e.g. 'espn_...'), match exact game_date and heal game_id.
                 # Never use a +/- 1 day window: back-to-back games would grade
                 # today's unplayed pick with yesterday's boxscore.
                 gid = str(game_id).strip() if game_id is not None else ""
-                is_synthetic_gid = (not gid) or gid.lower().startswith("espn_")
-                if not is_synthetic_gid:
+                synthetic_gid = is_synthetic_game_id(gid)
+                if not synthetic_gid:
                     log_rows = con.execute(
                         """
                         SELECT game_id, min, pts, reb, ast, stl, blk, tov, fg3m
@@ -740,155 +828,282 @@ class OddsService:
                     ).fetchall()
 
                 if not log_rows:
-                    # Only mark DNP (VOID) if that specific game (or that team's game on
-                    # that exact past date) has already been ingested into DuckDB.
+                    # Only mark DNP (VOID) if that specific game is verifiably finalized in DuckDB.
+                    # Never mark VOID solely because gdate < today (postponed/suspended/missing boxscore).
                     resolved_void_gid: str | None = None
-                    if not is_synthetic_gid:
-                        game_ingested = int(
-                            con.execute(
-                                "SELECT COUNT(*) FROM player_game_logs WHERE game_id = ?",
-                                [gid],
-                            ).fetchall()[0][0]
-                        )
+                    if not synthetic_gid:
+                        candidate_gid = gid
                     else:
                         t_abbr = str(team_abbr or "").strip().upper()
                         o_abbr = str(opp_abbr or "").strip().upper()
-                        if t_abbr or o_abbr:
+                        team_rows: list[tuple[Any, ...]] = []
+                        if t_abbr:
                             team_rows = con.execute(
                                 """
-                                SELECT game_id
+                                SELECT DISTINCT game_id
                                 FROM player_game_logs
                                 WHERE game_date = ?
-                                  AND UPPER(team_abbreviation) IN (?, ?)
-                                LIMIT 1
+                                  AND UPPER(team_abbreviation) = ?
+                                LIMIT 2
                                 """,
-                                [gdate, t_abbr, o_abbr],
+                                [gdate, t_abbr],
                             ).fetchall()
-                            game_ingested = len(team_rows)
-                            if team_rows:
-                                resolved_void_gid = str(team_rows[0][0])
-                        else:
-                            game_ingested = int(
-                                con.execute(
-                                    "SELECT COUNT(*) FROM games WHERE game_date = ?",
-                                    [gdate],
-                                ).fetchall()[0][0]
-                            )
-                    if game_ingested > 0 and gdate < date.today():
+                        if not team_rows and o_abbr:
+                            team_rows = con.execute(
+                                """
+                                SELECT DISTINCT game_id
+                                FROM player_game_logs
+                                WHERE game_date = ?
+                                  AND UPPER(team_abbreviation) = ?
+                                LIMIT 2
+                                """,
+                                [gdate, o_abbr],
+                            ).fetchall()
+                        candidate_gid = str(team_rows[0][0]) if len(team_rows) == 1 else ""
+                        if candidate_gid:
+                            resolved_void_gid = candidate_gid
+
+                    if candidate_gid and is_game_finalized(con, candidate_gid):
                         final_gid = resolved_void_gid or (gid or None)
-                        con.execute(
-                            """
-                            UPDATE tracked_picks
-                            SET game_id = ?, status = 'VOID', actual_value = NULL,
-                                profit_units = 0.0, graded_at = ?
-                            WHERE pick_id = ?
-                            """,
-                            [final_gid, now_ts, pick_id],
-                        )
+                        affected_pick_ids.append(str(pick_id))
+                        if not dry_run:
+                            con.execute("BEGIN TRANSACTION")
+                            try:
+                                con.execute(
+                                    """
+                                    UPDATE tracked_picks
+                                    SET game_id = ?, status = 'VOID', actual_value = NULL,
+                                        profit_units = 0.0, graded_at = ?, grading_method = ?
+                                    WHERE pick_id = ?
+                                    """,
+                                    [final_gid, now_ts, GRADING_METHOD_AUTO, pick_id],
+                                )
+                                if prev_status != "VOID" or prev_method != GRADING_METHOD_AUTO:
+                                    record_grading_audit(
+                                        con,
+                                        entity_type="PICK",
+                                        entity_id=str(pick_id),
+                                        action="FORCE_REGRADE" if force_regrade else "AUTO_GRADE",
+                                        actor_role=actor_role,
+                                        prev_status=str(prev_status) if prev_status else None,
+                                        new_status="VOID",
+                                        prev_actual_value=float(prev_actual) if prev_actual is not None else None,
+                                        new_actual_value=None,
+                                        prev_profit_units=float(prev_profit) if prev_profit is not None else None,
+                                        new_profit_units=0.0,
+                                        prev_grading_method=str(prev_method) if prev_method else None,
+                                        new_grading_method=GRADING_METHOD_AUTO,
+                                        note=(
+                                            f"DNP (absent from finalized boxscore); healed game_id {gid}->{final_gid}"
+                                            if synthetic_gid and resolved_void_gid
+                                            else "DNP (absent from finalized boxscore)"
+                                        ),
+                                        created_at=now_ts,
+                                    )
+                                con.execute("COMMIT")
+                            except Exception:
+                                con.execute("ROLLBACK")
+                                raise
                         graded += 1
                         voids += 1
                     elif force_regrade and prev_status != "PENDING":
-                        con.execute(
-                            """
-                            UPDATE tracked_picks
-                            SET status = 'PENDING', actual_value = NULL, profit_units = NULL, graded_at = NULL
-                            WHERE pick_id = ?
-                            """,
-                            [pick_id],
-                        )
+                        affected_pick_ids.append(str(pick_id))
+                        if not dry_run:
+                            con.execute("BEGIN TRANSACTION")
+                            try:
+                                con.execute(
+                                    """
+                                    UPDATE tracked_picks
+                                    SET status = 'PENDING', actual_value = NULL, profit_units = NULL,
+                                        graded_at = NULL, grading_method = NULL
+                                    WHERE pick_id = ?
+                                    """,
+                                    [pick_id],
+                                )
+                                record_grading_audit(
+                                    con,
+                                    entity_type="PICK",
+                                    entity_id=str(pick_id),
+                                    action="FORCE_REGRADE",
+                                    actor_role=actor_role,
+                                    prev_status=str(prev_status) if prev_status else None,
+                                    new_status="PENDING",
+                                    prev_actual_value=float(prev_actual) if prev_actual is not None else None,
+                                    new_actual_value=None,
+                                    prev_profit_units=float(prev_profit) if prev_profit is not None else None,
+                                    new_profit_units=None,
+                                    prev_grading_method=str(prev_method) if prev_method else None,
+                                    new_grading_method=None,
+                                    note="Reset to PENDING on force_regrade (game not finalized)",
+                                    created_at=now_ts,
+                                )
+                                con.execute("COMMIT")
+                            except Exception:
+                                con.execute("ROLLBACK")
+                                raise
                         reset_to_pending += 1
                     continue
 
-                resolved_gid = str(log_rows[0][0]).strip() if is_synthetic_gid else gid
+                resolved_gid = str(log_rows[0][0]).strip() if synthetic_gid else gid
+                # Never settle from a partial/in-progress boxscore
+                if not is_game_finalized(con, resolved_gid):
+                    continue
+
                 m_min, pts, reb, ast, stl, blk, tov, fg3m = [
                     float(x or 0.0) for x in log_rows[0][1:]
                 ]
-                if m_min <= 0.0:
-                    con.execute(
-                        """
-                        UPDATE tracked_picks
-                        SET game_id = ?, status = 'VOID', actual_value = 0.0,
-                            profit_units = 0.0, graded_at = ?
-                        WHERE pick_id = ?
-                        """,
-                        [resolved_gid or None, now_ts, pick_id],
-                    )
+                healed_note = (
+                    f"Healed game_id {gid or 'NULL'}->{resolved_gid}"
+                    if synthetic_gid and resolved_gid and resolved_gid != gid
+                    else None
+                )
+                if is_dnp(m_min):
+                    affected_pick_ids.append(str(pick_id))
+                    if not dry_run:
+                        con.execute("BEGIN TRANSACTION")
+                        try:
+                            con.execute(
+                                """
+                                UPDATE tracked_picks
+                                SET game_id = ?, status = 'VOID', actual_value = NULL,
+                                    profit_units = 0.0, graded_at = ?, grading_method = ?
+                                WHERE pick_id = ?
+                                """,
+                                [resolved_gid or None, now_ts, GRADING_METHOD_AUTO, pick_id],
+                            )
+                            if (
+                                prev_status != "VOID"
+                                or prev_actual is not None
+                                or prev_method != GRADING_METHOD_AUTO
+                                or healed_note
+                            ):
+                                record_grading_audit(
+                                    con,
+                                    entity_type="PICK",
+                                    entity_id=str(pick_id),
+                                    action="FORCE_REGRADE" if force_regrade else "AUTO_GRADE",
+                                    actor_role=actor_role,
+                                    prev_status=str(prev_status) if prev_status else None,
+                                    new_status="VOID",
+                                    prev_actual_value=float(prev_actual) if prev_actual is not None else None,
+                                    new_actual_value=None,
+                                    prev_profit_units=float(prev_profit) if prev_profit is not None else None,
+                                    new_profit_units=0.0,
+                                    prev_grading_method=str(prev_method) if prev_method else None,
+                                    new_grading_method=GRADING_METHOD_AUTO,
+                                    note=f"DNP (0 min played){f'; {healed_note}' if healed_note else ''}",
+                                    created_at=now_ts,
+                                )
+                            con.execute("COMMIT")
+                        except Exception:
+                            con.execute("ROLLBACK")
+                            raise
                     graded += 1
                     voids += 1
                     continue
 
-                stat_map = {
-                    "min": m_min,
-                    "pts": pts,
-                    "reb": reb,
-                    "ast": ast,
-                    "pra": pts + reb + ast,
-                    "pr": pts + reb,
-                    "pa": pts + ast,
-                    "ra": reb + ast,
-                    "stl": stl,
-                    "blk": blk,
-                    "tov": tov,
-                    "fg3m": fg3m,
-                }
-                actual = round(stat_map.get(str(stat), 0.0), 2)
-
-                if abs(actual - float(line)) < 1e-6:
-                    status = "PUSH"
-                    profit = 0.0
+                actual = extract_stat_value(
+                    str(stat),
+                    min_played=m_min,
+                    pts=pts,
+                    reb=reb,
+                    ast=ast,
+                    stl=stl,
+                    blk=blk,
+                    tov=tov,
+                    fg3m=fg3m,
+                )
+                status = settle_pick_outcome(str(side), float(line), actual)
+                profit = compute_pick_profit(status, float(odds), stake=1.0)
+                if status == "PUSH":
                     pushes += 1
-                elif (side == "OVER" and actual > float(line)) or (
-                    side == "UNDER" and actual < float(line)
-                ):
-                    status = "WIN"
-                    profit = round(float(odds) - 1.0, 4)
+                elif status == "WIN":
                     wins += 1
                 else:
-                    status = "LOSS"
-                    profit = -1.0
                     losses += 1
 
-                con.execute(
-                    """
-                    UPDATE tracked_picks
-                    SET game_id = ?, status = ?, actual_value = ?, profit_units = ?, graded_at = ?
-                    WHERE pick_id = ?
-                    """,
-                    [resolved_gid or None, status, actual, profit, now_ts, pick_id],
-                )
+                affected_pick_ids.append(str(pick_id))
+                if not dry_run:
+                    con.execute("BEGIN TRANSACTION")
+                    try:
+                        con.execute(
+                            """
+                            UPDATE tracked_picks
+                            SET game_id = ?, status = ?, actual_value = ?, profit_units = ?,
+                                graded_at = ?, grading_method = ?
+                            WHERE pick_id = ?
+                            """,
+                            [resolved_gid or None, status, actual, profit, now_ts, GRADING_METHOD_AUTO, pick_id],
+                        )
+                        changed = (
+                            prev_status != status
+                            or prev_actual != actual
+                            or prev_profit != profit
+                            or prev_method != GRADING_METHOD_AUTO
+                            or healed_note is not None
+                        )
+                        if changed:
+                            record_grading_audit(
+                                con,
+                                entity_type="PICK",
+                                entity_id=str(pick_id),
+                                action="FORCE_REGRADE" if force_regrade else "AUTO_GRADE",
+                                actor_role=actor_role,
+                                prev_status=str(prev_status) if prev_status else None,
+                                new_status=status,
+                                prev_actual_value=float(prev_actual) if prev_actual is not None else None,
+                                new_actual_value=actual,
+                                prev_profit_units=float(prev_profit) if prev_profit is not None else None,
+                                new_profit_units=profit,
+                                prev_grading_method=str(prev_method) if prev_method else None,
+                                new_grading_method=GRADING_METHOD_AUTO,
+                                note=healed_note,
+                                created_at=now_ts,
+                            )
+                        con.execute("COMMIT")
+                    except Exception:
+                        con.execute("ROLLBACK")
+                        raise
                 graded += 1
 
-        return {
+        out: dict[str, Any] = {
             "graded": graded,
             "wins": wins,
             "losses": losses,
             "pushes": pushes,
             "voids": voids,
             "reset_to_pending": reset_to_pending,
+            "skipped_manual": skipped_manual,
+            "skipped_unknown": skipped_unknown,
         }
+        if dry_run:
+            out["dry_run"] = True
+            out["affected_pick_ids"] = affected_pick_ids
+        return out
 
     def manual_grade_pick(
         self,
         pick_id: str,
         status: str | None = None,
         actual_value: float | None = None,
+        actor_role: str = "user",
     ) -> dict[str, Any] | None:
         """Manually grade or reset a single tracked pick (0 Odds API credits).
 
-        If `actual_value` is supplied without `status`, derives WIN/LOSS/PUSH from
-        (actual_value, line, side). Always recomputes `profit_units` consistently.
+        Executes UPDATE + grading_audit_log INSERT atomically inside a single transaction.
         """
         if status is None and actual_value is None:
             raise ValueError("Debés indicar un estado (WIN/LOSS/PUSH/VOID/PENDING) o un valor real.")
 
-        now_ts = datetime.now(UTC).replace(tzinfo=None)
-        with self._connect_rw() as con:
+        now_ts = utc_now_naive()
+        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
             row = con.execute(
                 """
                 SELECT
                     pick_id, CAST(game_date AS VARCHAR), game_id, player_id, player_name,
                     team_abbreviation, opponent_abbreviation, stat, bookmaker,
-                    line, side, odds_decimal, projected_value, edge
+                    line, side, odds_decimal, projected_value, edge,
+                    status, actual_value, profit_units, grading_method, odds_source
                 FROM tracked_picks
                 WHERE pick_id = ?
                 LIMIT 1
@@ -901,45 +1116,59 @@ class OddsService:
             line = float(row[9])
             side = str(row[10]).upper()
             odds = float(row[11])
+            prev_status = str(row[14]) if row[14] is not None else None
+            prev_actual = float(row[15]) if row[15] is not None else None
+            prev_profit = float(row[16]) if row[16] is not None else None
+            prev_method = str(row[17]) if row[17] is not None else None
+            odds_source = str(row[18]) if row[18] is not None else "UNKNOWN"
 
             clean_actual = round(float(actual_value), 2) if actual_value is not None else None
             if status is not None:
                 new_status = str(status).strip().upper()
             else:
                 assert clean_actual is not None
-                if abs(clean_actual - line) < 1e-6:
-                    new_status = "PUSH"
-                elif (side == "OVER" and clean_actual > line) or (
-                    side == "UNDER" and clean_actual < line
-                ):
-                    new_status = "WIN"
-                else:
-                    new_status = "LOSS"
+                new_status = settle_pick_outcome(side, line, clean_actual)
 
+            profit = compute_pick_profit(new_status, odds, stake=1.0)
             if new_status == "PENDING":
                 clean_actual = None
-                profit: float | None = None
                 graded_at = None
-            elif new_status == "WIN":
-                profit = round(odds - 1.0, 4)
-                graded_at = now_ts
-            elif new_status == "LOSS":
-                profit = -1.0
-                graded_at = now_ts
-            elif new_status in ("PUSH", "VOID"):
-                profit = 0.0
-                graded_at = now_ts
+                new_method: str | None = None
             else:
-                raise ValueError(f"Estado inválido: {new_status}")
+                graded_at = now_ts
+                new_method = GRADING_METHOD_MANUAL
 
-            con.execute(
-                """
-                UPDATE tracked_picks
-                SET status = ?, actual_value = ?, profit_units = ?, graded_at = ?
-                WHERE pick_id = ?
-                """,
-                [new_status, clean_actual, profit, graded_at, pick_id],
-            )
+            con.execute("BEGIN TRANSACTION")
+            try:
+                con.execute(
+                    """
+                    UPDATE tracked_picks
+                    SET status = ?, actual_value = ?, profit_units = ?,
+                        graded_at = ?, grading_method = ?
+                    WHERE pick_id = ?
+                    """,
+                    [new_status, clean_actual, profit, graded_at, new_method, pick_id],
+                )
+                record_grading_audit(
+                    con,
+                    entity_type="PICK",
+                    entity_id=str(pick_id),
+                    action="MANUAL_GRADE",
+                    actor_role=actor_role,
+                    prev_status=prev_status,
+                    new_status=new_status,
+                    prev_actual_value=prev_actual,
+                    new_actual_value=clean_actual,
+                    prev_profit_units=prev_profit,
+                    new_profit_units=profit,
+                    prev_grading_method=prev_method,
+                    new_grading_method=new_method,
+                    created_at=now_ts,
+                )
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
 
         return {
             "pick_id": str(row[0]),
@@ -954,11 +1183,13 @@ class OddsService:
             "line": line,
             "side": side,
             "odds_decimal": odds,
+            "odds_source": odds_source,
             "projected_value": float(row[12]),
             "edge": float(row[13]),
             "status": new_status,
             "actual_value": clean_actual,
             "profit_units": profit,
+            "grading_method": new_method,
         }
 
     def get_performance_summary(
@@ -974,7 +1205,7 @@ class OddsService:
                     pick_id, CAST(game_date AS VARCHAR), game_id, player_id, player_name,
                     team_abbreviation, opponent_abbreviation, stat, bookmaker,
                     line, side, odds_decimal, projected_value, edge,
-                    status, actual_value, profit_units
+                    status, actual_value, profit_units, grading_method, odds_source
                 FROM tracked_picks
                 ORDER BY game_date DESC, ABS(edge) DESC
                 """
@@ -999,32 +1230,14 @@ class OddsService:
                 "status": str(r[14]),
                 "actual_value": float(r[15]) if r[15] is not None else None,
                 "profit_units": float(r[16]) if r[16] is not None else None,
+                "grading_method": str(r[17]) if r[17] is not None else None,
+                "odds_source": str(r[18]) if r[18] is not None else "UNKNOWN",
             }
             for r in rows
         ]
 
         def _summarize(subset: list[dict[str, Any]]) -> dict[str, Any]:
-            wins = sum(1 for p in subset if p["status"] == "WIN")
-            losses = sum(1 for p in subset if p["status"] == "LOSS")
-            pushes = sum(1 for p in subset if p["status"] == "PUSH")
-            voids = sum(1 for p in subset if p["status"] == "VOID")
-            pending = sum(1 for p in subset if p["status"] == "PENDING")
-            decided = wins + losses
-            staked = wins + losses + pushes
-            net_units = round(sum(float(p["profit_units"] or 0.0) for p in subset), 2)
-            win_rate = round((wins / decided) * 100.0, 1) if decided > 0 else None
-            roi = round((net_units / staked) * 100.0, 1) if staked > 0 else None
-            return {
-                "total": len(subset),
-                "wins": wins,
-                "losses": losses,
-                "pushes": pushes,
-                "voids": voids,
-                "pending": pending,
-                "win_rate_pct": win_rate,
-                "roi_pct": roi,
-                "net_units": net_units,
-            }
+            return summarize_performance(subset, default_stake=1.0)
 
         by_date: list[dict[str, Any]] = []
         for dt in sorted({p["game_date"] for p in all_picks}, reverse=True):
@@ -1065,12 +1278,22 @@ class OddsService:
             if sub:
                 by_edge_bucket.append({"label": label, **_summarize(sub)})
 
+        by_odds_source: list[dict[str, Any]] = []
+        for src in sorted({str(p.get("odds_source") or "UNKNOWN") for p in scoped_picks}):
+            sub = [p for p in scoped_picks if str(p.get("odds_source") or "UNKNOWN") == src]
+            by_odds_source.append({"label": src, **_summarize(sub)})
+
+        settled_scoped = [p for p in scoped_picks if p["status"] in ("WIN", "LOSS", "PUSH", "VOID")]
+        odds_transparency = compute_odds_transparency(settled_scoped or scoped_picks)
+
         return {
             "selected_date": selected_date,
             "overall": overall,
             "by_stat": by_stat,
             "by_edge_bucket": by_edge_bucket,
             "by_date": by_date,
+            "by_odds_source": by_odds_source,
+            "odds_transparency": odds_transparency,
             "requests_remaining": self.requests_remaining,
             "picks": scoped_picks[:limit],
         }
@@ -1112,10 +1335,14 @@ class OddsService:
         without_player_id: int | None = None,
     ) -> dict[str, Any]:
         side_upper = side.upper()
+        line_f = float(line)
         games: list[dict[str, Any]] = []
         for r in rows:
             val = self._extract_log_stat(r, stat)
-            hit = (val > line) if side_upper == "OVER" else (val < line)
+            is_push = abs(val - line_f) < EPSILON
+            is_over = (val > line_f) and not is_push
+            is_under = (val < line_f) and not is_push
+            hit = is_over if side_upper == "OVER" else is_under
             games.append(
                 {
                     "game_id": str(r[0]),
@@ -1126,35 +1353,61 @@ class OddsService:
                     "min": round(float(r[5] or 0.0), 1),
                     "value": val,
                     "hit": hit,
+                    "push": is_push,
+                    "_is_over": is_over,
+                    "_is_under": is_under,
                 }
             )
 
         def _hr(sub: list[dict[str, Any]]) -> dict[str, Any]:
             n = len(sub)
-            hits = sum(1 for g in sub if g["hit"])
+            over_hits = sum(1 for g in sub if g["_is_over"])
+            under_hits = sum(1 for g in sub if g["_is_under"])
+            pushes = sum(1 for g in sub if g["push"])
+            hits = over_hits if side_upper == "OVER" else under_hits
+            decided = over_hits + under_hits
+            over_pct = round((over_hits / n) * 100.0, 1) if n > 0 else 0.0
+            under_pct = round((under_hits / n) * 100.0, 1) if n > 0 else 0.0
+            push_pct = round((pushes / n) * 100.0, 1) if n > 0 else 0.0
+            pct = over_pct if side_upper == "OVER" else under_pct
+            pct_ex_push = round((hits / decided) * 100.0, 1) if decided > 0 else None
             avg_val = round(sum(g["value"] for g in sub) / n, 1) if n > 0 else 0.0
             avg_min = round(sum(g["min"] for g in sub) / n, 1) if n > 0 else 0.0
             return {
                 "hits": hits,
                 "total": n,
-                "pct": round((hits / n) * 100.0, 1) if n > 0 else 0.0,
+                "pct": pct,
+                "over_hits": over_hits,
+                "under_hits": under_hits,
+                "pushes": pushes,
+                "decided": decided,
+                "over_pct": over_pct,
+                "under_pct": under_pct,
+                "push_pct": push_pct,
+                "pct_excluding_push": pct_ex_push,
                 "avg": avg_val,
                 "avg_min": avg_min,
             }
 
+        public_games = [
+            {k: v for k, v in g.items() if not k.startswith("_")}
+            for g in reversed(games)
+        ]
+
         return {
             "player_id": player_id,
             "stat": stat,
-            "line": line,
+            "line": line_f,
             "side": side_upper,
             "without_player_id": without_player_id,
             "l5": _hr(games[:5]),
             "l10": _hr(games[:10]),
+            "l15": _hr(games[:15]),
             "l20": _hr(games[:20]),
             "home": _hr([g for g in games if g["is_home"]]),
             "away": _hr([g for g in games if not g["is_home"]]),
             # Chronological order (oldest -> newest) for left-to-right bar chart
-            "games": list(reversed(games)),
+            "games": public_games,
         }
 
     def _batch_fetch_recent_logs(
@@ -1488,10 +1741,10 @@ class OddsService:
                         else:
                             continue
                         ml_edge = round(ml_proj - line_val, 1)
-                        l10_over_pct = float(over_chart["l10"]["pct"])
-                        l10_under_pct = round(100.0 - l10_over_pct, 1) if over_chart["l10"]["total"] > 0 else 0.0
+                        l10_over_pct = float(over_chart["l10"]["over_pct"])
+                        l10_under_pct = float(over_chart["l10"]["under_pct"])
 
-                        # Pick dominant recommended side based on real Hit Rate L10 (tie-break by ML edge)
+                        # Pick dominant recommended side based on real Hit Rate L10 (explicit OVER vs UNDER, never 100 - over)
                         if l10_over_pct > l10_under_pct:
                             rec_side = "OVER"
                         elif l10_under_pct > l10_over_pct:
@@ -1511,11 +1764,10 @@ class OddsService:
                             )
                         )
 
-                        odds_dec = (
+                        raw_odds = (
                             ln["over_odds"] if rec_side == "OVER" else ln["under_odds"]
                         )
-                        if odds_dec is None or odds_dec <= 1.01:
-                            odds_dec = 1.87
+                        odds_dec, odds_source = resolve_odds_with_source(raw_odds)
 
                         ml_agrees = (rec_side == "OVER" and ml_edge > 0.3) or (
                             rec_side == "UNDER" and ml_edge < -0.3
@@ -1562,6 +1814,7 @@ class OddsService:
                                 "line": line_val,
                                 "recommended_side": rec_side,
                                 "odds_decimal": round(float(odds_dec), 2),
+                                "odds_source": odds_source,
                                 "over_odds": ln["over_odds"],
                                 "under_odds": ln["under_odds"],
                                 "ml_projection": ml_proj,

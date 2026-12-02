@@ -70,6 +70,7 @@ export function PerformanceView({
   const [statusFilter, setStatusFilter] = useState<"ALL" | "PENDING" | "GRADED">("ALL");
   const [sideFilter, setSideFilter] = useState<"ALL" | "OVER" | "UNDER">("ALL");
   const [statFilter, setStatFilter] = useState<string>("ALL");
+  const [oddsSourceFilter, setOddsSourceFilter] = useState<string>("ALL");
   const [selectedDate, setSelectedDate] = useState<string>("ALL");
   const [visibleCount, setVisibleCount] = useState<number>(100);
   const [editingPickId, setEditingPickId] = useState<string | null>(null);
@@ -262,9 +263,17 @@ export function PerformanceView({
         res.reset_to_pending && res.reset_to_pending > 0
           ? ` · ${res.reset_to_pending} devueltos a PENDIENTE (partido aún sin boxscore)`
           : "";
+      const skippedManualTxt =
+        res.skipped_manual && res.skipped_manual > 0
+          ? ` · ${res.skipped_manual} manuales preservados`
+          : "";
+      const skippedUnknownTxt =
+        res.skipped_unknown && res.skipped_unknown > 0
+          ? ` · ${res.skipped_unknown} históricos UNKNOWN preservados`
+          : "";
       const syncErrTxt = res.sync_error ? ` · Aviso sync NBA: ${res.sync_error}` : "";
       setBanner(
-        `${forceRegrade ? "Re-verificación" : "Calificación"} completada${syncTxt}: ${res.graded} picks verificados (${res.wins}G - ${res.losses}P - ${res.pushes}E - ${res.voids} anulados)${resetTxt}${syncErrTxt}.`
+        `${forceRegrade ? "Re-verificación" : "Calificación"} completada${syncTxt}: ${res.graded} picks verificados (${res.wins}G - ${res.losses}P - ${res.pushes}E - ${res.voids} anulados)${resetTxt}${skippedManualTxt}${skippedUnknownTxt}${syncErrTxt}.`
       );
       await loadPerformance();
     } catch (err) {
@@ -274,7 +283,16 @@ export function PerformanceView({
     }
   }
 
-  const overall = data?.overall;
+  const oddsBuckets = data?.by_odds_source ?? [];
+  const activeOddsBucket =
+    oddsSourceFilter !== "ALL"
+      ? oddsBuckets.find((b) => b.label === oddsSourceFilter) ?? null
+      : null;
+  const overall = activeOddsBucket ?? data?.overall;
+  const oddsTransparency = data?.odds_transparency;
+  const showsMixedOddsWarning =
+    oddsSourceFilter === "ALL" &&
+    Boolean(oddsTransparency?.includes_estimated_odds || oddsTransparency?.includes_unknown_odds);
   const allPicks = data?.picks ?? [];
   const overCount = allPicks.filter((p) => p.side === "OVER").length;
   const underCount = allPicks.filter((p) => p.side === "UNDER").length;
@@ -291,6 +309,7 @@ export function PerformanceView({
       if (statusFilter === "GRADED" && p.status === "PENDING") return false;
       if (sideFilter !== "ALL" && p.side !== sideFilter) return false;
       if (statFilter !== "ALL" && p.stat !== statFilter) return false;
+      if (oddsSourceFilter !== "ALL" && (p.odds_source || "UNKNOWN") !== oddsSourceFilter) return false;
       return true;
     })
     .sort((a, b) => b.game_date.localeCompare(a.game_date) || Math.abs(b.edge) - Math.abs(a.edge));
@@ -505,7 +524,12 @@ export function PerformanceView({
                     ? `${formatSigned(parlayData.overall.roi_pct, 1)}%`
                     : "—"}
                 </div>
-                <div className="text-[10px] text-[var(--text-muted)]">Sobre cuota efectiva</div>
+                <div className="text-[10px] text-[var(--text-muted)]">
+                  {parlayData.odds_transparency?.includes_estimated_odds ||
+                  parlayData.odds_transparency?.includes_unknown_odds
+                    ? "Incluye cuotas est./históricas"
+                    : "Sobre cuota teórica efectiva"}
+                </div>
               </div>
               <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3.5 py-2.5">
                 <div className="text-[11px] text-[var(--text-muted)]">Unidades Netas</div>
@@ -519,7 +543,7 @@ export function PerformanceView({
                 >
                   {formatSigned(parlayData.overall.net_units, 2)}u
                 </div>
-                <div className="text-[10px] text-[var(--text-muted)]">1u por boleto</div>
+                <div className="text-[10px] text-[var(--text-muted)]">Sobre stake registrado</div>
               </div>
               <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3.5 py-2.5">
                 <div className="text-[11px] text-[var(--text-muted)]">Record (G - P)</div>
@@ -671,7 +695,7 @@ export function PerformanceView({
                                   ? "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400"
                                   : lg.status === "LOSS"
                                   ? "bg-rose-500/15 text-rose-600 dark:text-rose-400"
-                                  : lg.status === "VOID"
+                                  : lg.status === "VOID" || lg.status === "PUSH"
                                   ? "bg-[var(--bg-subtle)] text-[var(--text-muted)]"
                                   : "bg-amber-500/15 text-amber-600 dark:text-amber-400"
                               )}
@@ -681,6 +705,8 @@ export function PerformanceView({
                                   ? "✓"
                                   : lg.status === "LOSS"
                                   ? "✕"
+                                  : lg.status === "PUSH"
+                                  ? "PUSH"
                                   : lg.status === "VOID"
                                   ? "VOID"
                                   : "PEND"}
@@ -774,6 +800,44 @@ export function PerformanceView({
         </div>
       ) : (
       <>
+      {/* Odds Source Filter (reusing by_odds_source for ROI transparency) */}
+      {oddsBuckets.length > 1 ? (
+        <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span className="text-[var(--text-muted)]">Procedencia de cuota:</span>
+          {[
+            { key: "ALL", label: "Todas" },
+            ...oddsBuckets.map((b) => ({
+              key: b.label ?? "UNKNOWN",
+              label:
+                b.label === "BOOKMAKER"
+                  ? `Bookmaker (${b.total})`
+                  : b.label === "ESTIMATED_FALLBACK"
+                  ? `Estimada (${b.total})`
+                  : b.label === "UNKNOWN"
+                  ? `Histórica/Desc. (${b.total})`
+                  : `${b.label} (${b.total})`,
+            })),
+          ].map((opt) => (
+            <button
+              key={opt.key}
+              type="button"
+              onClick={() => {
+                setOddsSourceFilter(opt.key);
+                setVisibleCount(100);
+              }}
+              className={cn(
+                "rounded border px-2 py-0.5 text-[10px] font-medium cursor-pointer transition-colors",
+                oddsSourceFilter === opt.key
+                  ? "border-amber-500/50 bg-amber-500/15 text-amber-600 dark:text-amber-400"
+                  : "border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+
       {/* Top KPI Cards */}
       {overall ? (
         <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5">
@@ -799,7 +863,14 @@ export function PerformanceView({
             >
               {overall.roi_pct !== null ? `${formatSigned(overall.roi_pct, 1)}%` : "—"}
             </div>
-            <div className="text-[10px] text-[var(--text-muted)]">Sobre cuota decimal real</div>
+            <div className="text-[10px] text-[var(--text-muted)]">
+              {overall.yield_pct !== undefined &&
+              overall.yield_pct !== null &&
+              overall.pushes > 0
+                ? `ROI G/P · Yield ${formatSigned(overall.yield_pct, 1)}%`
+                : "Sobre stake G/P"}
+              {showsMixedOddsWarning ? " · Incl. cuotas est./desc." : ""}
+            </div>
           </div>
 
           <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3.5 py-2.5">

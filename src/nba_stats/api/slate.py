@@ -4,10 +4,9 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import duckdb
 import requests
@@ -16,6 +15,7 @@ from nba_api.stats.endpoints import ScoreboardV2
 from nba_api.stats.library.http import STATS_HEADERS
 
 from nba_stats.api.injuries import ESPN_TO_NBA_ABBR
+from nba_stats.api.paper_trading import nba_today
 
 logger = logging.getLogger(__name__)
 
@@ -24,16 +24,8 @@ ESPN_SCOREBOARD_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/
 
 
 def _nba_today() -> date:
-    """Return the active NBA schedule date in US Eastern Time.
-
-    Shifts back 4 hours so late-night games (e.g. 00:30-03:59 ET / 02:30-05:59 ART)
-    still map to the ongoing NBA game day instead of prematurely jumping to tomorrow.
-    """
-    try:
-        now_et = datetime.now(ZoneInfo("America/New_York"))
-    except ZoneInfoNotFoundError:
-        now_et = datetime.now(timezone(timedelta(hours=-5)))
-    return (now_et - timedelta(hours=4)).date()
+    """Return the active NBA schedule date in US Eastern Time (America/New_York, 04:00 ET rollover)."""
+    return nba_today()
 
 
 class SlateService:
@@ -127,13 +119,15 @@ class SlateService:
 
             status_type = ((comp.get("status") or {}).get("type") or {})
             short_detail = str(status_type.get("shortDetail") or status_type.get("description") or "Scheduled").strip()
+            raw_state = str(status_type.get("state") or "").strip().lower()
             if status_type.get("completed") and away_score and home_score:
                 status_text = f"Final ({away_score}-{home_score})"
-            elif status_type.get("state") == "in" and away_score and home_score:
+            elif raw_state == "in" and away_score and home_score:
                 status_text = f"{short_detail} ({away_score}-{home_score})"
             else:
                 status_text = short_detail
 
+            commence_iso = str(comp.get("date") or ev.get("date") or "").strip() or None
             games.append(
                 {
                     "game_id": f"espn_{ev.get('id') or f'{away_abbr}_{home_abbr}'}",
@@ -142,6 +136,8 @@ class SlateService:
                     "home_team_id": home_id,
                     "home_abbr": home_abbr,
                     "game_status": status_text,
+                    "commence_time_utc": commence_iso,
+                    "game_state": raw_state or None,
                 }
             )
         return games
@@ -240,6 +236,8 @@ class SlateService:
             away_id = int(away.get("teamId") or 0)
             home_id = int(home.get("teamId") or 0)
             if away_id and home_id:
+                gs_num = int(g.get("gameStatus") or 0)
+                g_state = "pre" if gs_num == 1 else "in" if gs_num == 2 else "post" if gs_num == 3 else None
                 games.append(
                     {
                         "game_id": str(g.get("gameId") or ""),
@@ -248,6 +246,8 @@ class SlateService:
                         "home_team_id": home_id,
                         "home_abbr": str(home.get("teamTricode") or "").upper(),
                         "game_status": str(g.get("gameStatusText") or "Scheduled").strip(),
+                        "commence_time_utc": str(g.get("gameTimeUTC") or "").strip() or None,
+                        "game_state": g_state,
                     }
                 )
         return sb_date, games

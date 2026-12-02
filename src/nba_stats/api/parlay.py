@@ -5,12 +5,30 @@ from __future__ import annotations
 import json
 import math
 import uuid
-from datetime import UTC, date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
 import duckdb
 
+from nba_stats.api.paper_trading import (
+    GRADING_METHOD_AUTO,
+    GRADING_METHOD_MANUAL,
+    GRADING_METHOD_UNKNOWN,
+    PAPER_TRADING_WRITE_LOCK,
+    VALID_PARLAY_LEG_STATUSES,
+    classify_parlay_odds_source,
+    compute_odds_transparency,
+    evaluate_parlay_legs,
+    extract_stat_value,
+    is_dnp,
+    is_game_finalized,
+    is_synthetic_game_id,
+    record_grading_audit,
+    settle_pick_outcome,
+    summarize_performance,
+    utc_now_naive,
+)
 from nba_stats.api.schemas import ParlayBuildRequest, SaveParlayRequest
 from nba_stats.data.schema import init_schema
 
@@ -53,6 +71,7 @@ def _format_leg(item: dict[str, Any], locked: bool) -> dict[str, Any]:
     return {
         "pick_id": str(item["id"]),
         "game_id": str(item.get("game_id") or ""),
+        "game_date": str(item.get("game_date") or "")[:10] or None,
         "player_id": int(item["player_id"]),
         "player_name": str(item["player_name"]),
         "team_abbreviation": str(item["team_abbreviation"]),
@@ -66,6 +85,7 @@ def _format_leg(item: dict[str, Any], locked: bool) -> dict[str, Any]:
         "line": float(item["line"]),
         "side": str(item["recommended_side"]),
         "odds_decimal": round(float(item["odds_decimal"]), 2),
+        "odds_source": item.get("odds_source"),
         "ml_projection": round(float(item["ml_projection"]), 1),
         "ml_edge": round(float(item["ml_edge"]), 1),
         "ml_agrees": bool(item.get("ml_agrees", False)),
@@ -365,18 +385,22 @@ class ParlayService:
     def save_parlay(self, req: SaveParlayRequest) -> dict[str, Any]:
         ref_date = date.fromisoformat(req.game_date[:10])
         parlay_id = f"parlay_{ref_date.isoformat()}_{uuid.uuid4().hex[:8]}"
-        now_ts = datetime.now(UTC).replace(tzinfo=None)
+        now_ts = utc_now_naive()
 
-        legs_payload = [
-            {
-                **lg.model_dump(),
-                "status": "PENDING",
-                "actual_value": None,
-            }
-            for lg in req.legs
-        ]
+        legs_payload = []
+        for lg in req.legs:
+            dumped = lg.model_dump()
+            leg_gid = str(dumped.get("game_id") or "").strip() or None
+            leg_gdate = str(dumped.get("game_date") or "").strip()[:10] or ref_date.isoformat()
+            dumped["game_id"] = leg_gid
+            dumped["game_date"] = leg_gdate
+            dumped["status"] = "PENDING"
+            dumped["actual_value"] = None
+            dumped["grading_method"] = None
+            dumped["graded_at"] = None
+            legs_payload.append(dumped)
 
-        with self._connect_rw() as con:
+        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
             con.execute(
                 """
                 INSERT INTO tracked_parlays (
@@ -411,7 +435,7 @@ class ParlayService:
         }
 
     def delete_parlay(self, parlay_id: str) -> bool:
-        with self._connect_rw() as con:
+        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
             existing = con.execute(
                 "SELECT COUNT(*) FROM tracked_parlays WHERE parlay_id = ?",
                 [parlay_id],
@@ -425,20 +449,38 @@ class ParlayService:
         self,
         force_regrade: bool = False,
         game_date_str: str | None = None,
+        override_manual: bool = False,
+        actor_role: str = "system",
+        override_unknown: bool = False,
+        dry_run: bool = False,
     ) -> dict[str, Any]:
-        """Grade PENDING parlays (or re-verify all when force_regrade=True) against exact NBA boxscores."""
-        now_ts = datetime.now(UTC).replace(tzinfo=None)
+        """Grade parlays with PENDING status or PENDING legs against finalized NBA boxscores.
+
+        - Lost parlays with remaining PENDING legs continue grading those legs as boxscores arrive.
+        - Legs graded manually ('MANUAL') are preserved unless override_manual=True.
+        - Historical settled legs of unknown origin ('UNKNOWN' or NULL on settled leg) are
+          preserved on force_regrade unless override_unknown=True.
+        - Each parlay update + its leg audit events run atomically inside a DuckDB transaction.
+        """
+        now_ts = utc_now_naive()
+        now_iso = now_ts.isoformat() + "Z"
         graded = 0
+        legs_graded = 0
         wins = 0
         losses = 0
         voids = 0
+        skipped_manual = 0
+        skipped_unknown = 0
+        affected_parlay_ids: list[str] = []
         target_date = date.fromisoformat(game_date_str[:10]) if game_date_str else None
 
-        with self._connect_rw() as con:
+        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
             clauses: list[str] = []
             params: list[Any] = []
             if not force_regrade:
-                clauses.append("status = 'PENDING'")
+                clauses.append(
+                    "(status = 'PENDING' OR (legs_won + legs_lost + legs_void) < legs_total)"
+                )
             if target_date is not None:
                 clauses.append("game_date = ?")
                 params.append(target_date)
@@ -446,28 +488,53 @@ class ParlayService:
 
             pending_rows = con.execute(
                 f"""
-                SELECT parlay_id, game_date, stake_units, legs_json
+                SELECT parlay_id, game_date, stake_units, legs_json, status, graded_at
                 FROM tracked_parlays
                 {where_sql}
                 """,
                 params,
             ).fetchall()
 
-            for parlay_id, gdate, stake_units, legs_json in pending_rows:
+            for parlay_id, gdate, stake_units, legs_json, prev_parlay_status, prev_graded_at in pending_rows:
                 legs: list[dict[str, Any]] = json.loads(legs_json)
                 any_changed = False
+                pending_audits: list[dict[str, Any]] = []
 
                 for lg in legs:
-                    if not force_regrade and lg.get("status") not in (None, "PENDING"):
+                    prev_leg_status = lg.get("status") or "PENDING"
+                    prev_leg_actual = lg.get("actual_value")
+                    prev_leg_method = lg.get("grading_method")
+
+                    if prev_leg_method == GRADING_METHOD_MANUAL and not override_manual:
+                        if force_regrade or prev_leg_status == "PENDING":
+                            skipped_manual += 1
                         continue
+                    is_unknown_settled = (
+                        prev_leg_status != "PENDING"
+                        and (prev_leg_method is None or prev_leg_method == GRADING_METHOD_UNKNOWN)
+                    )
+                    if is_unknown_settled and not override_unknown:
+                        if force_regrade:
+                            skipped_unknown += 1
+                        continue
+                    if not force_regrade and prev_leg_status != "PENDING":
+                        continue
+
                     pid = int(lg["player_id"])
                     stat = str(lg["stat"])
                     line = float(lg["line"])
                     side = str(lg["side"]).upper()
 
+                    leg_date = gdate
+                    if lg.get("game_date"):
+                        try:
+                            leg_date = date.fromisoformat(str(lg["game_date"])[:10])
+                        except ValueError:
+                            leg_date = gdate
+
                     gid = str(lg.get("game_id") or "").strip()
-                    is_synthetic_gid = (not gid) or gid.lower().startswith("espn_")
-                    if not is_synthetic_gid:
+                    synthetic_gid = is_synthetic_game_id(gid)
+                    if not synthetic_gid:
                         log_rows = con.execute(
                             """
                             SELECT game_id, min, pts, reb, ast, stl, blk, tov, fg3m
@@ -487,149 +554,210 @@ class ParlayService:
                               AND game_date = ?
                             LIMIT 1
                             """,
-                            [pid, gdate],
+                            [pid, leg_date],
                         ).fetchall()
 
                     if not log_rows:
-                        if not is_synthetic_gid:
-                            game_ingested = int(
-                                con.execute(
-                                    "SELECT COUNT(*) FROM player_game_logs WHERE game_id = ?",
-                                    [gid],
-                                ).fetchall()[0][0]
-                            )
+                        if not synthetic_gid:
+                            candidate_gid = gid
                         else:
                             t_abbr = str(lg.get("team_abbreviation") or "").strip().upper()
                             o_abbr = str(lg.get("opponent_abbreviation") or "").strip().upper()
-                            if t_abbr or o_abbr:
+                            team_rows: list[tuple[Any, ...]] = []
+                            if t_abbr:
                                 team_rows = con.execute(
                                     """
-                                    SELECT game_id
+                                    SELECT DISTINCT game_id
                                     FROM player_game_logs
                                     WHERE game_date = ?
-                                      AND UPPER(team_abbreviation) IN (?, ?)
-                                    LIMIT 1
+                                      AND UPPER(team_abbreviation) = ?
+                                    LIMIT 2
                                     """,
-                                    [gdate, t_abbr, o_abbr],
+                                    [leg_date, t_abbr],
                                 ).fetchall()
-                                game_ingested = len(team_rows)
-                                if team_rows:
-                                    lg["game_id"] = str(team_rows[0][0])
-                            else:
-                                game_ingested = int(
-                                    con.execute(
-                                        "SELECT COUNT(*) FROM games WHERE game_date = ?",
-                                        [gdate],
-                                    ).fetchall()[0][0]
-                                )
-                        if game_ingested > 0 and gdate < date.today():
+                            if not team_rows and o_abbr:
+                                team_rows = con.execute(
+                                    """
+                                    SELECT DISTINCT game_id
+                                    FROM player_game_logs
+                                    WHERE game_date = ?
+                                      AND UPPER(team_abbreviation) = ?
+                                    LIMIT 2
+                                    """,
+                                    [leg_date, o_abbr],
+                                ).fetchall()
+                            candidate_gid = str(team_rows[0][0]) if len(team_rows) == 1 else ""
+                            if candidate_gid:
+                                lg["game_id"] = candidate_gid
+
+                        if candidate_gid and is_game_finalized(con, candidate_gid):
                             lg["status"] = "VOID"
                             lg["actual_value"] = None
+                            lg["grading_method"] = GRADING_METHOD_AUTO
+                            lg["graded_at"] = now_iso
                             any_changed = True
-                        elif force_regrade:
+                            legs_graded += 1
+                            if prev_leg_status != "VOID" or prev_leg_method != GRADING_METHOD_AUTO:
+                                pending_audits.append(
+                                    {
+                                        "sub_entity_id": str(lg.get("pick_id") or ""),
+                                        "action": "FORCE_REGRADE" if force_regrade else "AUTO_GRADE",
+                                        "prev_status": str(prev_leg_status),
+                                        "new_status": "VOID",
+                                        "prev_actual_value": float(prev_leg_actual) if prev_leg_actual is not None else None,
+                                        "new_actual_value": None,
+                                        "prev_grading_method": str(prev_leg_method) if prev_leg_method else None,
+                                        "new_grading_method": GRADING_METHOD_AUTO,
+                                        "note": "DNP (absent from finalized boxscore)",
+                                    }
+                                )
+                        elif force_regrade and prev_leg_status != "PENDING":
                             lg["status"] = "PENDING"
                             lg["actual_value"] = None
+                            lg["grading_method"] = None
+                            lg["graded_at"] = None
                             any_changed = True
                         continue
 
-                    if is_synthetic_gid and log_rows[0][0]:
-                        lg["game_id"] = str(log_rows[0][0]).strip()
+                    resolved_gid = str(log_rows[0][0]).strip() if synthetic_gid else gid
+                    if not is_game_finalized(con, resolved_gid):
+                        continue
+
+                    if synthetic_gid and resolved_gid:
+                        lg["game_id"] = resolved_gid
 
                     m_min, pts, reb, ast, stl, blk, tov, fg3m = [
                         float(x or 0.0) for x in log_rows[0][1:]
                     ]
-                    if m_min <= 0.0:
+                    if is_dnp(m_min):
                         lg["status"] = "VOID"
-                        lg["actual_value"] = 0.0
+                        lg["actual_value"] = None
+                        lg["grading_method"] = GRADING_METHOD_AUTO
+                        lg["graded_at"] = now_iso
                         any_changed = True
+                        legs_graded += 1
+                        if prev_leg_status != "VOID" or prev_leg_method != GRADING_METHOD_AUTO:
+                            pending_audits.append(
+                                {
+                                    "sub_entity_id": str(lg.get("pick_id") or ""),
+                                    "action": "FORCE_REGRADE" if force_regrade else "AUTO_GRADE",
+                                    "prev_status": str(prev_leg_status),
+                                    "new_status": "VOID",
+                                    "prev_actual_value": float(prev_leg_actual) if prev_leg_actual is not None else None,
+                                    "new_actual_value": None,
+                                    "prev_grading_method": str(prev_leg_method) if prev_leg_method else None,
+                                    "new_grading_method": GRADING_METHOD_AUTO,
+                                    "note": "DNP (0 min played)",
+                                }
+                            )
                         continue
 
-                    stat_map = {
-                        "min": m_min,
-                        "pts": pts,
-                        "reb": reb,
-                        "ast": ast,
-                        "pra": pts + reb + ast,
-                        "pr": pts + reb,
-                        "pa": pts + ast,
-                        "ra": reb + ast,
-                        "stl": stl,
-                        "blk": blk,
-                        "tov": tov,
-                        "fg3m": fg3m,
-                    }
-                    actual = round(stat_map.get(stat, 0.0), 2)
-                    lg["actual_value"] = actual
-                    if abs(actual - line) < 1e-6:
-                        lg["status"] = "VOID"
-                    elif (side == "OVER" and actual > line) or (side == "UNDER" and actual < line):
-                        lg["status"] = "WIN"
-                    else:
-                        lg["status"] = "LOSS"
-                    any_changed = True
-
-                l_won = sum(1 for lg in legs if lg.get("status") == "WIN")
-                l_lost = sum(1 for lg in legs if lg.get("status") == "LOSS")
-                l_void = sum(1 for lg in legs if lg.get("status") == "VOID")
-                l_pending = sum(1 for lg in legs if lg.get("status") in (None, "PENDING"))
-
-                # Calculate effective odds excluding VOID legs
-                eff_odds = 1.0
-                for lg in legs:
-                    if lg.get("status") != "VOID":
-                        eff_odds *= max(1.01, float(lg["odds_decimal"]))
-                eff_odds = round(eff_odds, 2)
-
-                stake = float(stake_units or 1.0)
-                new_status = "PENDING"
-                profit: float | None = None
-                graded_at = None
-
-                if l_lost > 0:
-                    new_status = "LOSS"
-                    profit = round(-stake, 2)
-                    graded_at = now_ts
-                    graded += 1
-                    losses += 1
-                elif l_pending == 0:
-                    if l_won > 0:
-                        new_status = "WIN"
-                        profit = round(stake * (eff_odds - 1.0), 2)
-                        wins += 1
-                    else:
-                        new_status = "VOID"
-                        profit = 0.0
-                        voids += 1
-                    graded_at = now_ts
-                    graded += 1
-
-                if any_changed or new_status != "PENDING":
-                    con.execute(
-                        """
-                        UPDATE tracked_parlays
-                        SET legs_json = ?, status = ?, legs_won = ?, legs_lost = ?,
-                            legs_void = ?, effective_odds = ?, profit_units = ?, graded_at = ?
-                        WHERE parlay_id = ?
-                        """,
-                        [
-                            json.dumps(legs, ensure_ascii=False),
-                            new_status,
-                            l_won,
-                            l_lost,
-                            l_void,
-                            eff_odds,
-                            profit,
-                            graded_at,
-                            parlay_id,
-                        ],
+                    actual = extract_stat_value(
+                        stat,
+                        min_played=m_min,
+                        pts=pts,
+                        reb=reb,
+                        ast=ast,
+                        stl=stl,
+                        blk=blk,
+                        tov=tov,
+                        fg3m=fg3m,
                     )
+                    new_leg_status = settle_pick_outcome(side, line, actual)
+                    lg["actual_value"] = actual
+                    lg["status"] = new_leg_status
+                    lg["grading_method"] = GRADING_METHOD_AUTO
+                    lg["graded_at"] = now_iso
+                    any_changed = True
+                    legs_graded += 1
+                    if (
+                        prev_leg_status != new_leg_status
+                        or prev_leg_actual != actual
+                        or prev_leg_method != GRADING_METHOD_AUTO
+                    ):
+                        pending_audits.append(
+                            {
+                                "sub_entity_id": str(lg.get("pick_id") or ""),
+                                "action": "FORCE_REGRADE" if force_regrade else "AUTO_GRADE",
+                                "prev_status": str(prev_leg_status),
+                                "new_status": new_leg_status,
+                                "prev_actual_value": float(prev_leg_actual) if prev_leg_actual is not None else None,
+                                "new_actual_value": actual,
+                                "prev_grading_method": str(prev_leg_method) if prev_leg_method else None,
+                                "new_grading_method": GRADING_METHOD_AUTO,
+                                "note": None,
+                            }
+                        )
 
-        return {
+                summary = evaluate_parlay_legs(legs, float(stake_units or 1.0))
+                new_status = summary["status"]
+                profit = summary["profit_units"]
+                if new_status == "PENDING":
+                    graded_at = None
+                else:
+                    graded_at = prev_graded_at if (prev_parlay_status == new_status and prev_graded_at is not None) else now_ts
+
+                status_transitioned = new_status != prev_parlay_status
+                if new_status != "PENDING" and (status_transitioned or force_regrade):
+                    graded += 1
+                    if new_status == "WIN":
+                        wins += 1
+                    elif new_status == "LOSS":
+                        losses += 1
+                    elif new_status == "VOID":
+                        voids += 1
+
+                if any_changed or status_transitioned:
+                    affected_parlay_ids.append(str(parlay_id))
+                    if not dry_run:
+                        con.execute("BEGIN TRANSACTION")
+                        try:
+                            con.execute(
+                                """
+                                UPDATE tracked_parlays
+                                SET legs_json = ?, status = ?, legs_won = ?, legs_lost = ?,
+                                    legs_void = ?, effective_odds = ?, profit_units = ?, graded_at = ?
+                                WHERE parlay_id = ?
+                                """,
+                                [
+                                    json.dumps(legs, ensure_ascii=False),
+                                    new_status,
+                                    summary["legs_won"],
+                                    summary["legs_lost"],
+                                    summary["legs_void"],
+                                    summary["effective_odds"],
+                                    profit,
+                                    graded_at,
+                                    parlay_id,
+                                ],
+                            )
+                            for aud in pending_audits:
+                                record_grading_audit(
+                                    con,
+                                    entity_type="PARLAY_LEG",
+                                    entity_id=str(parlay_id),
+                                    actor_role=actor_role,
+                                    created_at=now_ts,
+                                    **aud,
+                                )
+                            con.execute("COMMIT")
+                        except Exception:
+                            con.execute("ROLLBACK")
+                            raise
+
+        out: dict[str, Any] = {
             "graded": graded,
+            "legs_graded": legs_graded,
             "wins": wins,
             "losses": losses,
             "voids": voids,
+            "skipped_manual": skipped_manual,
+            "skipped_unknown": skipped_unknown,
         }
+        if dry_run:
+            out["dry_run"] = True
+            out["affected_parlay_ids"] = affected_parlay_ids
+        return out
 
     def manual_grade_leg(
         self,
@@ -637,13 +765,15 @@ class ParlayService:
         pick_id: str,
         status: str | None = None,
         actual_value: float | None = None,
+        actor_role: str = "user",
     ) -> dict[str, Any] | None:
-        """Manually grade a single leg of a saved parlay and recompute overall parlay status/profit."""
+        """Manually grade a single leg of a saved parlay atomically with audit logging."""
         if status is None and actual_value is None:
             raise ValueError("Debés indicar un estado o un valor real para la pata.")
 
-        now_ts = datetime.now(UTC).replace(tzinfo=None)
-        with self._connect_rw() as con:
+        now_ts = utc_now_naive()
+        now_iso = now_ts.isoformat() + "Z"
+        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
             row = con.execute(
                 """
                 SELECT
@@ -668,78 +798,74 @@ class ParlayService:
             if target_leg is None:
                 raise KeyError(f"Pata '{pick_id}' no encontrada en la combinada '{parlay_id}'.")
 
+            prev_leg_status = str(target_leg.get("status") or "PENDING")
+            prev_leg_actual = target_leg.get("actual_value")
+            prev_leg_method = target_leg.get("grading_method")
+
             line = float(target_leg["line"])
             side = str(target_leg["side"]).upper()
             clean_actual = round(float(actual_value), 2) if actual_value is not None else None
 
             if status is not None:
-                raw_status = str(status).strip().upper()
-                new_leg_status = "VOID" if raw_status == "PUSH" else raw_status
+                new_leg_status = str(status).strip().upper()
             else:
                 assert clean_actual is not None
-                if abs(clean_actual - line) < 1e-6:
-                    new_leg_status = "VOID"
-                elif (side == "OVER" and clean_actual > line) or (
-                    side == "UNDER" and clean_actual < line
-                ):
-                    new_leg_status = "WIN"
-                else:
-                    new_leg_status = "LOSS"
+                new_leg_status = settle_pick_outcome(side, line, clean_actual)
 
-            if new_leg_status not in ("WIN", "LOSS", "VOID", "PENDING"):
+            if new_leg_status not in VALID_PARLAY_LEG_STATUSES:
                 raise ValueError(f"Estado inválido: {new_leg_status}")
 
             target_leg["status"] = new_leg_status
             target_leg["actual_value"] = None if new_leg_status == "PENDING" else clean_actual
-
-            l_won = sum(1 for lg in legs if lg.get("status") == "WIN")
-            l_lost = sum(1 for lg in legs if lg.get("status") == "LOSS")
-            l_void = sum(1 for lg in legs if lg.get("status") == "VOID")
-            l_pending = sum(1 for lg in legs if lg.get("status") in (None, "PENDING"))
-
-            eff_odds = 1.0
-            for lg in legs:
-                if lg.get("status") != "VOID":
-                    eff_odds *= max(1.01, float(lg["odds_decimal"]))
-            eff_odds = round(eff_odds, 2)
+            target_leg["grading_method"] = None if new_leg_status == "PENDING" else GRADING_METHOD_MANUAL
+            target_leg["graded_at"] = None if new_leg_status == "PENDING" else now_iso
 
             stake = float(row[6] or 1.0)
-            new_status = "PENDING"
-            profit: float | None = None
-            graded_at = None
+            summary = evaluate_parlay_legs(legs, stake)
+            new_status = summary["status"]
+            profit = summary["profit_units"]
+            graded_at = None if new_status == "PENDING" else now_ts
 
-            if l_lost > 0:
-                new_status = "LOSS"
-                profit = round(-stake, 2)
-                graded_at = now_ts
-            elif l_pending == 0:
-                if l_won > 0:
-                    new_status = "WIN"
-                    profit = round(stake * (eff_odds - 1.0), 2)
-                else:
-                    new_status = "VOID"
-                    profit = 0.0
-                graded_at = now_ts
-
-            con.execute(
-                """
-                UPDATE tracked_parlays
-                SET legs_json = ?, status = ?, legs_won = ?, legs_lost = ?,
-                    legs_void = ?, effective_odds = ?, profit_units = ?, graded_at = ?
-                WHERE parlay_id = ?
-                """,
-                [
-                    json.dumps(legs, ensure_ascii=False),
-                    new_status,
-                    l_won,
-                    l_lost,
-                    l_void,
-                    eff_odds,
-                    profit,
-                    graded_at,
-                    parlay_id,
-                ],
-            )
+            con.execute("BEGIN TRANSACTION")
+            try:
+                con.execute(
+                    """
+                    UPDATE tracked_parlays
+                    SET legs_json = ?, status = ?, legs_won = ?, legs_lost = ?,
+                        legs_void = ?, effective_odds = ?, profit_units = ?, graded_at = ?
+                    WHERE parlay_id = ?
+                    """,
+                    [
+                        json.dumps(legs, ensure_ascii=False),
+                        new_status,
+                        summary["legs_won"],
+                        summary["legs_lost"],
+                        summary["legs_void"],
+                        summary["effective_odds"],
+                        profit,
+                        graded_at,
+                        parlay_id,
+                    ],
+                )
+                record_grading_audit(
+                    con,
+                    entity_type="PARLAY_LEG",
+                    entity_id=str(parlay_id),
+                    sub_entity_id=str(pick_id),
+                    action="MANUAL_GRADE",
+                    actor_role=actor_role,
+                    prev_status=prev_leg_status,
+                    new_status=new_leg_status,
+                    prev_actual_value=float(prev_leg_actual) if prev_leg_actual is not None else None,
+                    new_actual_value=target_leg["actual_value"],
+                    prev_grading_method=str(prev_leg_method) if prev_leg_method else None,
+                    new_grading_method=target_leg["grading_method"],
+                    created_at=now_ts,
+                )
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
 
         return {
             "parlay_id": str(row[0]),
@@ -751,17 +877,18 @@ class ParlayService:
             "stake_units": stake,
             "legs": legs,
             "status": new_status,
-            "legs_won": l_won,
-            "legs_lost": l_lost,
-            "legs_void": l_void,
+            "legs_won": summary["legs_won"],
+            "legs_lost": summary["legs_lost"],
+            "legs_push": summary["legs_push"],
+            "legs_void": summary["legs_void"],
             "legs_total": len(legs),
-            "effective_odds": eff_odds,
+            "effective_odds": summary["effective_odds"],
             "profit_units": profit,
             "created_at": str(row[8])[:19],
         }
 
     def get_parlay_history(self, limit: int = 100) -> dict[str, Any]:
-        """Return accumulated Win Rate, ROI, net units, and list of tracked parlays."""
+        """Return accumulated Win Rate, ROI, Yield, net units, and list of tracked parlays."""
         with self._connect_rw() as con:
             rows = con.execute(
                 """
@@ -775,43 +902,36 @@ class ParlayService:
                 """
             ).fetchall()
 
-        all_parlays = [
-            {
-                "parlay_id": str(r[0]),
-                "game_date": str(r[1])[:10],
-                "label": str(r[2]),
-                "target_odds": float(r[3]) if r[3] is not None else None,
-                "combined_odds": float(r[4]),
-                "estimated_prob": float(r[5]) if r[5] is not None else None,
-                "stake_units": float(r[6]),
-                "legs": json.loads(r[7]),
-                "status": str(r[8]),
-                "legs_won": int(r[9]),
-                "legs_lost": int(r[10]),
-                "legs_void": int(r[11]),
-                "legs_total": int(r[12]),
-                "effective_odds": float(r[13]) if r[13] is not None else float(r[4]),
-                "profit_units": float(r[14]) if r[14] is not None else None,
-                "created_at": str(r[15])[:19],
-            }
-            for r in rows
-        ]
+        all_parlays = []
+        for r in rows:
+            legs = json.loads(r[7])
+            legs_push = sum(1 for lg in legs if lg.get("status") == "PUSH")
+            all_parlays.append(
+                {
+                    "parlay_id": str(r[0]),
+                    "game_date": str(r[1])[:10],
+                    "label": str(r[2]),
+                    "target_odds": float(r[3]) if r[3] is not None else None,
+                    "combined_odds": float(r[4]),
+                    "odds_source": classify_parlay_odds_source(legs),
+                    "estimated_prob": float(r[5]) if r[5] is not None else None,
+                    "stake_units": float(r[6]),
+                    "legs": legs,
+                    "status": str(r[8]),
+                    "legs_won": int(r[9]),
+                    "legs_lost": int(r[10]),
+                    "legs_push": legs_push,
+                    "legs_void": int(r[11]),
+                    "legs_total": int(r[12]),
+                    "effective_odds": float(r[13]) if r[13] is not None else float(r[4]),
+                    "profit_units": float(r[14]) if r[14] is not None else None,
+                    "created_at": str(r[15])[:19],
+                }
+            )
 
-        wins = sum(1 for p in all_parlays if p["status"] == "WIN")
-        losses = sum(1 for p in all_parlays if p["status"] == "LOSS")
-        voids = sum(1 for p in all_parlays if p["status"] == "VOID")
-        pending = sum(1 for p in all_parlays if p["status"] == "PENDING")
-        decided = wins + losses
-        staked = round(
-            sum(float(p["stake_units"]) for p in all_parlays if p["status"] in ("WIN", "LOSS")),
-            2,
-        )
-        net_units = round(
-            sum(float(p["profit_units"] or 0.0) for p in all_parlays),
-            2,
-        )
-        win_rate = round((wins / decided) * 100.0, 1) if decided > 0 else None
-        roi = round((net_units / staked) * 100.0, 1) if staked > 0 else None
+        summary = summarize_performance(all_parlays, default_stake=1.0)
+        settled_parlays = [p for p in all_parlays if p["status"] in ("WIN", "LOSS", "VOID")]
+        odds_transparency = compute_odds_transparency(settled_parlays or all_parlays)
         avg_odds = (
             round(sum(float(p["combined_odds"]) for p in all_parlays) / len(all_parlays), 2)
             if all_parlays
@@ -820,15 +940,9 @@ class ParlayService:
 
         return {
             "overall": {
-                "total": len(all_parlays),
-                "wins": wins,
-                "losses": losses,
-                "voids": voids,
-                "pending": pending,
-                "win_rate_pct": win_rate,
-                "roi_pct": roi,
-                "net_units": net_units,
+                **summary,
                 "avg_odds": avg_odds,
             },
+            "odds_transparency": odds_transparency,
             "parlays": all_parlays[:limit],
         }
