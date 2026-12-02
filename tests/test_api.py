@@ -85,6 +85,10 @@ class _FakeInjuryService(InjuryService):
 
 def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     settings = _build_temp_warehouse_and_models(tmp_path)
+    settings.app_env = "test"
+    settings.auth_password = "test-owner-password"
+    settings.auth_token_secret = "test-signing-secret-32-bytes-minimum-key"
+    settings.cron_api_token = "test-cron-secret-token-24-chars-min"
     sim = WhatIfSimulator(settings=settings)
     graph = build_prediction_graph(
         simulator=sim,
@@ -101,6 +105,10 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
         injury_service=_FakeInjuryService(),
     )
     client = TestClient(app)
+
+    login_resp = client.post("/api/v1/auth/login", json={"password": "test-owner-password"})
+    assert login_resp.status_code == 200
+    auth_headers = {"Authorization": f"Bearer {login_resp.json()['access_token']}"}
 
     # Health & Today's Slate
     health = client.get("/api/v1/health").json()
@@ -265,9 +273,21 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
             [sample_gdate, sample_gid, now_ts],
         )
 
+    # Unauthenticated actual-boxscore hides private tracked_picks audit
+    public_actual = client.get(
+        "/api/v1/games/actual-boxscore",
+        params={"game_id": sample_gid},
+    )
+    assert public_actual.status_code == 200
+    assert public_actual.json()["is_final"] is True
+    assert public_actual.json()["picks"] == []
+    assert public_actual.json()["audit_summary"]["total"] == 0
+
+    # Authenticated user receives actual boxscore + tracked_picks post-mortem audit
     actual_resp = client.get(
         "/api/v1/games/actual-boxscore",
         params={"game_id": sample_gid},
+        headers=auth_headers,
     )
     assert actual_resp.status_code == 200
     act = actual_resp.json()
@@ -294,9 +314,10 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     assert len(prof["recent_games"]) > 0
     assert len(prof["splits"]) > 0
 
-    # Fast direct AI explain endpoint (no parse_query LLM call)
+    # Fast direct AI explain endpoint (no parse_query LLM call; requires user auth)
     exp_resp = client.post(
         "/api/v1/explain",
+        headers=auth_headers,
         json={
             "player_name": "Jamal Murray",
             "opponent_team": "LAL",
@@ -337,9 +358,10 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     assert wowy_chart.status_code == 200
     assert wowy_chart.json()["without_player_id"] == 101
 
-    # Ask LangGraph agent
+    # Ask LangGraph agent (requires user auth)
     ask_resp = client.post(
         "/api/v1/ask",
+        headers=auth_headers,
         json={"query": "Cómo proyecta Jamal Murray contra LAL en B2B sin Jokic?"},
     )
     assert ask_resp.status_code == 200
@@ -363,7 +385,11 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
             [sample_gdate, now_ts],
         )
 
-    grade_resp = client.post("/api/v1/props/grade", params={"sync_boxscores": "false"})
+    grade_resp = client.post(
+        "/api/v1/props/grade",
+        params={"sync_boxscores": "false"},
+        headers=auth_headers,
+    )
     assert grade_resp.status_code == 200
     assert grade_resp.json()["graded"] >= 1
 
@@ -380,6 +406,7 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     man_val = client.patch(
         "/api/v1/props/picks/espn_heal_test_1/grade",
         json={"actual_value": 25.0},
+        headers=auth_headers,
     )
     assert man_val.status_code == 200
     assert man_val.json()["status"] == "WIN"
@@ -389,6 +416,7 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     man_void = client.patch(
         "/api/v1/props/picks/espn_heal_test_1/grade",
         json={"status": "VOID"},
+        headers=auth_headers,
     )
     assert man_void.status_code == 200
     assert man_void.json()["status"] == "VOID"
@@ -397,6 +425,7 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     man_pend = client.patch(
         "/api/v1/props/picks/espn_heal_test_1/grade",
         json={"status": "PENDING"},
+        headers=auth_headers,
     )
     assert man_pend.status_code == 200
     assert man_pend.json()["status"] == "PENDING"

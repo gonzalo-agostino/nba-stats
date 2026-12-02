@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Calendar, CheckCircle2, Layers, Loader2, Pencil, RefreshCw, ShieldCheck, Trash2, TrendingUp, X } from "lucide-react";
+import { Calendar, CheckCircle2, Layers, Loader2, Lock, Pencil, RefreshCw, ShieldCheck, Trash2, TrendingUp, X } from "lucide-react";
 import {
   deleteTrackedParlay,
   fetchPropsPerformance,
@@ -44,21 +44,25 @@ function writeCachedPerf(data: PerformanceSummaryResponse, parlays: ParlayHistor
 interface PerformanceViewProps {
   activeDate?: string;
   syncVersion?: number;
+  canAccessPrivate: boolean;
+  onRequestLogin: () => void;
   onLatestGameDateChange?: (latestGameDate: string | null) => void;
 }
 
 export function PerformanceView({
   activeDate,
   syncVersion = 0,
+  canAccessPrivate,
+  onRequestLogin,
   onLatestGameDateChange,
 }: PerformanceViewProps) {
-  const initialCached = readCachedPerf();
+  const initialCached = canAccessPrivate ? readCachedPerf() : null;
   const [subTab, setSubTab] = useState<"singles" | "parlays">("singles");
   const [data, setData] = useState<PerformanceSummaryResponse | null>(initialCached?.data ?? null);
   const [parlayData, setParlayData] = useState<ParlayHistoryResponse | null>(
     initialCached?.parlays ?? null
   );
-  const [loading, setLoading] = useState(!initialCached);
+  const [loading, setLoading] = useState(canAccessPrivate && !initialCached);
   const [snapLoading, setSnapLoading] = useState(false);
   const [gradeLoading, setGradeLoading] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
@@ -74,6 +78,7 @@ export function PerformanceView({
   const [manualSavingKey, setManualSavingKey] = useState<string | null>(null);
 
   async function loadPerformance(dateOverride?: string, silent = false) {
+    if (!canAccessPrivate) return;
     if (!silent) {
       setLoading(true);
       setError(null);
@@ -188,18 +193,26 @@ export function PerformanceView({
   }
 
   useEffect(() => {
+    if (!canAccessPrivate) {
+      setData(null);
+      setParlayData(null);
+      setLoading(false);
+      setBanner(null);
+      setError(null);
+      return;
+    }
     setVisibleCount(100);
     const hasWarm = Boolean(data && selectedDate === "ALL");
     void loadPerformance(selectedDate, hasWarm);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedDate]);
+  }, [selectedDate, canAccessPrivate]);
 
   useEffect(() => {
-    if (syncVersion > 0) {
+    if (syncVersion > 0 && canAccessPrivate) {
       void loadPerformance(selectedDate, true);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncVersion]);
+  }, [syncVersion, canAccessPrivate]);
 
   useEffect(() => {
     setVisibleCount(100);
@@ -284,6 +297,32 @@ export function PerformanceView({
 
   const visiblePicks = filteredPicks.slice(0, visibleCount);
   const hasMorePicks = filteredPicks.length > visiblePicks.length;
+
+  if (!canAccessPrivate) {
+    return (
+      <div className="ui-card flex flex-col items-center justify-center gap-3 p-8 text-center">
+        <div className="flex h-11 w-11 items-center justify-center rounded-full border border-amber-500/35 bg-amber-500/10 text-amber-400">
+          <Lock className="h-5 w-5" />
+        </div>
+        <div className="space-y-1">
+          <h2 className="text-sm font-bold text-[var(--text-primary)]">
+            Historial privado de Paper Trading
+          </h2>
+          <p className="max-w-sm text-xs text-[var(--text-muted)]">
+            Iniciá sesión para ver tu Win Rate, ROI, picks registrados y combinadas guardadas.
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onRequestLogin}
+          className="inline-flex h-9 items-center gap-1.5 rounded-lg bg-amber-500 px-4 text-xs font-semibold text-slate-950 hover:opacity-90 cursor-pointer"
+        >
+          <Lock className="h-3.5 w-3.5" />
+          Iniciar sesión
+        </button>
+      </div>
+    );
+  }
 
   return (
     <div className="space-y-4">

@@ -1,0 +1,85 @@
+name: Keep-Alive, Auto-Sync & Daily Prop Snapshots
+
+on:
+  schedule:
+    # Keep backend warm (every 6 hours)
+    - cron: "0 */6 * * *"
+    # Post East-Coast games sync & grade (04:30 UTC = 01:30 ART)
+    - cron: "30 4 * * *"
+    # Post West-Coast games sync & grade (08:30 UTC = 05:30 ART)
+    - cron: "30 8 * * *"
+    # Mid-morning catch-up sync & grade (13:30 UTC = 10:30 ART)
+    - cron: "30 13 * * *"
+    # Pre-game automatic prop lines snapshot & pick tracking (21:30 UTC = 18:30 ART)
+    - cron: "30 21 * * *"
+  workflow_dispatch:
+    inputs:
+      run_snapshot:
+        description: "Also capture today's prop lines & picks (mode=saver)"
+        required: false
+        default: "false"
+        type: boolean
+
+jobs:
+  ping-and-sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Wake up backend & check health
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+        run: |
+          if [ -z "$BACKEND_URL" ]; then
+            echo "Falta configurar el secret BACKEND_URL en GitHub"
+            exit 0
+          fi
+          URL="${BACKEND_URL%/}"
+          echo "Checking health at $URL/api/v1/health ..."
+          curl -fsS --retry 3 --retry-delay 5 --max-time 90 "$URL/api/v1/health"
+          echo ""
+
+      - name: Auto-sync NBA boxscores & grade pending picks/parlays
+        if: >-
+          github.event.schedule == '30 4 * * *' ||
+          github.event.schedule == '30 8 * * *' ||
+          github.event.schedule == '30 13 * * *' ||
+          github.event_name == 'workflow_dispatch'
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          CRON_API_TOKEN: ${{ secrets.CRON_API_TOKEN }}
+        run: |
+          if [ -z "$BACKEND_URL" ]; then
+            echo "Falta configurar el secret BACKEND_URL en GitHub"
+            exit 1
+          fi
+          if [ -z "$CRON_API_TOKEN" ]; then
+            echo "Falta configurar el secret CRON_API_TOKEN en GitHub"
+            exit 1
+          fi
+          URL="${BACKEND_URL%/}"
+          echo "Running incremental sync & grading at $URL/api/v1/sync ..."
+          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "$URL/api/v1/sync"
+          echo ""
+
+      - name: Pre-game automatic prop snapshot (saver mode, 0 duplicate credits)
+        if: >-
+          github.event.schedule == '30 21 * * *' ||
+          (github.event_name == 'workflow_dispatch' && inputs.run_snapshot == true)
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          CRON_API_TOKEN: ${{ secrets.CRON_API_TOKEN }}
+        run: |
+          if [ -z "$BACKEND_URL" ]; then
+            echo "Falta configurar el secret BACKEND_URL en GitHub"
+            exit 1
+          fi
+          if [ -z "$CRON_API_TOKEN" ]; then
+            echo "Falta configurar el secret CRON_API_TOKEN en GitHub"
+            exit 1
+          fi
+          URL="${BACKEND_URL%/}"
+          echo "Running pre-game prop snapshot at $URL/api/v1/props/snapshot?mode=saver ..."
+          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "$URL/api/v1/props/snapshot?mode=saver"
+          echo ""
+          echo "Pre-warming Prop Board cache..."
+          curl -fsS --max-time 120 "$URL/api/v1/props/board" > /dev/null
+          echo "Board cache warmed."

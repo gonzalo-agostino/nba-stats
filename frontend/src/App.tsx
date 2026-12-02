@@ -9,11 +9,13 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  Lock,
   MessageSquare,
   Moon,
   Plus,
   RefreshCw,
   Search,
+  ShieldCheck,
   Sun,
   TrendingUp,
   Trophy,
@@ -23,6 +25,7 @@ import {
 import {
   explainScenario,
   fetchActualGameBoxscore,
+  fetchAuthStatus,
   fetchHealth,
   fetchTeams,
   fetchTodaySlate,
@@ -40,7 +43,15 @@ import {
   type TeamItem,
   type TeamSimulationResponse,
 } from "@/lib/api";
+import {
+  clearAuthSession,
+  getStoredAuthSession,
+  subscribeAuthChange,
+  subscribeAuthRequired,
+  type StoredAuthSession,
+} from "@/lib/auth";
 import { ActualGameBoxscoreView } from "@/components/ActualGameBoxscoreView";
+import { AuthModal } from "@/components/AuthModal";
 import { ChatCopilot } from "@/components/ChatCopilot";
 import { ParlayBuilderModal } from "@/components/ParlayBuilderModal";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
@@ -67,6 +78,14 @@ export function App() {
   const [teams, setTeams] = useState<TeamItem[]>([]);
   const [latestGameDate, setLatestGameDate] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+
+  // Session authentication state (short-lived Bearer token)
+  const [authSession, setAuthSession] = useState<StoredAuthSession | null>(() =>
+    getStoredAuthSession()
+  );
+  const [authRequired, setAuthRequired] = useState(true);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authReason, setAuthReason] = useState<string | null>(null);
 
   // Slate & date navigation
   const [slateDate, setSlateDate] = useState<string>("");
@@ -205,11 +224,35 @@ export function App() {
     }
   }
 
-  // Initial bootstrap: health + teams + today's slate
+  // Keep local session state in sync with storage & 401/403 triggers
+  useEffect(() => {
+    const unsubChange = subscribeAuthChange((next) => setAuthSession(next));
+    const unsubRequired = subscribeAuthRequired((message) => {
+      setAuthReason(message);
+      setAuthModalOpen(true);
+    });
+    return () => {
+      unsubChange();
+      unsubRequired();
+    };
+  }, []);
+
+  // Initial bootstrap: health + auth status + teams + today's slate
   useEffect(() => {
     void fetchHealth()
       .then((h) => setLatestGameDate(h.latest_game_date))
       .catch(() => setLatestGameDate(null));
+
+    void fetchAuthStatus()
+      .then((st) => {
+        setAuthRequired(st.auth_required);
+        if (st.auth_required && !st.authenticated && getStoredAuthSession()) {
+          clearAuthSession();
+        }
+      })
+      .catch(() => {
+        // Keep conservative default (authRequired = true)
+      });
 
     void fetchTeams()
       .then((teamList) => {
@@ -524,6 +567,26 @@ export function App() {
               </button>
               <button
                 type="button"
+                onClick={() => {
+                  setAuthReason(null);
+                  setAuthModalOpen(true);
+                }}
+                aria-label={authSession ? "Sesión activa" : "Iniciar sesión"}
+                className={cn(
+                  "inline-flex h-8 w-8 items-center justify-center rounded-md border bg-[var(--bg-panel)] cursor-pointer",
+                  authSession || !authRequired
+                    ? "border-emerald-500/40 text-emerald-400"
+                    : "border-amber-500/40 text-amber-400"
+                )}
+              >
+                {authSession || !authRequired ? (
+                  <ShieldCheck className="h-3.5 w-3.5" />
+                ) : (
+                  <Lock className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
                 onClick={() => setDarkMode((d) => !d)}
                 aria-label="Cambiar tema"
                 className="inline-flex h-8 w-8 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] cursor-pointer"
@@ -654,6 +717,34 @@ export function App() {
 
             <button
               type="button"
+              onClick={() => {
+                setAuthReason(null);
+                setAuthModalOpen(true);
+              }}
+              title={
+                !authRequired
+                  ? "Modo desarrollo local (autenticación desactivada)"
+                  : authSession
+                  ? "Sesión activa · Clic para ver o cerrar sesión"
+                  : "Iniciar sesión para acciones protegidas"
+              }
+              aria-label={authSession ? "Sesión activa" : "Iniciar sesión"}
+              className={cn(
+                "hidden h-9 w-9 shrink-0 items-center justify-center rounded-md border bg-[var(--bg-panel)] transition-colors sm:inline-flex cursor-pointer",
+                authSession || !authRequired
+                  ? "border-emerald-500/40 text-emerald-400 hover:border-emerald-400"
+                  : "border-amber-500/40 text-amber-400 hover:border-amber-400"
+              )}
+            >
+              {authSession || !authRequired ? (
+                <ShieldCheck className="h-4 w-4" />
+              ) : (
+                <Lock className="h-4 w-4" />
+              )}
+            </button>
+
+            <button
+              type="button"
               onClick={() => setDarkMode((d) => !d)}
               aria-label="Cambiar tema"
               className="hidden h-9 w-9 shrink-0 items-center justify-center rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] sm:inline-flex cursor-pointer"
@@ -718,6 +809,13 @@ export function App() {
           <PerformanceView
             activeDate={slateDate || undefined}
             syncVersion={syncVersion}
+            canAccessPrivate={!authRequired || Boolean(authSession)}
+            onRequestLogin={() => {
+              setAuthReason(
+                "Iniciá sesión para ver tu historial privado de Paper Trading y combinadas."
+              );
+              setAuthModalOpen(true);
+            }}
             onLatestGameDateChange={(d) => {
               if (d) setLatestGameDate(d);
             }}
@@ -1378,6 +1476,18 @@ export function App() {
           }}
         />
       ) : null}
+
+      <AuthModal
+        open={authModalOpen}
+        reason={authReason}
+        session={authSession}
+        authRequired={authRequired}
+        onClose={() => setAuthModalOpen(false)}
+        onAuthenticated={() => {
+          setAuthReason(null);
+          setError(null);
+        }}
+      />
 
       {/* Mobile Fixed Bottom Navigation Bar */}
       <nav

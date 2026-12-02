@@ -11,9 +11,10 @@ from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import duckdb
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.middleware.gzip import GZipMiddleware
+from fastapi.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +37,7 @@ from nba_stats.api.schemas import (
     ActualGamePickAudit,
     AskRequest,
     AskResponse,
+    AuthStatusResponse,
     ChatRequest,
     ChatResponse,
     ExplainResponse,
@@ -44,6 +46,8 @@ from nba_stats.api.schemas import (
     GamePaceSummary,
     GameSimulationRequest,
     GameSimulationResponse,
+    LoginRequest,
+    LoginResponse,
     ManualGradePickRequest,
     ParlayBuildRequest,
     PlayerGameLogItem,
@@ -57,6 +61,15 @@ from nba_stats.api.schemas import (
     TeamSimulationRequest,
     TeamSimulationResponse,
     TodaySlateResponse,
+)
+from nba_stats.api.security import (
+    ALLOWED_CORS_HEADERS,
+    ALLOWED_CORS_METHODS,
+    AuthManager,
+    InFlightOperationGuard,
+    InMemoryRateLimiter,
+    get_client_ip,
+    resolve_cors_origins,
 )
 from nba_stats.api.slate import SlateService
 from nba_stats.config import Settings, load_ingestion_config
@@ -283,51 +296,130 @@ def create_app(
         lifespan=_lifespan,
     )
 
-    extra_origins = [
-        o.strip().rstrip("/")
-        for o in (cfg.cors_origins or "").split(",")
-        if o.strip()
-    ]
-    cors_origins = [
-        "http://localhost:5173",
-        "http://127.0.0.1:5173",
-        "http://localhost:4173",
-        "http://127.0.0.1:4173",
-        *extra_origins,
-    ]
+    auth_manager = AuthManager(settings=cfg)
+    rate_limiter = InMemoryRateLimiter(enabled=cfg.rate_limit_enabled)
+    in_flight = InFlightOperationGuard()
+
+    require_user_auth = Depends(auth_manager.require_user)
+    require_operator_auth = Depends(auth_manager.require_user_or_cron)
+    limit_auth_login = Depends(rate_limiter.dependency("auth_login", max_requests=8, window_seconds=60))
+    limit_ai_vertex = Depends(rate_limiter.dependency("ai_vertex", max_requests=15, window_seconds=60))
+    limit_odds_snapshot = Depends(rate_limiter.dependency("odds_snapshot", max_requests=4, window_seconds=300))
+    limit_sync_admin = Depends(rate_limiter.dependency("sync_admin", max_requests=6, window_seconds=300))
+    limit_paper_write = Depends(rate_limiter.dependency("paper_write", max_requests=20, window_seconds=60))
+    limit_compute = Depends(rate_limiter.dependency("compute_read", max_requests=60, window_seconds=60))
+    limit_board = Depends(rate_limiter.dependency("prop_board", max_requests=30, window_seconds=60))
+
+    cors_origins = resolve_cors_origins(cfg)
     app.add_middleware(GZipMiddleware, minimum_size=1000)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=cors_origins,
-        allow_origin_regex=r"https://.*\.vercel\.app",
-        allow_credentials=True,
-        allow_methods=["*"],
-        allow_headers=["*"],
+        allow_credentials=False,
+        allow_methods=ALLOWED_CORS_METHODS,
+        allow_headers=ALLOWED_CORS_HEADERS,
     )
+
+    @app.middleware("http")
+    async def security_headers_middleware(request: Request, call_next: Any) -> Response:
+        response: Response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        has_auth = bool(
+            request.headers.get("authorization") or request.headers.get("x-cron-token")
+        )
+        if request.url.path.startswith("/api/v1/auth/") or has_auth:
+            response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+            response.headers["Pragma"] = "no-cache"
+        return response
+
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+        logger.exception("Unhandled error on %s %s", request.method, request.url.path, exc_info=exc)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Ocurrió un error interno en el servidor."},
+        )
 
     @app.get("/api/v1/health")
     def health() -> dict[str, str | None]:
         return {"status": "ok", "latest_game_date": _get_latest_game_date()}
 
-    @app.post("/api/v1/sync")
+    @app.get("/api/v1/auth/status", response_model=AuthStatusResponse)
+    def auth_status(request: Request) -> AuthStatusResponse:
+        principal = auth_manager.resolve_optional_principal(request)
+        return AuthStatusResponse(
+            auth_required=auth_manager.auth_required,
+            authenticated=principal is not None,
+            role=principal.role if principal else None,
+            expires_at=principal.expires_at if principal else None,
+            configured=auth_manager.dev_bypass_active or auth_manager.user_auth_configured,
+        )
+
+    @app.post(
+        "/api/v1/auth/login",
+        response_model=LoginResponse,
+        dependencies=[limit_auth_login],
+    )
+    def auth_login(payload: LoginRequest) -> LoginResponse:
+        if auth_manager.dev_bypass_active:
+            return LoginResponse(
+                access_token="local-dev-bypass",
+                token_type="bearer",
+                expires_at=(datetime.now(UTC) + timedelta(hours=12)).isoformat(),
+                expires_in=12 * 3600,
+                role="dev",
+            )
+        if not auth_manager.user_auth_configured:
+            logger.error("Login attempted while AUTH_PASSWORD(_HASH) or AUTH_TOKEN_SECRET is missing.")
+            raise HTTPException(
+                status_code=503,
+                detail="Autenticación no configurada en el servidor.",
+            )
+        if not auth_manager.verify_login_password(payload.password):
+            raise HTTPException(
+                status_code=401,
+                detail="Contraseña incorrecta.",
+            )
+        token, expires_at, expires_in = auth_manager.issue_user_token()
+        return LoginResponse(
+            access_token=token,
+            token_type="bearer",
+            expires_at=expires_at,
+            expires_in=expires_in,
+            role="user",
+        )
+
+    @app.post("/api/v1/auth/logout")
+    def auth_logout() -> dict[str, str]:
+        return {"status": "ok"}
+
+    @app.post(
+        "/api/v1/sync",
+        dependencies=[require_operator_auth, limit_sync_admin],
+    )
     def sync_warehouse() -> dict[str, Any]:
         """Run incremental ingestion for the active season and invalidate in-memory caches."""
-        try:
-            sync_info = _run_incremental_sync()
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Error sincronizando datos: {exc}") from exc
+        with in_flight.acquire("sync", "Ya hay una sincronización en curso. Esperá a que finalice."):
+            try:
+                sync_info = _run_incremental_sync()
+            except Exception as exc:
+                logger.exception("Error sincronizando datos")
+                raise HTTPException(
+                    status_code=500,
+                    detail="Error interno al sincronizar datos de la NBA.",
+                ) from exc
 
-        state["injury_service"].get_injuries(force_refresh=True)
-        grade_summary = state["odds_service"].grade_pending_picks()
-        parlay_grade_summary = state["parlay_service"].grade_pending_parlays()
-        hf_sync.push_db(commit_message="API sync & grade")
+            state["injury_service"].get_injuries(force_refresh=True)
+            grade_summary = state["odds_service"].grade_pending_picks()
+            parlay_grade_summary = state["parlay_service"].grade_pending_parlays()
+            hf_sync.push_db(commit_message="API sync & grade")
 
-        return {
-            "status": "ok",
-            **sync_info,
-            "graded_picks": grade_summary,
-            "graded_parlays": parlay_grade_summary,
-        }
+            return {
+                "status": "ok",
+                **sync_info,
+                "graded_picks": grade_summary,
+                "graded_parlays": parlay_grade_summary,
+            }
 
     @app.get("/api/v1/props/lines")
     def get_prop_lines(
@@ -336,7 +428,10 @@ def create_app(
         from datetime import date as _date
 
         svc: OddsService = state["odds_service"]
-        ref_date = _date.fromisoformat(game_date[:10]) if game_date else _date.today()
+        try:
+            ref_date = _date.fromisoformat(game_date[:10]) if game_date else _date.today()
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Formato de fecha inválido. Usá YYYY-MM-DD.") from exc
         lines = svc.get_lines_for_date(ref_date)
         return {
             "game_date": ref_date.isoformat(),
@@ -344,7 +439,10 @@ def create_app(
             "requests_remaining": svc.requests_remaining,
         }
 
-    @app.post("/api/v1/props/snapshot")
+    @app.post(
+        "/api/v1/props/snapshot",
+        dependencies=[require_operator_auth, limit_odds_snapshot],
+    )
     def snapshot_daily_props(
         game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD opcional."),
         force_refresh: bool = Query(default=False),
@@ -354,24 +452,36 @@ def create_app(
         """Auto-fetch market prop lines, run ML projections, and register high-edge picks."""
         svc: OddsService = state["odds_service"]
         markets = FULL_MARKETS if mode.lower() == "full" else SAVER_MARKETS
-        try:
-            result = svc.snapshot_and_track_picks(
-                simulator=_get_simulator(),
-                slate_service=state["slate_service"],
-                injury_service=state["injury_service"],
-                game_date_str=game_date,
-                markets=markets,
-                force_refresh=force_refresh,
-                min_edge_override=min_edge,
-            )
-            hf_sync.push_db(commit_message=f"API snapshot ({result.get('game_date')})")
-            return result
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Error capturando líneas: {exc}") from exc
+        with in_flight.acquire("snapshot", "Ya hay una captura de líneas en curso. Esperá a que finalice."):
+            try:
+                result = svc.snapshot_and_track_picks(
+                    simulator=_get_simulator(),
+                    slate_service=state["slate_service"],
+                    injury_service=state["injury_service"],
+                    game_date_str=game_date,
+                    markets=markets,
+                    force_refresh=force_refresh,
+                    min_edge_override=min_edge,
+                )
+                hf_sync.push_db(commit_message=f"API snapshot ({result.get('game_date')})")
+                return result
+            except ValueError as exc:
+                logger.warning("Snapshot validation/config error: %s", exc)
+                raise HTTPException(
+                    status_code=400,
+                    detail="No se pudieron capturar líneas de mercado con los parámetros o configuración actuales.",
+                ) from exc
+            except Exception as exc:
+                logger.exception("Error capturando líneas")
+                raise HTTPException(
+                    status_code=500,
+                    detail="Error interno al capturar líneas de mercado.",
+                ) from exc
 
-    @app.post("/api/v1/props/grade")
+    @app.post(
+        "/api/v1/props/grade",
+        dependencies=[require_operator_auth, limit_sync_admin],
+    )
     def grade_picks(
         force_regrade: bool = Query(default=False, description="Re-verificar todos los picks contra boxscores exactos."),
         game_date: str | None = Query(default=None, description="Fecha opcional YYYY-MM-DD a verificar."),
@@ -383,35 +493,39 @@ def create_app(
         synced_logs = 0
         sync_error: str | None = None
 
-        if sync_boxscores and (_has_ungraded_recent_picks() or force_regrade):
-            try:
-                sync_info = _run_incremental_sync()
-                synced_logs = int(sync_info.get("player_logs_ingested", 0))
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Pre-grade boxscore sync failed (continuing with local DB): %s", exc)
-                sync_error = str(exc)
+        with in_flight.acquire("grade", "Ya hay una calificación en curso. Esperá a que finalice."):
+            if sync_boxscores and (_has_ungraded_recent_picks() or force_regrade):
+                try:
+                    sync_info = _run_incremental_sync()
+                    synced_logs = int(sync_info.get("player_logs_ingested", 0))
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Pre-grade boxscore sync failed (continuing with local DB): %s", exc)
+                    sync_error = "No se pudieron sincronizar los boxscores recientes; se calificó con datos locales."
 
-        res = svc.grade_pending_picks(force_regrade=force_regrade, game_date_str=game_date)
-        parlay_res = parlay_svc.grade_pending_parlays(force_regrade=force_regrade, game_date_str=game_date)
-        if (
-            synced_logs > 0
-            or res.get("graded", 0) > 0
-            or res.get("reset_to_pending", 0) > 0
-            or parlay_res.get("graded", 0) > 0
-            or force_regrade
-        ):
-            hf_sync.push_db(
-                commit_message=f"API {'regrade' if force_regrade else 'grade'} ({res['graded']} picks, {parlay_res['graded']} parlays)"
-            )
-        return {
-            **res,
-            "parlays": parlay_res,
-            "synced_logs": synced_logs,
-            "latest_game_date": _get_latest_game_date(),
-            "sync_error": sync_error,
-        }
+            res = svc.grade_pending_picks(force_regrade=force_regrade, game_date_str=game_date)
+            parlay_res = parlay_svc.grade_pending_parlays(force_regrade=force_regrade, game_date_str=game_date)
+            if (
+                synced_logs > 0
+                or res.get("graded", 0) > 0
+                or res.get("reset_to_pending", 0) > 0
+                or parlay_res.get("graded", 0) > 0
+                or force_regrade
+            ):
+                hf_sync.push_db(
+                    commit_message=f"API {'regrade' if force_regrade else 'grade'} ({res['graded']} picks, {parlay_res['graded']} parlays)"
+                )
+            return {
+                **res,
+                "parlays": parlay_res,
+                "synced_logs": synced_logs,
+                "latest_game_date": _get_latest_game_date(),
+                "sync_error": sync_error,
+            }
 
-    @app.patch("/api/v1/props/picks/{pick_id}/grade")
+    @app.patch(
+        "/api/v1/props/picks/{pick_id}/grade",
+        dependencies=[require_user_auth, limit_paper_write],
+    )
     def manual_grade_tracked_pick(
         pick_id: str,
         request: ManualGradePickRequest,
@@ -425,13 +539,17 @@ def create_app(
                 actual_value=request.actual_value,
             )
         except ValueError as exc:
+            logger.warning("Manual grade pick validation error: %s", exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="Pick no encontrado.")
         hf_sync.push_db(commit_message=f"Manual grade pick ({pick_id} -> {updated['status']})")
         return updated
 
-    @app.patch("/api/v1/props/parlays/{parlay_id}/legs/{pick_id}/grade")
+    @app.patch(
+        "/api/v1/props/parlays/{parlay_id}/legs/{pick_id}/grade",
+        dependencies=[require_user_auth, limit_paper_write],
+    )
     def manual_grade_parlay_leg(
         parlay_id: str,
         pick_id: str,
@@ -447,9 +565,11 @@ def create_app(
                 actual_value=request.actual_value,
             )
         except ValueError as exc:
+            logger.warning("Manual grade parlay leg validation error: %s", exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except KeyError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
+            logger.warning("Manual grade parlay leg not found: %s", exc)
+            raise HTTPException(status_code=404, detail="Pata no encontrada en la combinada.") from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="Combinada no encontrada.")
         hf_sync.push_db(
@@ -457,7 +577,10 @@ def create_app(
         )
         return updated
 
-    @app.post("/api/v1/props/build-parlay")
+    @app.post(
+        "/api/v1/props/build-parlay",
+        dependencies=[limit_board],
+    )
     def build_parlay(request: ParlayBuildRequest) -> dict[str, Any]:
         """Build optimal parlay (combinada) suggestions matching target_odds and locked picks."""
         svc: OddsService = state["odds_service"]
@@ -473,15 +596,21 @@ def create_app(
             **result,
         }
 
-    @app.get("/api/v1/props/parlays")
+    @app.get(
+        "/api/v1/props/parlays",
+        dependencies=[require_user_auth],
+    )
     def list_tracked_parlays(
         limit: int = Query(default=100, ge=10, le=300),
     ) -> dict[str, Any]:
-        """Return saved parlays history, Win Rate, ROI, and net units."""
+        """Return saved parlays history, Win Rate, ROI, and net units (private)."""
         parlay_svc: ParlayService = state["parlay_service"]
         return parlay_svc.get_parlay_history(limit=limit)
 
-    @app.post("/api/v1/props/parlays")
+    @app.post(
+        "/api/v1/props/parlays",
+        dependencies=[require_user_auth, limit_paper_write],
+    )
     def save_tracked_parlay(request: SaveParlayRequest) -> dict[str, Any]:
         """Save a parlay to DuckDB for automatic Win Rate/ROI tracking."""
         parlay_svc: ParlayService = state["parlay_service"]
@@ -489,7 +618,10 @@ def create_app(
         hf_sync.push_db(commit_message=f"Save parlay ({saved['parlay_id']})")
         return saved
 
-    @app.delete("/api/v1/props/parlays/{parlay_id}")
+    @app.delete(
+        "/api/v1/props/parlays/{parlay_id}",
+        dependencies=[require_user_auth, limit_paper_write],
+    )
     def delete_tracked_parlay(parlay_id: str) -> dict[str, Any]:
         """Delete a saved parlay from DuckDB."""
         parlay_svc: ParlayService = state["parlay_service"]
@@ -499,25 +631,35 @@ def create_app(
         hf_sync.push_db(commit_message=f"Delete parlay ({parlay_id})")
         return {"status": "deleted", "parlay_id": parlay_id}
 
-    @app.post("/api/v1/props/parlays/grade")
+    @app.post(
+        "/api/v1/props/parlays/grade",
+        dependencies=[require_operator_auth, limit_sync_admin],
+    )
     def grade_parlays() -> dict[str, Any]:
         """Grade all PENDING saved parlays against actual NBA boxscores."""
         parlay_svc: ParlayService = state["parlay_service"]
-        res = parlay_svc.grade_pending_parlays()
-        if res.get("graded", 0) > 0:
-            hf_sync.push_db(commit_message=f"Grade parlays ({res['graded']})")
-        return res
+        with in_flight.acquire("grade", "Ya hay una calificación en curso. Esperá a que finalice."):
+            res = parlay_svc.grade_pending_parlays()
+            if res.get("graded", 0) > 0:
+                hf_sync.push_db(commit_message=f"Grade parlays ({res['graded']})")
+            return res
 
-    @app.get("/api/v1/props/performance")
+    @app.get(
+        "/api/v1/props/performance",
+        dependencies=[require_user_auth],
+    )
     def get_props_performance(
         limit: int = Query(default=1000, ge=10, le=5000),
         game_date: str | None = Query(default=None, description="Filtrar historial y KPIs por fecha YYYY-MM-DD."),
     ) -> dict[str, Any]:
-        """Return live Win Rate, ROI, net units, breakdowns, and tracked pick history."""
+        """Return live Win Rate, ROI, net units, breakdowns, and tracked pick history (private)."""
         svc: OddsService = state["odds_service"]
         return svc.get_performance_summary(limit=limit, game_date_str=game_date)
 
-    @app.get("/api/v1/props/board")
+    @app.get(
+        "/api/v1/props/board",
+        dependencies=[limit_board],
+    )
     def get_props_board(
         game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD opcional."),
     ) -> dict[str, Any]:
@@ -552,9 +694,12 @@ def create_app(
 
     @app.get("/api/v1/slate/today", response_model=TodaySlateResponse)
     def get_today_slate(
+        request: Request,
         game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD opcional."),
         refresh: bool = Query(default=False),
     ) -> TodaySlateResponse:
+        if refresh:
+            rate_limiter.check("refresh_feed", get_client_ip(request), max_requests=10, window_seconds=60)
         svc: SlateService = state["slate_service"]
         payload = svc.get_today_slate(game_date=game_date, force_refresh=refresh)
         return TodaySlateResponse.model_validate(payload)
@@ -724,7 +869,11 @@ def create_app(
             for r in rows
         ]
 
-    @app.post("/api/v1/simulate", response_model=SimulationResult)
+    @app.post(
+        "/api/v1/simulate",
+        response_model=SimulationResult,
+        dependencies=[limit_compute],
+    )
     def simulate_scenario(request: ScenarioRequest) -> SimulationResult:
         sim = _get_simulator()
         try:
@@ -732,9 +881,14 @@ def create_app(
         except EntityResolutionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            logger.error("Model artifacts missing during simulate: %s", exc)
+            raise HTTPException(status_code=503, detail="Los modelos predictivos no están disponibles en este momento.") from exc
 
-    @app.post("/api/v1/simulate-team", response_model=TeamSimulationResponse)
+    @app.post(
+        "/api/v1/simulate-team",
+        response_model=TeamSimulationResponse,
+        dependencies=[limit_compute],
+    )
     def simulate_team_boxscore(request: TeamSimulationRequest) -> TeamSimulationResponse:
         sim = _get_simulator()
         try:
@@ -750,10 +904,16 @@ def create_app(
         except EntityResolutionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            logger.error("Model artifacts missing during simulate-team: %s", exc)
+            raise HTTPException(status_code=503, detail="Los modelos predictivos no están disponibles en este momento.") from exc
 
     @app.get("/api/v1/injuries")
-    def get_injuries(refresh: bool = Query(default=False)) -> dict[str, Any]:
+    def get_injuries(
+        request: Request,
+        refresh: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        if refresh:
+            rate_limiter.check("refresh_feed", get_client_ip(request), max_requests=10, window_seconds=60)
         svc: InjuryService = state["injury_service"]
         data = svc.get_injuries(force_refresh=refresh)
         return {
@@ -764,7 +924,11 @@ def create_app(
             "fallback": data["fallback"],
         }
 
-    @app.post("/api/v1/simulate-game", response_model=GameSimulationResponse)
+    @app.post(
+        "/api/v1/simulate-game",
+        response_model=GameSimulationResponse,
+        dependencies=[limit_compute],
+    )
     def simulate_full_game(request: GameSimulationRequest) -> GameSimulationResponse:
         sim = _get_simulator()
         inj_svc: InjuryService = state["injury_service"]
@@ -813,7 +977,8 @@ def create_app(
         except EntityResolutionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            logger.error("Model artifacts missing during simulate-game: %s", exc)
+            raise HTTPException(status_code=503, detail="Los modelos predictivos no están disponibles en este momento.") from exc
 
         # Resolve reference date and attach cached real market lines & Vegas game odds (0 API credits)
         try:
@@ -1036,12 +1201,15 @@ def create_app(
 
     @app.get("/api/v1/games/actual-boxscore", response_model=ActualGameBoxscoreResponse)
     def get_actual_game_boxscore(
+        request: Request,
         game_id: str | None = Query(default=None),
         game_date: str | None = Query(default=None),
         away_team_id: int | None = Query(default=None),
         home_team_id: int | None = Query(default=None),
     ) -> ActualGameBoxscoreResponse:
-        """Return actual NBA boxscore and tracked_picks post-mortem audit if the game is already in DuckDB."""
+        """Return actual NBA boxscore; include private tracked_picks audit only for authenticated users."""
+        principal = auth_manager.resolve_optional_principal(request)
+        include_private_picks = bool(principal is not None and principal.role in {"user", "dev"})
         with _connect_db() as con:
             game_row = None
             gid_clean = (game_id or "").strip()
@@ -1190,24 +1358,27 @@ def create_app(
             margin = db_home_pts - db_away_pts
             was_blowout = abs(margin) >= 15
 
-            # Fetch tracked picks belonging to this game
-            pick_rows = con.execute(
-                """
-                SELECT
-                    pick_id, player_id, player_name, team_abbreviation, opponent_abbreviation,
-                    stat, side, line, odds_decimal, projected_value, edge,
-                    status, actual_value, profit_units
-                FROM tracked_picks
-                WHERE game_id = ?
-                   OR (
-                       CAST(game_date AS VARCHAR) = ?
-                       AND team_abbreviation IN (?, ?)
-                       AND opponent_abbreviation IN (?, ?)
-                   )
-                ORDER BY ABS(edge) DESC
-                """,
-                [db_gid, db_date_iso, away_abbr, home_abbr, away_abbr, home_abbr],
-            ).fetchall()
+            # Fetch tracked picks belonging to this game ONLY for authenticated users
+            if include_private_picks:
+                pick_rows = con.execute(
+                    """
+                    SELECT
+                        pick_id, player_id, player_name, team_abbreviation, opponent_abbreviation,
+                        stat, side, line, odds_decimal, projected_value, edge,
+                        status, actual_value, profit_units
+                    FROM tracked_picks
+                    WHERE game_id = ?
+                       OR (
+                           CAST(game_date AS VARCHAR) = ?
+                           AND team_abbreviation IN (?, ?)
+                           AND opponent_abbreviation IN (?, ?)
+                       )
+                    ORDER BY ABS(edge) DESC
+                    """,
+                    [db_gid, db_date_iso, away_abbr, home_abbr, away_abbr, home_abbr],
+                ).fetchall()
+            else:
+                pick_rows = []
 
         # Index player actual logs by player_id
         log_by_pid: dict[int, dict[str, float]] = {}
@@ -1518,7 +1689,11 @@ def create_app(
             recent_games=all_logs[:limit],
         )
 
-    @app.post("/api/v1/explain", response_model=ExplainResponse)
+    @app.post(
+        "/api/v1/explain",
+        response_model=ExplainResponse,
+        dependencies=[require_user_auth, limit_ai_vertex],
+    )
     def explain_scenario_direct(request: ScenarioRequest) -> ExplainResponse:
         """Fast direct AI explanation for a structured ScenarioRequest (skips parse_query LLM call)."""
         sim = _get_simulator()
@@ -1529,9 +1704,11 @@ def create_app(
         except EntityResolutionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            logger.error("Model artifacts missing during explain: %s", exc)
+            raise HTTPException(status_code=503, detail="Los modelos predictivos no están disponibles en este momento.") from exc
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Error explicando escenario: {exc}") from exc
+            logger.exception("Error explicando escenario")
+            raise HTTPException(status_code=500, detail="Error interno al generar la explicación IA.") from exc
 
         return ExplainResponse(
             ml_result=sim_result,
@@ -1539,15 +1716,21 @@ def create_app(
             verification_passed=passed,
         )
 
-    @app.post("/api/v1/ask", response_model=AskResponse)
+    @app.post(
+        "/api/v1/ask",
+        response_model=AskResponse,
+        dependencies=[require_user_auth, limit_ai_vertex],
+    )
     def ask_agent(request: AskRequest) -> AskResponse:
         try:
             graph = _get_graph()
             out = run_agent_query(query=request.query, settings=cfg, graph=graph)
         except FileNotFoundError as exc:
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
+            logger.error("Model artifacts missing during ask: %s", exc)
+            raise HTTPException(status_code=503, detail="Los modelos predictivos no están disponibles en este momento.") from exc
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Error ejecutando agente: {exc}") from exc
+            logger.exception("Error ejecutando agente")
+            raise HTTPException(status_code=500, detail="Error interno al procesar la consulta IA.") from exc
 
         return AskResponse(
             query=request.query,
@@ -1559,7 +1742,11 @@ def create_app(
             final_response=str(out.get("final_response", "")),
         )
 
-    @app.post("/api/v1/chat", response_model=ChatResponse)
+    @app.post(
+        "/api/v1/chat",
+        response_model=ChatResponse,
+        dependencies=[require_user_auth, limit_ai_vertex],
+    )
     def chat_copilot(request: ChatRequest) -> ChatResponse:
         """Interactive multi-turn NBA Copilot with live access to ML simulator, props, parlays, injuries & WR."""
         try:
@@ -1579,7 +1766,8 @@ def create_app(
                 cards=list(res.get("cards") or []),
             )
         except Exception as exc:
-            raise HTTPException(status_code=500, detail=f"Error en el chat IA: {exc}") from exc
+            logger.exception("Error en el chat IA")
+            raise HTTPException(status_code=500, detail="Error interno en el chat IA.") from exc
 
     return app
 

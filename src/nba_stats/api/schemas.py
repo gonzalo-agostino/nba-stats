@@ -410,3 +410,23 @@ class ChatResponse(BaseModel):
     reply: str
     tools_used: list[str] = Field(default_factory=list)
     cards: list[dict[str, Any]] = Field(default_factory=list)
+
+
+class LoginRequest(BaseModel):
+    password: str = Field(min_length=1, max_length=256)
+
+
+class LoginResponse(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_at: str
+    expires_in: int
+    role: str = "user"
+
+
+class AuthStatusResponse(BaseModel):
+    auth_required: bool
+    authenticated: bool
+    role: str | None = None
+    expires_at: str | None = None
+    configured: bool = True

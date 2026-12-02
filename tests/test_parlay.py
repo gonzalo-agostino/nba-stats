@@ -226,3 +226,82 @@ def test_parlay_persistence_and_automatic_grading(tmp_path: Path) -> None:
     assert updated_loss["status"] == "LOSS"
     assert updated_loss["legs_lost"] == 1
     assert updated_loss["profit_units"] == -1.0
+
+
+def test_grading_does_not_use_previous_day_back_to_back_boxscore(tmp_path: Path) -> None:
+    from datetime import datetime
+    from nba_stats.api.odds import OddsService
+
+    db_path = tmp_path / "b2b_grade.duckdb"
+    with duckdb.connect(str(db_path)) as con:
+        init_schema(con)
+        # Only 2026-11-27 boxscore exists (e.g. player played yesterday on a B2B)
+        con.execute(
+            """
+            INSERT INTO player_game_logs (
+                game_id, game_date, season, season_type, player_id, player_name,
+                team_id, team_abbreviation, opp_team_id, is_home, wl,
+                min, pts, reb, ast, stl, blk, tov, pf, fga, fgm, fg3a, fg3m, fta, ftm, plus_minus
+            ) VALUES
+                ('0022600065', ?, '2026-27', 'Regular Season', 101, 'Myles Turner', 1, 'MIL', 2, false, 'W',
+                 34.0, 22.0, 12.0, 2.0, 1.0, 2.0, 1.0, 2.0, 15.0, 9.0, 5.0, 2.0, 2.0, 2.0, 8.0)
+            """,
+            [date(2026, 11, 27)],
+        )
+        # Unplayed pick scheduled for 2026-11-28 with a different game_id
+        con.execute(
+            """
+            INSERT INTO tracked_picks (
+                pick_id, game_date, game_id, player_id, player_name,
+                team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                line, side, odds_decimal, projected_value, edge,
+                status, actual_value, profit_units, created_at, graded_at
+            ) VALUES (
+                '2026-11-28_101_reb', ?, '0022600300', 101, 'Myles Turner',
+                'MIL', 'OKC', 'reb', 'fanduel',
+                7.5, 'OVER', 1.90, 9.5, 2.0,
+                'PENDING', NULL, NULL, ?, NULL
+            )
+            """,
+            [date(2026, 11, 28), datetime(2026, 11, 28, 12, 0, 0)],
+        )
+
+    odds_svc = OddsService(duckdb_path=db_path)
+    res = odds_svc.grade_pending_picks()
+    assert res["graded"] == 0
+
+    perf = odds_svc.get_performance_summary()
+    assert perf["overall"]["pending"] == 1
+    assert perf["overall"]["wins"] == 0
+    assert perf["overall"]["losses"] == 0
+
+    parlay_svc = ParlayService(duckdb_path=db_path)
+    parlay_svc.save_parlay(
+        SaveParlayRequest(
+            game_date="2026-11-28",
+            label="B2B Test",
+            target_odds=1.9,
+            combined_odds=1.9,
+            estimated_prob=60.0,
+            stake_units=1.0,
+            legs=[
+                SaveParlayLegInput(
+                    pick_id="2026-11-28_101_reb",
+                    player_id=101,
+                    player_name="Myles Turner",
+                    team_abbreviation="MIL",
+                    opponent_abbreviation="OKC",
+                    stat="reb",
+                    side="OVER",
+                    line=7.5,
+                    odds_decimal=1.90,
+                    locked=True,
+                ),
+            ],
+        )
+    )
+    parlay_res = parlay_svc.grade_pending_parlays()
+    assert parlay_res["graded"] == 0
+    history = parlay_svc.get_parlay_history()
+    assert history["overall"]["pending"] == 1
+    assert history["overall"]["wins"] == 0

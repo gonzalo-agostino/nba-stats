@@ -14,6 +14,7 @@ import {
   X,
 } from "lucide-react";
 import { sendChatMessages, type ChatCard, type ChatMessage } from "@/lib/api";
+import { subscribeAuthChange } from "@/lib/auth";
 import { AiAnalysisBlock } from "@/components/AiAnalysisBlock";
 import { cn, formatSigned } from "@/lib/utils";
 
@@ -351,6 +352,16 @@ export function ChatCopilot({ activeDate }: ChatCopilotProps) {
   useEffect(() => {
     persistSessions(sessions);
   }, [sessions]);
+
+  useEffect(() => {
+    return subscribeAuthChange((next) => {
+      if (next === null) {
+        setSessions([]);
+        setActiveId(null);
+        setError(null);
+      }
+    });
+  }, []);
 
   useEffect(() => {
     try {

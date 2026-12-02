@@ -1,3 +1,10 @@
+import {
+  clearAuthSession,
+  getStoredAuthToken,
+  notifyAuthRequired,
+  saveAuthSession,
+} from "@/lib/auth";
+
 export interface TeamItem {
   team_id: number;
   abbreviation: string;
@@ -345,26 +352,37 @@ export function playerHeadshotUrl(playerId: number): string {
 
 const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
 
-const RETRYABLE_HTTP_STATUS = new Set([429, 502, 503, 504]);
+const RETRYABLE_HTTP_STATUS = new Set([502, 503, 504]);
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
   const isIdempotentRead =
-    method === "GET" || url.startsWith("/api/v1/simulate");
-  const maxAttempts = isIdempotentRead ? 4 : 2;
+    method === "GET" ||
+    url.startsWith("/api/v1/simulate") ||
+    url === "/api/v1/props/build-parlay";
+  // Never auto-retry non-idempotent POST/PATCH/DELETE calls (avoids duplicate writes or credit burn)
+  const maxAttempts = isIdempotentRead ? 4 : 1;
+  const isLoginRequest = url === "/api/v1/auth/login";
   let lastErr: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
+      const token = isLoginRequest ? null : getStoredAuthToken();
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...((init?.headers as Record<string, string> | undefined) ?? {}),
+      };
+      if (token && !headers.Authorization && !headers.authorization) {
+        headers.Authorization = `Bearer ${token}`;
+      }
+
       const res = await fetch(`${API_BASE}${url}`, {
         ...init,
-        headers: {
-          "Content-Type": "application/json",
-          ...(init?.headers ?? {}),
-        },
+        cache: token || url.startsWith("/api/v1/auth/") ? "no-store" : init?.cache,
+        headers,
       });
       if (!res.ok) {
-        if (RETRYABLE_HTTP_STATUS.has(res.status) && attempt < maxAttempts) {
+        if (isIdempotentRead && RETRYABLE_HTTP_STATUS.has(res.status) && attempt < maxAttempts) {
           await new Promise((r) => setTimeout(r, attempt * 1800));
           continue;
         }
@@ -385,6 +403,14 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         } catch {
           // ignore non-json error body
         }
+        if (res.status === 401 && !isLoginRequest) {
+          clearAuthSession();
+          notifyAuthRequired(
+            detail || "Sesión expirada o no autenticada. Iniciá sesión para continuar."
+          );
+        } else if (res.status === 403 && !isLoginRequest && !getStoredAuthToken()) {
+          notifyAuthRequired(detail || "No tenés permisos para realizar esta acción.");
+        }
         throw new Error(detail);
       }
       return (await res.json()) as T;
@@ -393,7 +419,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
       const msg = err instanceof Error ? err.message : "";
       const isNetworkErr =
         err instanceof TypeError || /load failed|failed to fetch|network/i.test(msg);
-      if (attempt < maxAttempts && isNetworkErr) {
+      if (isIdempotentRead && attempt < maxAttempts && isNetworkErr) {
         await new Promise((r) => setTimeout(r, attempt * 1800));
         continue;
       }
@@ -401,6 +427,51 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("Error de conexión con el servidor.");
+}
+
+export interface AuthStatusResponse {
+  auth_required: boolean;
+  authenticated: boolean;
+  role: string | null;
+  expires_at: string | null;
+  configured: boolean;
+}
+
+export interface LoginResponse {
+  access_token: string;
+  token_type: string;
+  expires_at: string;
+  expires_in: number;
+  role: string;
+}
+
+export function fetchAuthStatus(): Promise<AuthStatusResponse> {
+  return requestJson<AuthStatusResponse>("/api/v1/auth/status");
+}
+
+export async function loginSession(password: string): Promise<LoginResponse> {
+  const res = await requestJson<LoginResponse>("/api/v1/auth/login", {
+    method: "POST",
+    body: JSON.stringify({ password }),
+  });
+  saveAuthSession({
+    token: res.access_token,
+    expiresAt: res.expires_at,
+    role: res.role,
+  });
+  return res;
+}
+
+export async function logoutSession(): Promise<void> {
+  try {
+    await requestJson<{ status: string }>("/api/v1/auth/logout", {
+      method: "POST",
+    });
+  } catch {
+    // Stateless logout: always clear local session even if offline
+  } finally {
+    clearAuthSession();
+  }
 }
 
 export interface HealthResponse {

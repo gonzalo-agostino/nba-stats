@@ -125,10 +125,20 @@ class Settings(BaseSettings):
     the_odds_api_key: str | None = None
     auto_sync_enabled: bool = True
 
-    # Cloud deployment (Vercel frontend + Hugging Face Spaces backend + HF Dataset persistence)
+    # Cloud deployment (Vercel frontend + Cloud Run backend + HF Dataset persistence)
     cors_origins: str = ""
     hf_dataset_repo: str | None = None
     hf_token: str | None = None
+
+    # API security & authentication (fail-closed by default in production)
+    app_env: str = "production"
+    auth_password: str | None = None
+    auth_password_hash: str | None = None
+    auth_token_secret: str | None = None
+    auth_token_ttl_minutes: int = 720
+    cron_api_token: str | None = None
+    auth_bypass_local: bool = False
+    rate_limit_enabled: bool = True
 
     @property
     def data_dir(self) -> Path:
