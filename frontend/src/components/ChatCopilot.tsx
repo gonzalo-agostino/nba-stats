@@ -16,7 +16,7 @@ import {
 import { sendChatMessages, type ChatCard, type ChatMessage } from "@/lib/api";
 import { subscribeAuthChange } from "@/lib/auth";
 import { AiAnalysisBlock } from "@/components/AiAnalysisBlock";
-import { cn, formatSigned } from "@/lib/utils";
+import { cn, formatParlayLegOddsSource, formatParlayOddsSource, formatSigned } from "@/lib/utils";
 
 interface ChatCopilotProps {
   activeDate?: string;
@@ -95,6 +95,24 @@ function formatShortDate(iso: string): string {
   }
 }
 
+function chatMessageContent(message: ChatMessage): string {
+  if (message.role !== "assistant") return message.content;
+  const hasLegacyParlayCard = message.cards?.some(
+    (card) => card.type === "parlay" && card.parlays.some((parlay) => !parlay.probability_status)
+  );
+  if (hasLegacyParlayCard) {
+    return "Consultá las cuotas teóricas y su procedencia en las tarjetas. La probabilidad conjunta y el EV no están disponibles.";
+  }
+  const contentWithoutMarkdown = message.content.replace(/[*_`]/g, "");
+  const unsupportedEstimate =
+    /\b(?:probabilidad conjunta|EV(?:\s+estimado)?|valor esperado)\s*(?:de|es(?: de)?|:|=)?\s*[+-]?\d/i.test(contentWithoutMarkdown) ||
+    /\bprobabilidad(?:\s+estimada)?\s*(?:de|es(?: de)?|:|=)?\s*\d+(?:[.,]\d+)?\s*(?:%|por ciento)|\b\d+(?:[.,]\d+)?\s*(?:%|por ciento)\s+de\s+probabilidad\b/i.test(contentWithoutMarkdown);
+  if (unsupportedEstimate) {
+    return "La probabilidad conjunta y el EV no están disponibles.";
+  }
+  return message.content;
+}
+
 function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
   if (!cards || cards.length === 0) return null;
 
@@ -170,26 +188,18 @@ function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
                     <div className="flex items-center gap-1.5">
                       <Layers className="h-3.5 w-3.5 text-amber-500" />
                       <span className="text-xs font-bold text-[var(--text-primary)]">
-                        {p.strategy || `Combinada #${pi + 1}`}
+                        {p.probability_status ? p.strategy : `Combinada #${pi + 1}`}
                       </span>
                     </div>
                     <div className="num flex items-center gap-2 text-[11px]">
                       <span className="rounded bg-amber-500/15 px-1.5 py-0.5 font-bold text-amber-500">
-                        x{p.combined_odds.toFixed(2)}
-                      </span>
-                      <span className="text-[var(--text-muted)]">
-                        Prob {p.estimated_prob_pct.toFixed(0)}%
-                      </span>
-                      <span
-                        className={cn(
-                          "font-semibold",
-                          p.ev_pct >= 0 ? "text-emerald-500" : "text-rose-500"
-                        )}
-                      >
-                        EV {formatSigned(p.ev_pct, 1)}%
+                        Cuota teórica x{p.combined_odds.toFixed(2)}
                       </span>
                     </div>
                   </div>
+                  <p className="text-[11px] text-[var(--text-muted)]">
+                    {formatParlayOddsSource(p.legs)}
+                  </p>
                   <div className="divide-y divide-[var(--border-hairline)]">
                     {p.legs.map((lg, li) => (
                       <div
@@ -214,7 +224,7 @@ function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
                             {lg.side} {lg.line} {lg.stat.toUpperCase()}
                           </span>
                           <span className="text-[var(--text-muted)]">
-                            @{lg.odds_decimal.toFixed(2)}
+                            @{lg.odds_decimal.toFixed(2)} ({formatParlayLegOddsSource(lg.odds_source)})
                           </span>
                         </div>
                       </div>
@@ -461,7 +471,7 @@ export function ChatCopilot({ activeDate }: ChatCopilotProps) {
 
     try {
       const resp = await sendChatMessages(
-        nextHistory.map((m) => ({ role: m.role, content: m.content })),
+        nextHistory.map((m) => ({ role: m.role, content: chatMessageContent(m) })),
         activeDate
       );
       const assistantMsg: ChatMessage = {
@@ -646,7 +656,7 @@ export function ChatCopilot({ activeDate }: ChatCopilotProps) {
                   <p className="whitespace-pre-wrap leading-relaxed">{msg.content}</p>
                 ) : (
                   <div className="space-y-2.5">
-                    <AiAnalysisBlock text={msg.content} compact />
+                    <AiAnalysisBlock text={chatMessageContent(msg)} compact />
                     {msg.cards && msg.cards.length > 0 ? (
                       <ChatCardsBlock cards={msg.cards} />
                     ) : null}

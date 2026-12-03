@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import math
 import threading
 import uuid
 from collections.abc import Callable
@@ -40,41 +39,10 @@ from nba_stats.data.storage import (
 )
 
 
-def estimate_leg_probability(item: dict[str, Any]) -> float:
-    """Estimate realistic single-leg hit probability (bounded 0.42–0.78) from real trends + ML."""
-    l10_pct = float((item.get("l10") or {}).get("pct") or 50.0) / 100.0
-    l5_pct = float((item.get("l5") or {}).get("pct") or l10_pct * 100.0) / 100.0
-    l20_pct = float((item.get("l20") or {}).get("pct") or l10_pct * 100.0) / 100.0
-
-    # Shrink empirical hit rates slightly toward 0.52 so small samples don't overfit
-    empirical = 0.50 * l10_pct + 0.25 * l5_pct + 0.25 * l20_pct
-    prob = 0.72 * empirical + 0.28 * 0.52
-
-    ml_agrees = bool(item.get("ml_agrees", False))
-    abs_edge = abs(float(item.get("ml_edge") or 0.0))
-    if ml_agrees:
-        # Sweet spot observed in live performance: Edge 1.0 - 4.0
-        if 1.0 <= abs_edge <= 4.0:
-            prob += 0.05
-        elif abs_edge > 4.0:
-            prob += 0.025
-        else:
-            prob += 0.015
-    else:
-        prob -= 0.03
-
-    if bool(item.get("blowout_risk")) and str(item.get("recommended_side")) == "OVER":
-        prob -= 0.05
-    if str(item.get("injury_status") or "") == "DTD":
-        prob -= 0.04
-    if bool(item.get("is_back_to_back")) and str(item.get("recommended_side")) == "OVER":
-        prob -= 0.015
-
-    return round(max(0.42, min(0.78, prob)), 4)
-
-
 def _format_leg(item: dict[str, Any], locked: bool) -> dict[str, Any]:
-    est_prob = estimate_leg_probability(item)
+    l10 = item.get("l10") or {}
+    l10_total = int(l10.get("total") or 0)
+    l10_pct = l10.get("pct")
     return {
         "pick_id": str(item["id"]),
         "game_id": str(item.get("game_id") or ""),
@@ -96,11 +64,10 @@ def _format_leg(item: dict[str, Any], locked: bool) -> dict[str, Any]:
         "ml_projection": round(float(item["ml_projection"]), 1),
         "ml_edge": round(float(item["ml_edge"]), 1),
         "ml_agrees": bool(item.get("ml_agrees", False)),
-        "l10_pct": float((item.get("l10") or {}).get("pct") or 0.0),
-        "l10_hits": int((item.get("l10") or {}).get("hits") or 0),
-        "l10_total": int((item.get("l10") or {}).get("total") or 0),
+        "l10_pct": float(l10_pct) if l10_total > 0 and l10_pct is not None else None,
+        "l10_hits": int(l10.get("hits") or 0),
+        "l10_total": l10_total,
         "conviction_score": int(item.get("conviction_score") or 0),
-        "est_prob": est_prob,
         "locked": locked,
     }
 
@@ -111,12 +78,10 @@ def _summarize_parlay(
     strategy: str,
 ) -> dict[str, Any]:
     combined_odds = 1.0
-    joint_prob = 1.0
     warnings: list[str] = []
 
     for leg in legs:
         combined_odds *= max(1.01, float(leg["odds_decimal"]))
-        joint_prob *= float(leg["est_prob"])
         if leg.get("blowout_risk") and leg.get("side") == "OVER":
             warnings.append(f"{leg['player_name']}: riesgo de paliza")
         if leg.get("injury_status") == "DTD":
@@ -125,9 +90,6 @@ def _summarize_parlay(
             warnings.append(f"{leg['player_name']}: Back-to-Back")
 
     combined_odds = round(combined_odds, 2)
-    joint_prob_pct = round(joint_prob * 100.0, 1)
-    implied_prob_pct = round((1.0 / combined_odds) * 100.0, 1) if combined_odds > 0 else 0.0
-    ev_pct = round(((joint_prob * combined_odds) - 1.0) * 100.0, 1)
     avg_conviction = (
         round(sum(int(leg["conviction_score"]) for leg in legs) / len(legs), 1)
         if legs
@@ -139,11 +101,14 @@ def _summarize_parlay(
         "legs": legs,
         "num_legs": len(legs),
         "combined_odds": combined_odds,
+        "combined_odds_type": "THEORETICAL_MULTIPLIED",
+        "odds_source": classify_parlay_odds_source(legs),
+        "probability_status": "UNAVAILABLE",
         "target_odds": round(target_odds, 2),
         "odds_diff": round(combined_odds - target_odds, 2),
-        "estimated_prob_pct": joint_prob_pct,
-        "implied_prob_pct": implied_prob_pct,
-        "ev_pct": ev_pct,
+        "estimated_prob_pct": None,
+        "implied_prob_pct": None,
+        "ev_pct": None,
         "avg_conviction": avg_conviction,
         "warnings": list(dict.fromkeys(warnings))[:4],
     }
@@ -153,7 +118,7 @@ def build_parlay_recommendations(
     board_items: list[dict[str, Any]],
     request: ParlayBuildRequest,
 ) -> dict[str, Any]:
-    """Build up to `max_results` optimal parlay suggestions matching target_odds and locked picks.
+    """Build up to `max_results` theoretical parlay suggestions matching target_odds and locked picks.
 
     Allows the same player multiple times with different stats by default (deduplicates by pick_id).
     """
@@ -206,8 +171,7 @@ def build_parlay_recommendations(
 
     def _filter_pool(strict: bool) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for item in board_items:
-            item_id = str(item["id"])
+        for item_id, item in by_id.items():
             if item_id in seen_locked_ids or item_id in excluded_set:
                 continue
             if request.game_id and str(item.get("game_id") or "") != str(request.game_id):
@@ -240,10 +204,9 @@ def build_parlay_recommendations(
             relaxed_note = "Se relajaron filtros de calidad para encontrar suficientes patas."
 
     candidates = [_format_leg(it, locked=False) for it in pool_raw]
-    # Rank candidates by estimated probability & conviction score, cap to top 28 for instant search
+    # Reuse the board score to limit the search, without treating it as probability.
     candidates.sort(
-        key=lambda c: (c["est_prob"], c["conviction_score"], abs(c["ml_edge"])),
-        reverse=True,
+        key=lambda c: (-c["conviction_score"], -abs(c["ml_edge"]), c["pick_id"]),
     )
     candidates = candidates[:28]
 
@@ -254,32 +217,27 @@ def build_parlay_recommendations(
     slots_min = max(0, min_legs - len(locked_legs))
     slots_max = max(0, max_legs - len(locked_legs))
 
-    found: list[tuple[list[dict[str, Any]], float, float]] = []  # (legs, odds, prob)
-    best_fallback: tuple[list[dict[str, Any]], float, float] | None = None
+    found: list[tuple[list[dict[str, Any]], float]] = []
+    best_fallback: tuple[list[dict[str, Any]], float] | None = None
     best_fallback_dist = float("inf")
-
-    locked_prob = 1.0
-    for lg in locked_legs:
-        locked_prob *= float(lg["est_prob"])
 
     def _dfs(
         start_idx: int,
         chosen: list[dict[str, Any]],
         cur_odds: float,
-        cur_prob: float,
         used_players: set[int],
         used_games: set[str],
     ) -> None:
         nonlocal best_fallback, best_fallback_dist
         k = len(chosen)
         if k >= slots_min:
-            dist = abs(math.log(max(cur_odds, 1.01) / max(target, 1.01)))
+            dist = abs(cur_odds - target)
             if dist < best_fallback_dist and (k > 0 or len(locked_legs) > 0):
                 best_fallback_dist = dist
-                best_fallback = (locked_legs + chosen, cur_odds, cur_prob)
+                best_fallback = (locked_legs + chosen, cur_odds)
 
-            if is_exact or (min_target <= cur_odds <= max_target):
-                found.append((locked_legs + chosen, cur_odds, cur_prob))
+            if (chosen or locked_legs) and (is_exact or min_target <= cur_odds <= max_target):
+                found.append((locked_legs + chosen, cur_odds))
                 if len(found) >= 400:
                     return
 
@@ -309,7 +267,6 @@ def build_parlay_recommendations(
                 idx + 1,
                 chosen + [cand],
                 next_odds,
-                cur_prob * float(cand["est_prob"]),
                 used_players,
                 used_games,
             )
@@ -326,7 +283,6 @@ def build_parlay_recommendations(
         0,
         [],
         locked_odds,
-        locked_prob,
         set(locked_players),
         set(locked_games),
     )
@@ -343,31 +299,18 @@ def build_parlay_recommendations(
             "note": "No se encontraron suficientes picks para armar una combinada con estos filtros.",
         }
 
-    # 4. Select up to `max_results` distinct parlays by strategy
-    selected: list[dict[str, Any]] = []
-    seen_signatures: set[frozenset[str]] = set()
-
-    def _pick_best(
-        strategy_name: str,
-        key_fn,
-    ) -> None:
-        if len(selected) >= request.max_results:
-            return
-        ranked = sorted(found, key=key_fn, reverse=True)
-        for legs, _odds, _prob in ranked:
-            sig = frozenset(str(lg["pick_id"]) for lg in legs)
-            if sig in seen_signatures:
-                continue
-            seen_signatures.add(sig)
-            selected.append(_summarize_parlay(legs, target, strategy_name))
-            return
-
-    # Strategy 1: Más Segura (highest joint probability)
-    _pick_best("Más Segura", lambda x: (x[2], -abs(x[1] - target)))
-    # Strategy 2: Mejor Balance / EV (highest EV = prob * odds)
-    _pick_best("Mejor Balance (EV)", lambda x: (x[2] * x[1], x[2]))
-    # Strategy 3: Cuota Exacta (closest to target_odds, tie-break by probability)
-    _pick_best("Cuota Exacta", lambda x: (-abs(x[1] - target), x[2]))
+    # Search is capped. Order the combinations found by distance to the target.
+    # Mean conviction is a descriptive tie-breaker from the board.
+    found.sort(
+        key=lambda entry: (
+            abs(entry[1] - target),
+            -sum(leg["conviction_score"] for leg in entry[0]) / len(entry[0]),
+        )
+    )
+    selected = [
+        _summarize_parlay(legs, target, "Cuota objetivo" if idx == 0 else f"Opción {idx + 1}")
+        for idx, (legs, _) in enumerate(found[:request.max_results])
+    ]
 
     return {
         "target_odds": target,
@@ -455,7 +398,7 @@ class ParlayService:
                         req.label.strip() or "Combinada",
                         req.target_odds,
                         round(float(req.combined_odds), 2),
-                        req.estimated_prob,
+                        None,  # Ignore the probability field accepted from legacy clients.
                         round(float(req.stake_units), 2),
                         json.dumps(legs_payload, ensure_ascii=False),
                         len(legs_payload),
@@ -919,7 +862,7 @@ class ParlayService:
                     "label": str(row[2]),
                     "target_odds": float(row[3]) if row[3] is not None else None,
                     "combined_odds": float(row[4]),
-                    "estimated_prob": float(row[5]) if row[5] is not None else None,
+                    "estimated_prob": None,
                     "stake_units": stake,
                     "legs": legs,
                     "status": new_status,
@@ -929,6 +872,8 @@ class ParlayService:
                     "legs_void": summary["legs_void"],
                     "legs_total": len(legs),
                     "effective_odds": summary["effective_odds"],
+                    "effective_odds_type": "THEORETICAL_SIMULATION",
+                    "odds_source": classify_parlay_odds_source(legs),
                     "profit_units": profit,
                     "created_at": str(row[8])[:19],
                 }
@@ -1004,7 +949,7 @@ class ParlayService:
                     "target_odds": float(r[3]) if r[3] is not None else None,
                     "combined_odds": float(r[4]),
                     "odds_source": classify_parlay_odds_source(legs),
-                    "estimated_prob": float(r[5]) if r[5] is not None else None,
+                    "estimated_prob": None,
                     "stake_units": float(r[6]),
                     "legs": legs,
                     "status": str(r[8]),
@@ -1014,6 +959,7 @@ class ParlayService:
                     "legs_void": int(r[11]),
                     "legs_total": int(r[12]),
                     "effective_odds": float(r[13]) if r[13] is not None else float(r[4]),
+                    "effective_odds_type": "THEORETICAL_SIMULATION",
                     "profit_units": float(r[14]) if r[14] is not None else None,
                     "created_at": str(r[15])[:19],
                 }

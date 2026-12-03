@@ -19,7 +19,7 @@ import {
   type UsageStatusResponse,
 } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
-import { cn, formatSigned } from "@/lib/utils";
+import { cn, formatParlayLegOddsSource, formatSigned } from "@/lib/utils";
 
 const PERF_CACHE_KEY = "nba_perf_summary_v1";
 
@@ -821,7 +821,7 @@ export function PerformanceView({
 
                     <div className="flex items-center gap-2.5 num text-xs">
                       <span className="font-bold text-amber-500">
-                        x{parlay.effective_odds.toFixed(2)}
+                        Cuota teórica simulada x{parlay.effective_odds.toFixed(2)}
                       </span>
                       <span className="text-[11px] text-[var(--text-muted)]">
                         {parlay.legs_won}/{parlay.legs_total} patas ✓
@@ -879,7 +879,7 @@ export function PerformanceView({
                                   {lg.stat === "fg3m" ? "3PM" : lg.stat.toUpperCase()}
                                 </span>{" "}
                                 <span className="text-[var(--text-muted)]">
-                                  @{lg.odds_decimal.toFixed(2)}
+                                  @{lg.odds_decimal.toFixed(2)} ({formatParlayLegOddsSource(lg.odds_source)})
                                 </span>
                               </div>
                             </div>
