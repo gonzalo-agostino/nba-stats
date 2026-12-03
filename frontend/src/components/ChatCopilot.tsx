@@ -243,11 +243,18 @@ function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
                     {d.team} {d.is_home ? "vs" : "@"} {d.opponent}
                   </span>
                 </div>
-                {d.teammates_out && d.teammates_out.length > 0 ? (
-                  <span className="rounded bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-400">
-                    Sin {d.teammates_out.join(", ")}
-                  </span>
-                ) : null}
+                <div className="flex flex-wrap items-center gap-1">
+                  {d.teammates_out && d.teammates_out.length > 0 ? (
+                    <span className="rounded bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-400">
+                      Sin {d.teammates_out.join(", ")}
+                    </span>
+                  ) : null}
+                  {d.opponents_out && d.opponents_out.length > 0 ? (
+                    <span className="rounded bg-sky-500/10 px-1.5 py-0.5 text-[10px] text-sky-400">
+                      Rival sin {d.opponents_out.join(", ")}
+                    </span>
+                  ) : null}
+                </div>
               </div>
               <div className="num grid grid-cols-5 gap-1.5 text-center">
                 {(["min", "pts", "reb", "ast", "pra"] as const).map((k) => {

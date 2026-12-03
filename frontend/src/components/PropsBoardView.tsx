@@ -404,10 +404,15 @@ export function PropsBoardView({
         player_name: item.player_name,
         opponent_team: item.opponent_abbreviation,
         out_players: item.team_outs,
-        opponent_out_players: [],
+        opponent_out_players: item.opponent_outs ?? [],
         is_back_to_back: item.is_back_to_back,
-        rest_days: item.is_back_to_back ? 0 : 1,
+        rest_days: item.is_back_to_back ? 0 : null,
         is_home: item.is_home,
+        game_date: item.game_date,
+        use_team_context: true,
+        selected_stat: item.stat,
+        selected_line: effectiveLine,
+        selected_side: effectiveSide,
       });
       setAiResp(resp);
     } catch (err) {

@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
-from langchain_google_vertexai import ChatVertexAI
 
 from nba_stats.agent.state import PredictionGraphState
 from nba_stats.agent.verifier import verify_analysis_numbers
 from nba_stats.config import Settings
 from nba_stats.simulator.schemas import ScenarioRequest, SimulationResult
 from nba_stats.simulator.what_if import EntityResolutionError, WhatIfSimulator
+
+if TYPE_CHECKING:
+    from langchain_google_vertexai import ChatVertexAI
 
 PARSER_SYSTEM_PROMPT = """Eres un parser estricto de consultas de estadísticas de la NBA.
 Extrae la información del usuario en el esquema ScenarioRequest:
@@ -27,13 +29,14 @@ No inventes jugadores ni rivales que no estén en la consulta."""
 ANALYST_SYSTEM_PROMPT = """Eres un analista cuantitativo de NBA que escribe para lectores humanos (claro, directo y sin jerga de código ni nombres de variables en inglés).
 Estructura OBLIGATORIA (3 viñetas cortas + 1 conclusión final):
 - **Escenario y contexto:** explica brevemente si el escenario cambia respecto a la base (bajas propias, bajas rivales, B2B) y el nivel defensivo/ritmo del rival (DefRtg y ranking #1-#30 si está disponible).
-- **Factores clave:** resume los 2 factores principales que impulsan o frenan los minutos y puntos (usa 1 decimal como máximo, nunca 4 decimales técnicos).
+- **Factores clave:** resume los 2 factores principales que impulsan o frenan los minutos y puntos según las atribuciones SHAP del modelo (usa 1 decimal como máximo, nunca 4 decimales técnicos). Los valores SHAP reflejan contribuciones del modelo (y cuando el modelo predice un residual respecto a la tendencia EWMA, explican el desvío sobre esa base, no una relación causal probada).
 - **Historial WOWY:** menciona los datos WOWY solo si existen en el JSON (si es null, omite esta viñeta).
 - **Conclusión:** cierra SIEMPRE en 1 o 2 frases prácticas resumiendo si el entorno es favorable, neutro o exigente para este jugador hoy y en qué rubro tiene más techo o riesgo.
 
 REGLAS ESTRICTAS:
 1. Cita ÚNICAMENTE números que aparezcan en el JSON de `ml_result` (proyecciones base, escenario, deltas, `opponent_defense`, factores SHAP e historial WOWY).
-2. NUNCA inventes estadísticas, promedios ni porcentajes que no estén en el JSON."""
+2. NUNCA inventes estadísticas, cuotas, líneas de mercado, ROI, Hit Rate ni porcentajes que no estén en el JSON.
+3. NUNCA presentes atribuciones SHAP como evidencia causal probada ni proyecciones puntuales como probabilidades calibradas."""
 
 FEATURE_LABELS_ES: dict[str, str] = {
     "pred_min": "Minutos proyectados",
@@ -106,6 +109,8 @@ def extract_text_content(content: Any) -> str:
 
 
 def build_vertex_llm(settings: Settings | None = None, temperature: float = 0.0) -> ChatVertexAI:
+    from langchain_google_vertexai import ChatVertexAI
+
     cfg = settings or Settings()
     kwargs: dict[str, Any] = {
         "model": cfg.vertex_model_name,
@@ -153,7 +158,10 @@ def format_projection_table(result: SimulationResult) -> str:
 def format_deterministic_fallback(result: SimulationResult) -> str:
     """Zero-LLM fallback combining table + top SHAP drivers + WOWY summary."""
     table = format_projection_table(result)
-    lines = ["\n**Drivers principales del modelo (SHAP):**"]
+    lines = [
+        "\n**Drivers principales del modelo (SHAP):**",
+        "_Nota: valores SHAP reflejan atribuciones del modelo, no evidencia causal._",
+    ]
     for stat in ["min", "pts"]:
         top = result.shap_drivers.get(stat, [])[:3]
         if top:
@@ -231,9 +239,14 @@ class AgentNodes:
         result = self.simulator.simulate(scenario)
         return {"ml_result": result}
 
-    def _compact_ml_payload(self, result: SimulationResult) -> str:
+    def _compact_ml_payload(
+        self,
+        result: SimulationResult,
+        extra_context: dict[str, Any] | None = None,
+    ) -> str:
         """Build a compact JSON summary for the analyst LLM to minimize tokens and latency."""
-        compact = {
+        residual_anchors = getattr(self.simulator, "residual_anchors", None) or {}
+        compact: dict[str, Any] = {
             "player_name": result.player_name,
             "team_abbreviation": result.team_abbreviation,
             "opponent_abbreviation": result.opponent_abbreviation,
@@ -249,6 +262,12 @@ class AgentNodes:
                 result.opponent_defense.model_dump() if result.opponent_defense else None
             ),
             "wowy_context": result.wowy_context.model_dump() if result.wowy_context else None,
+            "shap_interpretation": (
+                "SHAP indica atribuciones del modelo sobre el residual respecto a la tendencia EWMA "
+                f"para {sorted(residual_anchors.keys())}; no es evidencia causal."
+                if residual_anchors
+                else "SHAP indica atribuciones del modelo; no es evidencia causal."
+            ),
             "shap_drivers": {
                 k: [
                     {
@@ -262,13 +281,21 @@ class AgentNodes:
                 if k in result.shap_drivers
             },
         }
+        if extra_context:
+            ctx_clean = {k: v for k, v in extra_context.items() if v is not None}
+            if ctx_clean:
+                compact["board_context"] = ctx_clean
         import json
 
         return json.dumps(compact, ensure_ascii=False)
 
-    def explain_simulation_direct(self, result: SimulationResult) -> tuple[str, bool]:
+    def explain_simulation_direct(
+        self,
+        result: SimulationResult,
+        extra_context: dict[str, Any] | None = None,
+    ) -> tuple[str, bool]:
         """Fast path: explain a pre-computed SimulationResult without running parse_query."""
-        payload_json = self._compact_ml_payload(result)
+        payload_json = self._compact_ml_payload(result, extra_context=extra_context)
         errors: list[str] = []
         draft = ""
         for _attempt in range(2):
@@ -291,7 +318,11 @@ class AgentNodes:
                 ]
             )
             draft = extract_text_content(resp.content)
-            passed, errors = verify_analysis_numbers(draft, result)
+            passed, errors = verify_analysis_numbers(
+                draft,
+                result,
+                extra_context=extra_context,
+            )
             if passed:
                 return draft, True
         return format_deterministic_fallback(result), False

@@ -1714,7 +1714,10 @@ class OddsService:
             home_abbr = str(g["home_abbr"])
             game_id = str(g["game_id"])
 
-            for payload, is_home_side in ((away_sim, False), (home_sim, True)):
+            for payload, opp_payload, is_home_side in (
+                (away_sim, home_sim, False),
+                (home_sim, away_sim, True),
+            ):
                 team_abbr = str(payload["team_abbreviation"])
                 opp_abbr = str(payload["opponent_abbreviation"])
                 opp_def = payload.get("opponent_defense")
@@ -1726,7 +1729,10 @@ class OddsService:
                     }
                     for r in payload["rows"][:7]
                 ]
-                out_names = [t["player_name"] for t in teammates if t["is_out"]]
+                out_names = [str(r["player_name"]) for r in payload["rows"] if r.get("is_out")]
+                opp_out_names = [
+                    str(r["player_name"]) for r in opp_payload["rows"] if r.get("is_out")
+                ]
 
                 for row in payload["rows"]:
                     if row["is_out"] or row["scenario"] is None:
@@ -1834,6 +1840,7 @@ class OddsService:
                                 "injury_status": inj_rec["status"] if inj_rec else None,
                                 "injury_note": inj_rec["comment"] if inj_rec else None,
                                 "team_outs": out_names,
+                                "opponent_outs": opp_out_names,
                                 "stat": stat,
                                 "bookmaker": ln["bookmaker"],
                                 "line": line_val,

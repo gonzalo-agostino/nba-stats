@@ -292,10 +292,19 @@ export interface TodaySlateResponse {
   cached: boolean;
 }
 
+export interface ExplainRequest extends ScenarioRequest {
+  game_date?: string | null;
+  use_team_context?: boolean;
+  selected_stat?: string | null;
+  selected_line?: number | null;
+  selected_side?: "OVER" | "UNDER" | null;
+}
+
 export interface ExplainResponse {
   ml_result: SimulationResult;
   analysis: string;
   verification_passed: boolean;
+  projection_source?: string;
 }
 
 export interface PlayerGameLogItem {
@@ -638,7 +647,7 @@ export function fetchTodaySlate(gameDate?: string): Promise<TodaySlateResponse> 
   return requestJson<TodaySlateResponse>(`/api/v1/slate/today${query}`);
 }
 
-export function explainScenario(payload: ScenarioRequest): Promise<ExplainResponse> {
+export function explainScenario(payload: ExplainRequest): Promise<ExplainResponse> {
   return requestJson<ExplainResponse>("/api/v1/explain", {
     method: "POST",
     body: JSON.stringify(payload),
@@ -848,6 +857,7 @@ export interface PropBoardItem {
   injury_status: "OUT" | "DTD" | null;
   injury_note: string | null;
   team_outs: string[];
+  opponent_outs?: string[];
   stat: string;
   bookmaker: string;
   line: number;
@@ -1153,6 +1163,8 @@ export interface ChatResponse {
   reply: string;
   tools_used: string[];
   cards?: ChatCard[];
+  verification_passed?: boolean | null;
+  fallback_used?: boolean;
 }
 
 export function sendChatMessages(

@@ -40,6 +40,7 @@ from nba_stats.api.schemas import (
     AuthStatusResponse,
     ChatRequest,
     ChatResponse,
+    ExplainRequest,
     ExplainResponse,
     GameEdgeOpportunity,
     GameOddsSummary,
@@ -1758,13 +1759,81 @@ def create_app(
         response_model=ExplainResponse,
         dependencies=[require_user_auth, limit_ai_vertex],
     )
-    def explain_scenario_direct(request: ScenarioRequest) -> ExplainResponse:
-        """Fast direct AI explanation for a structured ScenarioRequest (skips parse_query LLM call)."""
+    def explain_scenario_direct(request: ExplainRequest) -> ExplainResponse:
+        """Fast direct AI explanation for a structured ExplainRequest / ScenarioRequest."""
         sim = _get_simulator()
+        projection_source = "individual"
         try:
             sim_result = sim.simulate(request)
+            if request.use_team_context:
+                try:
+                    with sim._connect() as con:
+                        opp_tid, _ = sim.resolve_team(con, request.opponent_team)
+                        own_out_ids: list[int] = []
+                        for name in sim_result.out_players_resolved:
+                            try:
+                                rp = sim.resolve_player(con, name, team_id_hint=sim_result.team_id)
+                                if rp.player_id != sim_result.player_id:
+                                    own_out_ids.append(rp.player_id)
+                            except EntityResolutionError:
+                                continue
+                        opp_out_ids: list[int] = []
+                        if opp_tid is not None:
+                            for name in sim_result.opp_out_players_resolved:
+                                try:
+                                    rp = sim.resolve_player(con, name, team_id_hint=opp_tid)
+                                    opp_out_ids.append(rp.player_id)
+                                except EntityResolutionError:
+                                    continue
+
+                    team_sim = sim.simulate_team(
+                        team_id=sim_result.team_id,
+                        opponent_team_id=opp_tid,
+                        out_player_ids=own_out_ids,
+                        opponent_out_player_ids=opp_out_ids,
+                        is_back_to_back=request.is_back_to_back,
+                        is_home=request.is_home,
+                        limit=15,
+                    )
+                    matched_row = next(
+                        (
+                            r
+                            for r in team_sim.get("rows", [])
+                            if int(r["player_id"]) == sim_result.player_id
+                            and not r.get("is_out")
+                            and r.get("scenario") is not None
+                            and r.get("base") is not None
+                            and r.get("deltas") is not None
+                        ),
+                        None,
+                    )
+                    if matched_row is not None:
+                        sim_result = sim_result.model_copy(
+                            update={
+                                "base_projection": matched_row["base"],
+                                "scenario_projection": matched_row["scenario"],
+                                "deltas": matched_row["deltas"],
+                            }
+                        )
+                        projection_source = "team_budget"
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Team-context alignment skipped in /explain: %s", exc)
+
+            extra_context = {
+                "game_date": request.game_date,
+                "selected_stat": request.selected_stat,
+                "selected_line": request.selected_line,
+                "selected_side": request.selected_side,
+                "projection_source": projection_source,
+            }
             nodes = _get_agent_nodes()
-            analysis, passed = nodes.explain_simulation_direct(sim_result)
+            try:
+                analysis, passed = nodes.explain_simulation_direct(
+                    sim_result,
+                    extra_context=extra_context,
+                )
+            except TypeError:
+                analysis, passed = nodes.explain_simulation_direct(sim_result)
         except EntityResolutionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except FileNotFoundError as exc:
@@ -1778,6 +1847,7 @@ def create_app(
             ml_result=sim_result,
             analysis=analysis,
             verification_passed=passed,
+            projection_source=projection_source,
         )
 
     @app.post(
@@ -1828,6 +1898,8 @@ def create_app(
                 reply=str(res.get("reply") or ""),
                 tools_used=list(res.get("tools_used") or []),
                 cards=list(res.get("cards") or []),
+                verification_passed=res.get("verification_passed"),
+                fallback_used=bool(res.get("fallback_used", False)),
             )
         except Exception as exc:
             logger.exception("Error en el chat IA")

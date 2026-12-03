@@ -228,3 +228,40 @@ def test_verifier_allows_opponent_defense_numbers() -> None:
     ok, errs = verify_analysis_numbers(text, res)
     assert ok is True
     assert errs == []
+
+
+def test_verifier_prevents_cross_stat_shap_contamination() -> None:
+    res = _sample_sim_result()
+    # pred_min=35.5 is a SHAP driver inside shap_drivers["pts"], and shap_value=2.1 is in shap_drivers["min"].
+    # Neither should authorize "35.5 PTS" or "2.1 AST" or "36.0 PTS"!
+    ok_pts_from_min, errs1 = verify_analysis_numbers("Murray proyecta 35.5 PTS hoy.", res)
+    assert ok_pts_from_min is False
+    assert any("PTS" in e for e in errs1)
+
+    ok_ast_from_min_shap, errs2 = verify_analysis_numbers("Murray proyecta 2.1 AST.", res)
+    assert ok_ast_from_min_shap is False
+    assert any("AST" in e for e in errs2)
+
+    ok_pts_from_missing_min, errs3 = verify_analysis_numbers("Murray proyecta 36.0 PTS.", res)
+    assert ok_pts_from_missing_min is False
+    assert any("PTS" in e for e in errs3)
+
+
+def test_verifier_rejects_unsourced_odds_roi_causal_shap_and_entity_swap() -> None:
+    res = _sample_sim_result()
+
+    ok_odds, _ = verify_analysis_numbers("Murray proyecta 25.2 PTS con cuota 1.95.", res)
+    assert ok_odds is False
+
+    ok_roi, _ = verify_analysis_numbers("Murray proyecta 25.2 PTS y un ROI de 14.5%.", res)
+    assert ok_roi is False
+
+    ok_causal, _ = verify_analysis_numbers(
+        "El SHAP demuestra causalmente que Murray llega a 25.2 PTS.", res
+    )
+    assert ok_causal is False
+
+    ok_swap, _ = verify_analysis_numbers(
+        "Nikola Jokić proyecta 25.2 PTS hoy en el escenario.", res
+    )
+    assert ok_swap is False
