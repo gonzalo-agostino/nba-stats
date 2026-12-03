@@ -85,3 +85,11 @@ Para reproducir el entorno y verificar artefactos en cualquier computadora nueva
    - Identificar el commit histórico del Dataset en Hugging Face cuyo `nba.duckdb` y `nba.duckdb.manifest.json` coincidan en SHA-256 y `applied_migrations`.
    - Descargar ambos archivos a un directorio aislado, verificar SHA-256, abrir con DuckDB en modo solo lectura y validar conteos de `tracked_picks`, `tracked_parlays`, `grading_audit_log`, `odds_observations`, `injury_captures`, `prediction_runs`, `prediction_snapshots` y `paper_trading_exclusions`.
    - Solo tras verificación íntegra y autorización explícita del propietario, restaurar el par `nba.duckdb` + `nba.duckdb.manifest.json` en el Dataset.
+
+## F-STORE-007 ? Requisitos de recuperaci?n y rollback
+
+Antes de promover: ejecutar suite y gate scripts/release/test_recovery.py sobre candidato con data/preservation.py integrado. Verificar claves y contenido, adem?s de checksum/tama?o/conteos. Un snapshot con p?rdida hist?rica entra RECOVERY_REQUIRED sin cambiar el head remoto. No forzar publicaci?n ni volver a escritor anterior que solo compare conteos.
+
+Si startup detecta core local divergente, conserva el archivo local y bloquea restauraci?n: preservar copias local/remota, reconciliar manualmente por referencias y auditor?as y repetir validaci?n. Los historiales repo-scoped pendientes siguen recuper?ndose autom?ticamente sin inventar timestamps. No eliminar idempotencia: todav?a no existe TTL. Borrado leg?timo de combinadas produce recibo DELETE_PARLAY en la misma transacci?n.
+
+Las instrucciones hist?ricas de restauraci?n de un snapshot antiguo no autorizan sobrescribir el head durable con p?rdida de registros posteriores. Rollback debe preservar 001..007 y toda informaci?n posterior, y usar binario compatible con estas pol?ticas. No hay GO por esta correcci?n aislada: repetir Etapa F con Quality Gates integrados y autorizaci?n operativa. [Informe](reports/2026-12-03-storage-history-preservation.md).

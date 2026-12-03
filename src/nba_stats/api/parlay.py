@@ -737,6 +737,11 @@ class ParlayService:
                 if not existing:
                     con.execute("ROLLBACK")
                     return False
+                record_grading_audit(
+                    con, entity_type="PARLAY", entity_id=parlay_id,
+                    action="DELETE_PARLAY", actor_role="user", prev_status=None, new_status=None,
+                    note="Explicit parlay deletion",
+                )
                 con.execute("DELETE FROM tracked_parlays WHERE parlay_id = ?", [parlay_id])
                 resp_body = {"status": "deleted", "parlay_id": parlay_id}
                 record_idempotency_in_tx(con, idempotency, resp_body, status_code=200)

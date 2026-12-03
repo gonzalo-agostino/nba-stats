@@ -1098,9 +1098,13 @@ def test_17_to_21_preservation_across_simulated_restart(tmp_path: Path) -> None:
             ).fetchone()
             assert manual == ("WIN", 10.0, "MANUAL")
 
-            # 20. grading_audit_log preserved (seed + manual grade = 2)
+            # 20. Audit preserved: seed + manual grade + explicit deletion receipt.
             aud_count = con.execute("SELECT COUNT(*) FROM grading_audit_log").fetchone()[0]
-            assert aud_count == 2
+            assert aud_count == 3
+            assert con.execute(
+                "SELECT count(*) FROM grading_audit_log WHERE action='DELETE_PARLAY' AND entity_id=?",
+                [del_id],
+            ).fetchone() == (1,)
 
             # 18 & 21. Kept parlay exists, deleted parlay does NOT exist
             parlay_ids = [r[0] for r in con.execute("SELECT parlay_id FROM tracked_parlays").fetchall()]

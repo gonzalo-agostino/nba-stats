@@ -100,3 +100,7 @@ Odds History (`src/nba_stats/data/odds_history.py`), Injury History (`src/nba_st
 - **Presupuesto de The Odds API:** Control estricto de créditos con hard-stop y back-off ante HTTP 429; endpoints públicos gastan 0 créditos.
 - **Compatibilidad API/PWA (`DEPLOY-01`):** Negociación de contrato nullable en `/api/v1/props/build-parlay` y `/api/v1/chat`, validada con la matriz documentada en [`scripts/browser-contract.md`](../scripts/browser-contract.md).
 - **AI Copilot (`agent/`):** Grafo LangGraph con verificador numérico determinístico (`verifier.py`, `chat_verifier.py`), deadline global y fallback determinístico ante fallos o timeouts del LLM.
+
+## Preservaci?n estructural F-STORE-007
+
+La pol?tica vigente en fix/storage-history-preservation se centraliza en data/preservation.py. Listas cr?ticas y conteos/manifiesto derivan del mismo registro; una tabla sin clasificaci?n bloquea publicaci?n. El baseline se construye del snapshot remoto verificado y fijado a SHA, comparando claves y contenido hist?rico inmutable, no solo conteos. Availability e idempotencia son persistentes; grading tiene columnas mutables expl?citas; combinadas requieren recibo DELETE_PARLAY para eliminaci?n; provenance actual sigue el refresco de la cuota. Tras CAS se adopta ?nicamente el snapshot publicado. Startup verifica que la recuperaci?n no cambie remoto y bloquea antes de reemplazar core local divergente. Detalles/costos en [informe](reports/2026-12-03-storage-history-preservation.md).
