@@ -15,6 +15,7 @@ from datetime import UTC, datetime
 
 import duckdb
 
+from nba_stats.data.injury_history import create_injury_history
 from nba_stats.data.odds_history import create_odds_history
 
 logger = logging.getLogger(__name__)
@@ -124,6 +125,11 @@ MIGRATIONS: tuple[tuple[str, str, Callable[[duckdb.DuckDBPyConnection], None]], 
         "003_odds_observations",
         "Create append-only player prop odds history.",
         create_odds_history,
+    ),
+    (
+        "004_injury_history",
+        "Create append-only Point-in-Time injury history.",
+        create_injury_history,
     ),
 )
 

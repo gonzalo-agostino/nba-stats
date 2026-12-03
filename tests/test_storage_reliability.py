@@ -24,6 +24,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from nba_stats.api.app import create_app
+from nba_stats.api.injuries import InjuryService
 from nba_stats.api.odds import OddsService
 from nba_stats.api.paper_trading import nba_today, record_grading_audit
 from nba_stats.api.parlay import ParlayService
@@ -31,6 +32,7 @@ from nba_stats.api.schemas import SaveParlayRequest
 from nba_stats.api.security import create_access_token
 from nba_stats.config import Settings
 from nba_stats.data.hf_sync import HFStorageSync
+from nba_stats.data.injury_history import latest_injury_observation
 from nba_stats.data.odds_history import latest_observation
 from nba_stats.data.schema import init_schema
 from nba_stats.data.storage import (
@@ -1735,3 +1737,183 @@ def test_43_rollback_old_writer_without_manifest_update_detected(tmp_path: Path)
     assert res.ok is False
     assert res.state == PersistenceState.RECOVERY_REQUIRED
     assert "SHA-256" in (res.error or "") or "Tamaño" in (res.error or "")
+
+
+@pytest.mark.parametrize("retry_path", ["/api/v1/sync", "/api/v1/storage/sync"])
+def test_injury_history_only_survives_failed_publication_and_restart(
+    tmp_path: Path, retry_path: str
+) -> None:
+    """Injury history survives remote publish failure & restart with AUTO_SYNC_ENABLED=false and zero picks."""
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed)
+
+    cfg = _make_settings(
+        tmp_path / "writer",
+        hf_dataset_repo="test/injury-history",
+        auto_sync_enabled=False,
+        storage_sync_max_retries=0,
+        storage_require_remote_durability=True,
+    )
+    injuries = InjuryService(duckdb_path=cfg.duckdb_path)
+    app = create_app(
+        settings=cfg,
+        storage_backend=remote,
+        simulator=MagicMock(),
+        injury_service=injuries,
+    )
+    manager = app.state.hf_sync.manager
+    assert manager.initialize_on_startup().ok
+
+    payload = {
+        "timestamp": "2026-01-15T18:45:00Z",
+        "injuries": [
+            {
+                "team": {"abbreviation": "GS"},
+                "injuries": [
+                    {
+                        "athlete": {"displayName": "Test Injury Player", "id": "espn-555"},
+                        "status": "Out",
+                        "shortComment": "Ankle",
+                        "date": "2026-01-15T18:30:00Z",
+                    }
+                ],
+            }
+        ],
+    }
+
+    with patch.object(injuries, "_fetch_raw_json", return_value=payload):
+        # 1. Simulate crash/interruption during publish_injury_availability -> no invented timestamp
+        with patch(
+            "nba_stats.api.injuries.publish_injury_availability",
+            side_effect=RuntimeError("interrupted after commit"),
+        ):
+            injuries.get_injuries(force_refresh=True)
+
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            orphan_cap = con.execute("SELECT capture_id FROM injury_captures").fetchone()[0]
+            assert con.execute("SELECT count(*) FROM injury_capture_availability").fetchone() == (0,)
+            assert (
+                latest_injury_observation(
+                    con, provider_player_id="espn-555", cutoff=datetime.now(UTC)
+                )
+                is None
+            )
+        assert manager.has_pending_changes
+
+        # 2. Second fetch commits with availability, then remote push fails transiently
+        injuries.get_injuries(force_refresh=True)
+        remote.fail_commit_queue = [StorageTransientError("remote offline")]
+        failed_sync = manager.sync_to_remote("injury sync attempt")
+        assert failed_sync.durable is False
+
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            assert con.execute("SELECT count(*) FROM injury_captures").fetchone() == (2,)
+            assert con.execute("SELECT count(*) FROM injury_capture_availability").fetchone() == (1,)
+            confirmed = con.execute(
+                "SELECT capture_id, available_at FROM injury_capture_availability"
+            ).fetchone()
+            assert confirmed is not None
+            confirmed_id, confirmed_avail = confirmed
+
+    # 3. Simulated restart with local file present and AUTO_SYNC_ENABLED=false, zero new picks
+    remote.fail_commit_queue = []
+    restarted_injuries = MagicMock()
+    restarted_injuries.cache_info.return_value = {"fingerprint": "noop"}
+    restarted_injuries.get_injuries.return_value = {"by_name": {}, "fingerprint": "noop"}
+    restarted_app = create_app(
+        settings=cfg,
+        storage_backend=remote,
+        simulator=MagicMock(),
+        injury_service=restarted_injuries,
+    )
+    restarted_mgr = restarted_app.state.hf_sync.manager
+    assert restarted_mgr.initialize_on_startup().ok
+    assert restarted_mgr.has_pending_changes
+
+    # Recovery MUST NOT invent available_at for the orphaned capture
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM injury_captures").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM injury_observations").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM injury_capture_availability").fetchone() == (1,)
+        assert (
+            con.execute(
+                "SELECT count(*) FROM injury_capture_availability WHERE capture_id = ?",
+                [orphan_cap],
+            ).fetchone()
+            == (0,)
+        )
+
+    # Publish via existing sync endpoint without any new picks
+    client = TestClient(restarted_app)
+    with patch(
+        "nba_stats.api.app.sync_finished_games_from_cdn",
+        return_value={"games_ingested": 0, "player_logs_ingested": 0},
+    ):
+        resp = client.post(retry_path, headers={"X-Cron-Token": TEST_CRON_TOKEN})
+    assert resp.status_code == 200
+    assert not restarted_mgr.has_pending_changes
+
+    # Fresh reader booting from remote receives both captures and exact original availability marker
+    reader_cfg = _make_settings(
+        tmp_path / "reader",
+        hf_dataset_repo="test/injury-history",
+        auto_sync_enabled=False,
+    )
+    reader_mgr = StorageManager(reader_cfg, backend=remote, sleep_fn=lambda _: None)
+    assert reader_mgr.initialize_on_startup().ok
+    with duckdb.connect(str(reader_cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM injury_captures").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM injury_observations").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM injury_capture_availability").fetchone() == (1,)
+        restored = con.execute(
+            "SELECT capture_id, available_at FROM injury_capture_availability"
+        ).fetchone()
+        assert restored == (confirmed_id, confirmed_avail)
+        obs = latest_injury_observation(
+            con, provider_player_id="espn-555", cutoff=datetime.now(UTC)
+        )
+        assert obs is not None
+        assert obs["capture_id"] == confirmed_id
+        assert obs["status"] == "OUT"
+
+
+def test_injury_history_truncation_blocked(tmp_path: Path) -> None:
+    """StorageManager blocks upload if append-only injury history shrinks below remote baseline."""
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    svc = InjuryService(duckdb_path=seed)
+    payload = {
+        "injuries": [
+            {
+                "team": {"abbreviation": "BOS"},
+                "injuries": [
+                    {
+                        "athlete": {"displayName": "Baseline Player", "id": "espn-777"},
+                        "status": "Out",
+                    }
+                ],
+            }
+        ]
+    }
+    with patch.object(svc, "_fetch_raw_json", return_value=payload):
+        svc.get_injuries(force_refresh=True)
+
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed, include_manifest=True)
+
+    cfg = _make_settings(tmp_path / "trunc_test", storage_sync_max_retries=0)
+    mgr = StorageManager(cfg, backend=remote, sleep_fn=lambda _: None)
+    assert mgr.initialize_on_startup().ok
+
+    # Maliciously/accidentally truncate injury_observations locally
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        con.execute("DELETE FROM injury_observations")
+        con.execute("FORCE CHECKPOINT")
+
+    mgr.mark_dirty("test_truncation", critical=True)
+    res = mgr.sync_to_remote("should block truncation")
+    assert res.durable is False
+    assert res.state == PersistenceState.RECOVERY_REQUIRED
+    assert "truncamiento" in (res.error or "").lower()

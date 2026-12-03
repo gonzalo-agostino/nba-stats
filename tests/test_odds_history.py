@@ -292,8 +292,10 @@ def test_interrupted_request_batch_does_not_commit_earlier_responses(tmp_path: P
 
 
 def test_migration_preserves_previous_data():
+    pre_003 = tuple(m for m in migrations.MIGRATIONS if m[0] < "003_odds_observations")
+    up_to_003 = tuple(m for m in migrations.MIGRATIONS if m[0] <= "003_odds_observations")
     with duckdb.connect() as con:
-        with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:-1]):
+        with patch.object(migrations, "MIGRATIONS", pre_003):
             init_schema(con)
         con.execute("""
             INSERT INTO prop_lines VALUES
@@ -310,8 +312,9 @@ def test_migration_preserves_previous_data():
         """)
         tables = ("tracked_picks", "prop_lines", "schema_migrations")
         before = {table: con.execute(f"SELECT * FROM {table}").fetchall() for table in tables}
-        assert migrations.run_migrations(con) == ["003_odds_observations"]
-        assert migrations.run_migrations(con) == []
+        with patch.object(migrations, "MIGRATIONS", up_to_003):
+            assert migrations.run_migrations(con) == ["003_odds_observations"]
+            assert migrations.run_migrations(con) == []
         for table in tables:
             where = (
                 "WHERE version <> '003_odds_observations'" if table == "schema_migrations" else ""

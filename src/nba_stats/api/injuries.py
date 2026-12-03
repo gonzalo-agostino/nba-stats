@@ -6,68 +6,34 @@ import hashlib
 import logging
 import threading
 import time
-import unicodedata
+import uuid
+from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
+import duckdb
 import requests
 
 from nba_stats.api.cache_control import SingleFlightGroup, get_usage_telemetry
+from nba_stats.data.injury_history import (
+    ESPN_TO_NBA_ABBR,
+    append_injury_capture,
+    build_error_capture,
+    classify_injury_status,
+    normalize_name,
+    parse_injury_capture,
+    publish_injury_availability,
+    resolve_injury_players,
+)
+from nba_stats.data.schema import init_schema
+from nba_stats.data.storage import STORAGE_WRITE_LOCK, sanitize_error_message
 
 logger = logging.getLogger(__name__)
 
 ESPN_INJURIES_URL = "https://site.api.espn.com/apis/site/v2/sports/basketball/nba/injuries"
 CACHE_TTL_SECONDS = 10 * 60
 ERROR_BACKOFF_SECONDS = 60
-
-# Map ESPN team abbreviations to NBA stats standard abbreviations where they differ
-ESPN_TO_NBA_ABBR: dict[str, str] = {
-    "GS": "GSW",
-    "NO": "NOP",
-    "NY": "NYK",
-    "SA": "SAS",
-    "UTAH": "UTA",
-    "WSH": "WAS",
-}
-
-
-_NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
-_FIRST_NAME_ALIASES: dict[str, str] = {
-    "nic": "nicolas",
-    "herb": "herbert",
-    "cam": "cameron",
-    "alex": "alexander",
-    "moe": "moritz",
-    "gg": "gregory",
-    "nahshon": "bones",
-    "svi": "sviatoslav",
-}
-
-
-def normalize_name(name: str) -> str:
-    """Normalize player names across ESPN and NBA Stats (accents, punctuation, suffixes, aliases)."""
-    nfkd = unicodedata.normalize("NFKD", name)
-    cleaned = "".join(ch for ch in nfkd if not unicodedata.combining(ch))
-    cleaned = cleaned.lower().replace(".", "").replace("'", "").replace("’", "").replace("-", " ")
-    tokens = [t for t in cleaned.split() if t]
-    while len(tokens) > 2 and tokens[-1] in _NAME_SUFFIXES:
-        tokens.pop()
-    if tokens and tokens[0] in _FIRST_NAME_ALIASES:
-        tokens[0] = _FIRST_NAME_ALIASES[tokens[0]]
-    return " ".join(tokens)
-
-
-def classify_injury_status(raw_status: str) -> str | None:
-    """Normalize ESPN injury status into 'OUT', 'DTD', or None."""
-    s = raw_status.strip().lower()
-    if not s:
-        return None
-    if any(k in s for k in ("out", "suspended", "suspension", "doubtful")):
-        return "OUT"
-    if any(k in s for k in ("day-to-day", "questionable", "probable", "gtd")):
-        return "DTD"
-    return None
-
 
 def compute_injuries_fingerprint(by_name: dict[str, dict[str, str]]) -> str:
     """Deterministic fingerprint of current OUT/DTD statuses for cache invalidation."""
@@ -91,14 +57,66 @@ class InjuryService:
         self,
         ttl_seconds: int = CACHE_TTL_SECONDS,
         error_backoff_seconds: int = ERROR_BACKOFF_SECONDS,
+        duckdb_path: Path | None = None,
+        history_storage_repo: str | None = None,
+        on_history_commit: Callable[[], None] | None = None,
     ) -> None:
         self.ttl_seconds = max(30, int(ttl_seconds))
         self.error_backoff_seconds = max(5, int(error_backoff_seconds))
+        self.duckdb_path = Path(duckdb_path) if duckdb_path is not None else None
+        self.history_storage_repo = history_storage_repo
+        self.on_history_commit = on_history_commit
         self._lock = threading.RLock()
+        self._schema_lock = threading.Lock()
+        self._schema_ready = False
         self._single_flight = SingleFlightGroup(wait_timeout_seconds=20.0)
         self._cache_ts: float = 0.0
         self._cache_payload: dict[str, Any] | None = None
         self._next_retry_at: float = 0.0
+
+    def _persist_history_capture(
+        self,
+        capture: dict[str, Any],
+        observations: list[dict[str, Any]],
+    ) -> None:
+        """Persist an injury capture append-only without breaking live serving or creating empty remote DBs."""
+        if self.duckdb_path is None:
+            return
+        if self.history_storage_repo is not None and not self.duckdb_path.exists():
+            return
+        try:
+            with STORAGE_WRITE_LOCK:
+                self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+                with duckdb.connect(str(self.duckdb_path)) as con:
+                    with self._schema_lock:
+                        if not self._schema_ready:
+                            init_schema(con)
+                            self._schema_ready = True
+                    con.begin()
+                    try:
+                        if observations:
+                            resolve_injury_players(con, observations)
+                        inserted = append_injury_capture(con, capture, observations)
+                        con.commit()
+                    except Exception:
+                        con.rollback()
+                        raise
+                    if inserted:
+                        try:
+                            publish_injury_availability(
+                                con,
+                                datetime.now(UTC),
+                                capture_ids=[str(capture["capture_id"])],
+                            )
+                        finally:
+                            if self.on_history_commit is not None:
+                                self.on_history_commit()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to persist injury history capture %s: %s",
+                capture.get("capture_id"),
+                sanitize_error_message(exc),
+            )
 
     def _fetch_raw_json(self) -> dict[str, Any]:
         resp = requests.get(ESPN_INJURIES_URL, timeout=8)
@@ -149,11 +167,25 @@ class InjuryService:
 
         def _refresh() -> dict[str, Any]:
             t0 = time.perf_counter()
-            updated_at = datetime.now(UTC).isoformat()
+            observed_at = datetime.now(UTC)
+            updated_at = observed_at.isoformat()
+            capture_id = str(uuid.uuid4())
+            history_capture: dict[str, Any] | None = None
+            history_observations: list[dict[str, Any]] = []
             try:
                 raw = self._fetch_raw_json()
+                observed_at = datetime.now(UTC)
+                updated_at = observed_at.isoformat()
                 latency_ms = (time.perf_counter() - t0) * 1000.0
                 telemetry.record_request("espn_injuries", latency_ms=latency_ms, ok=True)
+
+                if self.duckdb_path is not None:
+                    history_capture, history_observations = parse_injury_capture(
+                        raw,
+                        capture_id=capture_id,
+                        observed_at=observed_at,
+                        storage_repo=self.history_storage_repo,
+                    )
 
                 by_name: dict[str, dict[str, str]] = {}
                 by_team: dict[str, list[dict[str, str]]] = {}
@@ -161,13 +193,24 @@ class InjuryService:
                 total_dtd = 0
 
                 for team_block in raw.get("injuries") or []:
+                    if not isinstance(team_block, dict):
+                        continue
                     team_info = team_block.get("team") or {}
+                    if not isinstance(team_info, dict):
+                        team_info = {}
                     raw_abbr = str(team_info.get("abbreviation") or "").upper()
                     nba_abbr = ESPN_TO_NBA_ABBR.get(raw_abbr, raw_abbr)
                     entries: list[dict[str, str]] = []
 
-                    for item in team_block.get("injuries") or []:
+                    team_items = team_block.get("injuries") or []
+                    if not isinstance(team_items, list):
+                        continue
+                    for item in team_items:
+                        if not isinstance(item, dict):
+                            continue
                         athlete = item.get("athlete") or {}
+                        if not isinstance(athlete, dict):
+                            athlete = {}
                         full_name = str(athlete.get("displayName") or "").strip()
                         raw_status = str(item.get("status") or "").strip()
                         status = classify_injury_status(raw_status)
@@ -208,6 +251,8 @@ class InjuryService:
                     self._cache_payload = payload
                     self._cache_ts = time.monotonic()
                     self._next_retry_at = 0.0
+                if history_capture is not None:
+                    self._persist_history_capture(history_capture, history_observations)
                 return payload
             except Exception as exc:  # noqa: BLE001
                 latency_ms = (time.perf_counter() - t0) * 1000.0
@@ -220,6 +265,15 @@ class InjuryService:
                     error=str(exc),
                 )
                 logger.warning("Failed to fetch ESPN injuries feed: %s", exc)
+                if self.duckdb_path is not None:
+                    err_capture = build_error_capture(
+                        capture_id=capture_id,
+                        observed_at=datetime.now(UTC),
+                        storage_repo=self.history_storage_repo,
+                        timed_out=is_timeout,
+                        error_message=sanitize_error_message(exc),
+                    )
+                    self._persist_history_capture(err_capture, [])
                 err_now = time.monotonic()
                 with self._lock:
                     self._next_retry_at = err_now + self.error_backoff_seconds

@@ -165,6 +165,7 @@ def create_app(
         or InjuryService(
             ttl_seconds=cfg.injuries_cache_ttl_seconds,
             error_backoff_seconds=cfg.injuries_error_backoff_seconds,
+            duckdb_path=cfg.duckdb_path,
         ),
         "odds_service": odds_service
         or OddsService(
@@ -180,6 +181,9 @@ def create_app(
         ),
         "parlay_service": ParlayService(duckdb_path=cfg.duckdb_path),
     }
+    if isinstance(state["injury_service"], InjuryService):
+        state["injury_service"].history_storage_repo = hf_sync.manager.repo_id if hf_sync.enabled else None
+        state["injury_service"].on_history_commit = lambda: hf_sync.mark_dirty("injury_observations")
     if isinstance(state["odds_service"], OddsService):
         state["odds_service"].history_storage_repo = hf_sync.manager.repo_id if hf_sync.enabled else None
         state["odds_service"].on_history_commit = lambda: hf_sync.mark_dirty("odds_observations")
