@@ -180,6 +180,9 @@ def create_app(
         ),
         "parlay_service": ParlayService(duckdb_path=cfg.duckdb_path),
     }
+    if isinstance(state["odds_service"], OddsService):
+        state["odds_service"].history_storage_repo = hf_sync.manager.repo_id if hf_sync.enabled else None
+        state["odds_service"].on_history_commit = lambda: hf_sync.mark_dirty("odds_observations")
 
     _init_lock = threading.Lock()
 
@@ -363,12 +366,12 @@ def create_app(
                                 )
                                 if int(snap.get("picks_registered", 0)) > 0:
                                     hf_sync.mark_dirty("auto_scheduler_snapshot", critical=True)
-                                    hf_sync.push_db(f"Auto-snapshot ({today})")
 
                     await asyncio.to_thread(_run_snapshot_job)
                     last_snapshot_day = today
 
                 # 3. Late-night auto-sync & grade (after 23:00 ET) for finished early games
+                publication_attempted = False
                 if now_et.hour >= 23 and last_night_sync_day != today and (
                     _has_ungraded_recent_picks() or (hf_sync.enabled and hf_sync.manager.has_pending_changes)
                 ):
@@ -386,6 +389,9 @@ def create_app(
                     late_result = await asyncio.to_thread(_run_late_job, today)
                     if not hf_sync.enabled or not late_result["publication_attempted"] or late_result["published"]:
                         last_night_sync_day = today
+                    publication_attempted = late_result["publication_attempted"]
+                if not publication_attempted and hf_sync.enabled and hf_sync.manager.has_pending_changes:
+                    await asyncio.to_thread(hf_sync.push_db, f"Publish pending changes ({today})")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Auto-scheduler tick error: %s", exc)
 
@@ -828,7 +834,7 @@ def create_app(
                 ) from exc
 
             op_gen: int | None = None
-            if result.get("picks_registered", 0) > 0 or not result.get("lines_from_cache", True):
+            if result.get("picks_registered", 0) > 0:
                 op_gen = hf_sync.mark_dirty("props_snapshot", critical=True)
             persistence = _confirm_durable_sync(
                 commit_message=f"API snapshot ({result.get('game_date')})",

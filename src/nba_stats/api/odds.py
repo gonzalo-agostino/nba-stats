@@ -7,6 +7,7 @@ import inspect
 import logging
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -51,6 +52,11 @@ from nba_stats.api.paper_trading import (
     utc_now_naive,
 )
 from nba_stats.api.slate import SlateService
+from nba_stats.data.odds_history import (
+    append_observations,
+    parse_observations,
+    publish_availability,
+)
 from nba_stats.data.schema import init_schema
 from nba_stats.data.storage import (
     IdempotencyContext,
@@ -169,6 +175,8 @@ class OddsService:
         self._thread_local = threading.local()
         self._schema_lock = threading.Lock()
         self._schema_ready = False
+        self.history_storage_repo: str | None = None
+        self.on_history_commit: Callable[[], None] | None = None
 
     def _sanitize_error(self, exc: BaseException) -> str:
         return sanitize_secret_text(str(exc), self.api_key)
@@ -720,6 +728,7 @@ class OddsService:
 
             telemetry.record_cache_miss("the_odds_api")
             candidate_rows: list[tuple[Any, ...]] = []
+            observations: list[dict[str, Any]] = []
             events_expected = len(event_requests)
             events_fetched = 0
             events_failed = 0
@@ -750,6 +759,8 @@ class OddsService:
                 quota_request = self.budget.begin_request()
                 try:
                     odds_payload = self._fetch_event_props(event_id, markets=fetch_markets)
+                    received_at = utc_now()
+                    capture_id = str(uuid.uuid4())
                     events_fetched += 1
                 except requests.HTTPError as exc:
                     events_failed += 1
@@ -786,6 +797,13 @@ class OddsService:
                 if not isinstance(bookmakers, list):
                     events_failed += 1
                     continue
+                observations.extend(parse_observations(
+                    odds_payload,
+                    capture_id=capture_id,
+                    event_id=event_id,
+                    observed_at=received_at,
+                    storage_repo=self.history_storage_repo,
+                ))
                 observed_at = utc_now_naive()
 
                 bookmakers_sorted = sorted(
@@ -885,8 +903,9 @@ class OddsService:
 
             # Merge candidate rows against existing DuckDB rows preserving valid quotes & observation times
             rows_to_upsert: list[tuple[Any, ...]] = []
-            if candidate_rows:
+            if candidate_rows or observations:
                 with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+                    con.begin()
                     existing_rows = con.execute(
                         """
                         SELECT event_id, bookmaker, player_name_norm, stat, line, over_odds, under_odds, fetched_at
@@ -980,6 +999,20 @@ class OddsService:
                             rows_to_upsert,
                         )
 
+                    if observations:
+                        self._resolve_observation_players(con, observations)
+                    committed_captures = append_observations(con, observations)
+                    con.commit()
+                    if committed_captures:
+                        try:
+                            publish_availability(
+                                con, utc_now(), capture_ids=sorted(committed_captures),
+                            )
+                        finally:
+                            # Raw observations still need publication if the availability write failed.
+                            if self.on_history_commit is not None:
+                                self.on_history_commit()
+
             is_partial = bool(
                 events_failed > 0
                 or budget_blocked
@@ -1015,6 +1048,29 @@ class OddsService:
             on_dedup=lambda: telemetry.record_deduplicated("the_odds_api"),
         )
         return result
+
+    @staticmethod
+    def _resolve_observation_players(
+        con: duckdb.DuckDBPyConnection, observations: list[dict[str, Any]],
+    ) -> None:
+        players_by_name: dict[str, list[tuple[int, str]]] = {}
+        for player_id, name in con.execute("SELECT player_id, full_name FROM players").fetchall():
+            players_by_name.setdefault(normalize_name(name), []).append((player_id, name))
+        for quote in observations:
+            name = quote["player_name"]
+            normalized = normalize_name(name) if name else None
+            matches = players_by_name.get(normalized, []) if normalized else []
+            quote["player_name_norm"] = normalized
+            quote["nba_player_id"] = None
+            if len(matches) == 1 and name.casefold() == matches[0][1].strip().casefold():
+                quote["nba_player_id"] = matches[0][0]
+                quote["identity_status"] = "matched_catalog_name"
+            elif len(matches) > 1:
+                quote["identity_status"] = "ambiguous_name"
+            elif quote["provider_player_id"] is not None:
+                quote["identity_status"] = "provider_id_only"
+            else:
+                quote["identity_status"] = "name_only"
 
     def get_lines_for_date(self, target_date: date) -> list[dict[str, Any]]:
         """Return latest deduplicated cached prop lines per (player, stat) for a given date."""

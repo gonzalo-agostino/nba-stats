@@ -40,6 +40,7 @@ import duckdb
 
 from nba_stats.config import Settings
 from nba_stats.data.migrations import MIGRATIONS, run_migrations
+from nba_stats.data.odds_history import recover_observations
 from nba_stats.data.schema import init_schema
 
 logger = logging.getLogger(__name__)
@@ -57,6 +58,8 @@ CRITICAL_TABLES: tuple[str, ...] = (
     "tracked_parlays",
     "grading_audit_log",
     "schema_migrations",
+    "odds_observations",
+    "odds_capture_availability",
 )
 ALL_COUNTED_TABLES: tuple[str, ...] = (
     "tracked_picks",
@@ -67,6 +70,8 @@ ALL_COUNTED_TABLES: tuple[str, ...] = (
     "player_game_logs",
     "prop_lines",
     "game_odds",
+    "odds_observations",
+    "odds_capture_availability",
 )
 REQUIRED_CORE_TABLES: frozenset[str] = frozenset(
     {
@@ -1078,29 +1083,36 @@ class StorageManager:
                         f"Validación de integridad falló al restaurar nba.duckdb: {sanitize_error_message(exc)}"
                     )
 
-                # Atomic swap into live duckdb_path under STORAGE_WRITE_LOCK
+                # Prepare the replacement before discarding the live DB or its WAL.
                 with STORAGE_WRITE_LOCK:
                     db_path.parent.mkdir(parents=True, exist_ok=True)
-                    wal_path = Path(f"{db_path}.wal")
-                    if wal_path.exists():
-                        wal_path.unlink()
-                    # Copy to same filesystem first so os.replace is atomic (use copyfile + writable mode)
                     staging_live = db_path.parent / f".nba.duckdb.staging.{uuid.uuid4().hex[:8]}"
-                    shutil.copyfile(staged_db, staging_live)
-                    os.chmod(staging_live, 0o644)
-                    os.replace(staging_live, db_path)
-
-                    # Run idempotent schema + migrations on restored DB
-                    with duckdb.connect(str(db_path)) as con:
-                        init_schema(con)
-                        # init_schema already ran migrations; detect if schema changed compared to pre-migration
-                        post_migrations = [
-                            str(r[0])
-                            for r in con.execute(
-                                "SELECT version FROM schema_migrations ORDER BY version ASC"
-                            ).fetchall()
-                        ]
-                        con.execute("FORCE CHECKPOINT")
+                    recovered_quotes = 0
+                    try:
+                        shutil.copyfile(staged_db, staging_live)
+                        os.chmod(staging_live, 0o644)
+                        if db_path.exists():
+                            with duckdb.connect(str(db_path)) as local:
+                                local.execute("FORCE CHECKPOINT")
+                        with duckdb.connect(str(staging_live)) as con:
+                            init_schema(con)
+                            if db_path.exists() and self.repo_id:
+                                recovered_quotes = recover_observations(con, db_path, self.repo_id)
+                            post_migrations = [
+                                str(r[0])
+                                for r in con.execute(
+                                    "SELECT version FROM schema_migrations ORDER BY version ASC"
+                                ).fetchall()
+                            ]
+                            con.execute("FORCE CHECKPOINT")
+                        os.replace(staging_live, db_path)
+                    except (duckdb.Error, OSError) as exc:
+                        return self._enter_recovery_required(
+                            f"No se pudo preparar la restauración: {sanitize_error_message(exc)}"
+                        )
+                    finally:
+                        staging_live.unlink(missing_ok=True)
+                        Path(f"{staging_live}.wal").unlink(missing_ok=True)
 
                 # Pull models best-effort (non-fatal)
                 self._backend.pull_models(self.settings.project_root)
@@ -1117,17 +1129,16 @@ class StorageManager:
                     )
                 )
 
-                post_schema_ver, _, post_counts = inspect_duckdb_file(
+                post_schema_ver, _, _ = inspect_duckdb_file(
                     db_path, require_core_tables=True
                 )
-                post_sha = compute_file_sha256(db_path)
 
                 with self._state_lock:
                     self._recovery_status = "OK"
                     self._remote_commit_sha = repo_state.commit_sha
                     self._manifest_present = manifest is not None
                     self._schema_version = post_schema_ver
-                    self._baseline_counts = post_counts
+                    self._baseline_counts = counts
                     self._last_snapshot_size_bytes = db_path.stat().st_size
                     self._last_snapshot_sha256 = actual_sha
                     self._writes_enabled = bool(self.settings.storage_write_enabled)
@@ -1135,7 +1146,7 @@ class StorageManager:
                     self._last_error = None
                     self._conflict_detected = False
 
-                    if newly_applied or (post_sha != actual_sha and newly_applied):
+                    if newly_applied or recovered_quotes:
                         self._pending_migrations = list(newly_applied)
                         self._local_generation += 1
                         self._pending_critical_writes = True
@@ -1365,10 +1376,14 @@ class StorageManager:
                         and snap.record_counts.get("games", 0) == 0
                     )
                     or audit_truncated
+                    or snap.record_counts.get("odds_observations", 0)
+                    < baseline_counts.get("odds_observations", 0)
+                    or snap.record_counts.get("odds_capture_availability", 0)
+                    < baseline_counts.get("odds_capture_availability", 0)
                 ):
                     err_msg = (
                         "Se bloqueó la subida porque el snapshot local aparece vacío o con "
-                        "truncamiento de grading_audit_log respecto al baseline remoto confirmado."
+                        "truncamiento de grading_audit_log o de odds_observations respecto al baseline remoto."
                     )
                     logger.error(err_msg)
                     with self._state_lock:
