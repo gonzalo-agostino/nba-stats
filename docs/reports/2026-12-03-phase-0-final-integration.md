@@ -25,3 +25,11 @@ Artefactos: workflow release retiene OCI, checksum de tar, build.json con digest
 Veredicto actual: NO-GO aprobaci?n t?cnica y NO-GO producci?n. Pendientes: suite/pisos finales y CI del HEAD, OCI final recuperable, benchmark representativo con RSS/locks/publicaci?n, fixture integral completo, rollback entre binarios y PWA f?sica. QG-01 y F-STORE-007 integrados; OPS-01, DEPLOY-01 y DEPLOY-02 no cerrados operativamente. No comienza Fase 1. Se preservan hallazgos hist?ricos y las 25 implementaciones.
 
 Codificaci?n: algunos informes originales contienen signos ? donde se perdi? el car?cter; comprobado con lectura UTF-8. No se reconstruyen palabras autom?ticamente sin fuente fiable. La visualizaci?n mojibake de PowerShell sin UTF-8 es un problema distinto.
+
+## Evidencia de publicaci?n inicial
+
+C?digo ensayado localmente: `22414a63e2cb55525c830df7a438652a8449432c` (cambios funcionales equivalentes a la suite local). [Draft PR #8](https://github.com/gonzalo-agostino/nba-stats/pull/8). Push correcto. API del conector rechaz? creaci?n 403; autenticaci?n Git local permiti? crear el borrador. [CI inicial](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47154114788) y [OCI inicial](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47154114925), en curso al registrar. Un commit documental posterior cambia HEAD y exige ambos workflows nuevamente.
+
+Benchmark 1.000.000 filas audit completado: baseline 94,307 s, segunda captura/comparaci?n 93,300 s, total 187,607 s; CPU 184,813 s; pico Python 847.677.140 bytes; DuckDB 44.314.624 bytes; copia 0,014 s. No equivale a publicaci?n completa ni mezcla representativa. RSS no medido; muestra puntual concurrente del proceso alcanz? aproximadamente 2 GB de working set (no es RSS m?ximo instrumentado). No hay recursos Cloud Run verificados para comparaci?n. No se declara aceptable para producci?n.
+
+Nuevo m?dulo preservation: cobertura local 93,08% l?neas / 85,94% ramas; pisos agregados 93/85 sin reducir existentes.

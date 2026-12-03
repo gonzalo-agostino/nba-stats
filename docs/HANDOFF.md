@@ -78,3 +78,5 @@ Publicaci?n comprobada: c?digo en `1701d33614d668c983c7f732de956328988f763b`, ra
 ## Integraci?n final Fase 0 (2026-12-03)
 
 Rama `release/phase-0-final`: merges storage ? quality gates ? release, sin conflictos. Estado: integrada en rama, validaci?n conjunta en curso; NO-GO t?cnico/producci?n por evidencias pendientes. QG-01/F-STORE-007 preservados; OPS-01/DEPLOY-01/DEPLOY-02 requieren cierre. Ver [informe de integraci?n](reports/2026-12-03-phase-0-final-integration.md) para resultados, l?mites, recuperaci?n y protocolo manual. No implica merge, despliegue ni cierre operativo.
+
+Draft PR final: https://github.com/gonzalo-agostino/nba-stats/pull/8 . C?digo inicial validado `22414a63e2cb55525c830df7a438652a8449432c`; HEAD documental posterior requiere repetici?n CI/OCI autom?tica. Benchmark audit 1M: 187,607 s, pico Python 847,7 MB; sin aprobaci?n de presupuesto operativo.
