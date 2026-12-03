@@ -30,7 +30,10 @@ dependencies = [
 
 [dependency-groups]
 dev = [
+    "pip-audit>=2.10.1",
+    "playwright>=1.65.3",
     "pytest>=8.3.0",
+    "pytest-cov>=7.1.0",
     "ruff>=0.7.0",
 ]
 
@@ -47,7 +50,33 @@ packages = ["src/nba_stats"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["src", "."]
+addopts = "--strict-markers"
+markers = [
+    "unit: isolated deterministic tests",
+    "integration: multiple components",
+    "security: security and network policy",
+    "contract: API compatibility",
+    "persistence: synthetic database persistence",
+    "ml: model and temporal feature tests",
+    "e2e: browser end-to-end (separate Chromium runner)",
+]
 
 [tool.ruff]
 line-length = 100
 target-version = "py312"
+
+[tool.coverage.run]
+branch = true
+source = ["nba_stats"]
+
+[tool.coverage.report]
+show_missing = true
+
+[tool.coverage.xml]
+output = "reports/coverage.xml"
+
+[tool.coverage.json]
+output = "reports/coverage.json"
+
+[tool.coverage.html]
+directory = "reports/htmlcov"

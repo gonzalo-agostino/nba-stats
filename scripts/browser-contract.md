@@ -24,3 +24,14 @@ Abrí `http://127.0.0.1:4191/` en un perfil privado o nuevo. Esperá **8/8 passe
 El script toma la versión anterior del commit indicado y la nueva del checkout actual. Extrae el código a un directorio temporal y usa un tablero sintético y un Copilot simulado. Los backends escuchan en loopback, bloquean conexiones externas y arrancan con el ciclo de inicialización desactivado.
 
 La matriz cubre el cliente HTTP, el manejo de errores anterior y el preflight entre orígenes. El ciclo del service worker y el renderizado de los componentes quedan fuera de este script.
+
+## Automatizaci�n Etapa E
+
+Despu�s de instalar dependencias y ejecutar `npm --prefix frontend run build`:
+
+```sh
+uv run --no-sync playwright install chromium
+uv run --no-sync python scripts/run_browser_contract.py
+```
+
+El runner sale con error si la matriz no pasa 8/8. Tambi�n prueba el modal real ante 422, reintentos y ciclo SW/actualizaci�n en un harness sint�tico. Reportes en `reports/`. El servidor manual ahora expone la matriz en `/matrix.html` y el harness en `/`. Instalaci�n PWA en dispositivos sigue pendiente; ver informe de Etapa E.
