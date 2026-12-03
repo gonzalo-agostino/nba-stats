@@ -304,6 +304,20 @@ cd frontend && npm run build
 
 ---
 
+## Documentación Técnica y Continuidad
+
+La documentación viva de desarrollo, arquitectura, auditoría, despliegues y continuidad para agentes se mantiene centralizada en:
+
+- [`AGENTS.md`](AGENTS.md) — Reglas permanentes de persistencia, Definition of Done, seguridad y restricciones.
+- [`docs/ROADMAP.md`](docs/ROADMAP.md) — Estado verificado de cada fase y próximos hitos.
+- [`docs/HANDOFF.md`](docs/HANDOFF.md) — Estado actual, ramas, SHAs, PRs, CI y bloqueantes.
+- [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Arquitectura vigente (incluyendo persistencia CAS y datos Point-in-Time).
+- [`docs/DEPLOYMENT.md`](docs/DEPLOYMENT.md) — Despliegue, recuperación de artefactos y rollback.
+- [`docs/AUDIT.md`](docs/AUDIT.md) — Hallazgos confirmados, correcciones y riesgos pendientes.
+- [`docs/reports/`](docs/reports/) y [`docs/adr/`](docs/adr/) — Informes técnicos por etapa y registros de decisiones arquitectónicas.
+
+---
+
 ## Licencia
 
 Distribuido bajo la licencia **MIT**.
