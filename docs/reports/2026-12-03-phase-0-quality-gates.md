@@ -47,3 +47,9 @@ CI conserva contents:read y concurrencia; incluye instalación locked, suite/JUn
 Publicación y estado remoto se registran en el informe de entrega asociado. `gh` local sin autenticación; Git push sí disponible. Draft PR vía conector cuando sea posible. La aprobación queda pendiente de resolver QG-01, verificar CI del SHA final, ensayos manuales instalados y **repetir todos los gates después de integrar Release Engineering**. Docker/rollback corresponde al agente 3.
 
 Para el integrador, sin sobrescribir ROADMAP/AUDIT/HANDOFF: registrar 0.7 implementada/validada localmente con limitaciones, agregar QG-01 como bloqueo, enlazar este informe y el SHA/PR/CI; conservar estados pendientes de Fase 1 y cierre operativo. No marcar Fase 0 aprobada por este informe.
+
+## Registro de publicación
+
+Implementación publicada: `dac60d62fc25159161c2731bfff85fdc0bfbc5a3` en origin/feat/phase-0-quality-gates. CI de ese candidato: https://github.com/gonzalo-agostino/nba-stats/actions/runs/47145346699. Comprobado por API: auditoría Python aprobada; TypeScript y build aprobados; job frontend falla en npm audit, como exige QG-01. Backend/Chromium todavía en ejecución al registrar esta evidencia. El commit documental posterior no modifica implementación; consultar los runs por el SHA final de la rama.
+
+Apertura Draft PR intentada con conector GitHub: HTTP 403 `Resource not accessible by integration`. No es rechazo de revisión automática: faltan permisos del conector para crear PRs. `gh` tampoco está autenticado. Enlace manual preparado contra la rama base aprobada: https://github.com/gonzalo-agostino/nba-stats/compare/feat/paper-trading-temporal-integrity...feat/phase-0-quality-gates?expand=1. Título: Fase 0.7: offline quality gates, coverage and Chromium contracts. Abrir como Draft. No se solicitó ni ejecutó merge.
