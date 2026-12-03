@@ -47,6 +47,7 @@ def run_api(source: Path, port: int, manual: bool = False) -> None:
     import uvicorn
 
     from nba_stats.api import app as api
+    from nba_stats.api.odds import OddsService
     from nba_stats.api.parlay import build_parlay_recommendations
     from nba_stats.api.schemas import ParlayBuildRequest
     from nba_stats.config import Settings
@@ -55,9 +56,12 @@ def run_api(source: Path, port: int, manual: bool = False) -> None:
     fixture_date = tipoff.astimezone(ZoneInfo("America/New_York")).date().isoformat()
     slate = MagicMock()
     slate.get_today_slate.return_value = {
+        "game_date": fixture_date,
         "source": "nba_cdn_live", "stale": False, "fallback": False,
         "freshness": "fresh", "age_seconds": 0,
         "games": [{"game_id": f"fixture_{pid}", "game_state": "pre",
+                   "away_team_id": 2, "away_abbr": "BBB", "home_team_id": 1,
+                   "home_abbr": "AAA",
                    "game_status": "Scheduled", "commence_time_utc": tipoff.isoformat(),
                    "schedule_source": "nba_cdn_live"} for pid in (1, 2)],
     }
@@ -82,10 +86,32 @@ def run_api(source: Path, port: int, manual: bool = False) -> None:
         }
         for player_id in (1, 2)
     ]
+    summary = {"hits": 6, "total": 10, "pct": 60., "avg": 12., "avg_min": 32.}
+    for item in items:
+        item.update(game_date=fixture_date, pos_group="G", is_home=True,
+                    is_back_to_back=False, injury_status=None, injury_note=None,
+                    team_outs=[], opponent_outs=[], over_odds=1.9, under_odds=1.9,
+                    team_spread=None, game_total=None, blowout_risk=False,
+                    opp_def_rank=None, opp_def_rating_10=None, opp_pace_rank=None,
+                    l5=summary, l10=summary, l20=summary, home_split=summary,
+                    away_split=summary, games=[], teammates=[])
     recommendations = build_parlay_recommendations(items, ParlayBuildRequest(target_odds=3.5))
     assert recommendations["parlays"], "The synthetic board must yield a parlay"
-    odds = MagicMock()
-    odds.build_prop_board.return_value = {"game_date": fixture_date, "items": items}
+    odds = (MagicMock(wraps=OddsService(Path.cwd() / "data/warehouse/nba.duckdb", api_key=None))
+            if manual else MagicMock())
+    odds.build_prop_board.return_value = {
+        "game_date": fixture_date, "items": items, "total_props": len(items),
+        "games": slate.get_today_slate.return_value["games"], "requests_remaining": None,
+        "meta": {"cache_hit": True, "lines_freshness": "fresh", "slate_freshness": "fresh",
+                 "slate_source": "synthetic", "budget_status": "synthetic_no_provider"},
+    }
+    injuries = MagicMock()
+    injuries.get_injuries.return_value = {
+        "updated_at": datetime.now(UTC).isoformat(), "by_team": {}, "by_name": {},
+        "total_out": 0, "total_dtd": 0, "fallback": False, "stale": False,
+        "freshness": "fresh", "age_seconds": 0,
+    }
+    injuries.cache_info.return_value = {"fingerprint": "synthetic"}
     api.run_copilot_chat = MagicMock(return_value={
         "reply": "Respuesta sintética",
         "tools_used": [],
@@ -106,7 +132,10 @@ def run_api(source: Path, port: int, manual: bool = False) -> None:
         simulator=MagicMock(),
         odds_service=odds,
         slate_service=slate,
+        injury_service=injuries,
     )
+    if manual:
+        assert app.state.hf_sync.manager.initialize_on_startup().ok
     uvicorn.run(app, host="127.0.0.1", port=port, lifespan="off")
 
 

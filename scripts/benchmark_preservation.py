@@ -63,29 +63,59 @@ def run(rows, trace_allocations=True):
         root = Path(directory)
         seed = root / "seed.duckdb"
         build(seed)
-        # One complete linked history bundle per capture/run, 96-feature JSON per prediction.
-        # Equal table weights are an explicit scenario, not inferred production traffic.
-        scalable = [t for t in CRITICAL_TABLES if t not in {"schema_migrations", "prop_line_provenance"}]
-        bundles = max(1, rows // len(scalable))
+        # Capture fanout: six synthetic players, two price sides, two bindings per prediction.
+        weights = {"grading_audit_log": 2, "odds_observations": 12, "injury_captures": 1,
+                   "injury_observations": 6, "prediction_runs": 1, "prediction_snapshots": 6,
+                   "prediction_market_bindings": 12, "paper_trading_exclusions": 1,
+                   "odds_capture_availability": 1, "injury_capture_availability": 1,
+                   "prediction_run_availability": 1, "idempotency_keys": 2,
+                   "tracked_picks": 2, "tracked_parlays": 1}
+        assert set(weights) == set(CRITICAL_TABLES) - {"schema_migrations", "prop_line_provenance"}
+        bundles = max(1, rows // sum(weights.values()))
         with duckdb.connect(str(seed)) as con:
-            for table in scalable:
+            con.execute("INSERT INTO players (player_id,full_name,team_id) SELECT i, 'Synthetic Player ' || i, 1 FROM range(3,7) r(i)")
+            for table, fanout in weights.items():
                 info = con.execute(f"PRAGMA table_info('{table}')").fetchall()
                 cols = []
+                pred_ordinal = "((j-1)//2+1)" if table == "prediction_market_bindings" else "j"
+                price_ordinal = "j"
+                person = "((j-1)//2+1)" if table in {"prediction_market_bindings", "odds_observations"} else "j"
                 for _, col, dtype, _, _, pk in info:
+                    expr = f'base."{col}"'
                     if dtype == "UUID":
-                        expr = "md5('synthetic-' || i)::UUID"
+                        if col == "prediction_id":
+                            expr = f"md5('prediction-' || i || '-' || {pred_ordinal})::UUID"
+                        elif col == "binding_id":
+                            expr = "md5('binding-' || i || '-' || j)::UUID"
+                        else:
+                            expr = "md5('synthetic-' || i)::UUID"
                     elif col == "features_json":
-                        expr = "to_json(map_from_entries(list_transform(range(0,96), lambda x: struct_pack(key := 'synthetic_feature_' || x, value := ((i+x)%997)/13.0))))"
+                        expr = "to_json(map_from_entries(list_transform(range(0,96), lambda x: struct_pack(key := 'synthetic_feature_' || x, value := ((i+j+x)%997)/13.0))))"
                     elif pk and dtype == "VARCHAR":
-                        expr = f"'{table}-' || i"
-                    elif col == "entity_id":
-                        expr = "'tracked_picks-' || i"
-                    else:
-                        expr = f'base."{col}"'
+                        expr = f"'{table}-' || i || '-' || j"
+                    elif col in {"selection_ordinal", "observation_ordinal", "snapshot_ordinal", "injury_observation_ordinal"}:
+                        expr = "j"
+                    elif col == "odds_selection_ordinal":
+                        expr = price_ordinal
+                    elif col in {"side", "decimal_price"} and table in {"odds_observations", "prediction_market_bindings"}:
+                        expr = "CASE WHEN j%2=1 THEN 'OVER' ELSE 'UNDER' END" if col == "side" else "CASE WHEN j%2=1 THEN 1.91 ELSE 1.95 END"
+                    elif col in {"nba_player_id", "player_id"}:
+                        expr = person
+                    elif col in {"player_name", "player_name_norm", "provider_player_id"}:
+                        prefix = "synthetic player " if col == "player_name_norm" else "Synthetic Player "
+                        expr = f"'{prefix}' || {person}"
+                    elif col == "observation_count" and table == "injury_captures":
+                        expr = "6"
+                    elif col in {"entity_id", "selection_key"}:
+                        expr = "'tracked_picks-' || i || '-' || j"
+                    elif col == "legs_json":
+                        expr = "json_array(json_object('pick_id','tracked_picks-' || i || '-1','game_id','game-1','line',21.5,'side','OVER','odds_decimal',1.91,'status','WIN','actual_value',30.0))"
+                    elif col == "response_json":
+                        expr = "json_object('parlay_id','tracked_parlays-' || i || '-1')"
                     cols.append(expr)
                 keys = ",".join(f'"{r[1]}"' for r in info if r[5])
-                con.execute(f'INSERT INTO "{table}" SELECT {",".join(cols)} FROM (SELECT * FROM "{table}" ORDER BY {keys} LIMIT 1) base CROSS JOIN range(3, ?) r(i)', [bundles+3])
-            distribution = {t: con.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in scalable}
+                con.execute(f'INSERT INTO "{table}" SELECT {",".join(cols)} FROM (SELECT * FROM "{table}" ORDER BY {keys} LIMIT 1) base CROSS JOIN range(3, ?) r(i) CROSS JOIN range(1, {fanout+1}) f(j)', [bundles+3])
+            distribution = {t: con.execute(f'SELECT count(*) FROM "{t}"').fetchone()[0] for t in weights}
         validate_references(seed)
         remote = InMemoryFakeHFBackend()
         remote.seed_from_db_path(seed)
@@ -154,8 +184,8 @@ def run(rows, trace_allocations=True):
         def timing(fragment):
             return sum(e.inlinetime for e in prof if fragment in str(e.code))
         waits = [s["wait_s"] for s in lock.samples if s["thread"] == "concurrent-lock-probe"]
-        return {"requested_rows": rows, "actual_history_rows": sum(distribution.values()), "distribution": distribution,
-                "scenario": "equal linked table bundles; 96 varying numeric features (deterministic modulo-997 scenario); not measured production distribution",
+        return {"requested_rows": rows, "actual_history_rows": sum(distribution.values()), "distribution": distribution, "rows_per_bundle": sum(weights.values()), "weights": weights,
+                "scenario": "6 players per capture/run, 12 odds sides and bindings, 96 varying numeric features; explicit synthetic fanout, not measured production traffic",
                 "platform": platform.platform(), "python": platform.python_version(), "logical_cpus": os.cpu_count(),
                 "baseline_s": baseline_s, "candidate_capture_s": capture_s, "comparison_s": compare_s,
                 "serialization_self_s": timing("_encode") + timing("encoder.py"), "hashing_self_s": timing("openssl_sha256") + timing("hexdigest"),

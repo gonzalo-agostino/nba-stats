@@ -14,6 +14,7 @@ from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from cryptography.x509.oid import NameOID
+from playwright.sync_api import expect, sync_playwright
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from scripts.release.pwa_lab import serve
@@ -72,9 +73,42 @@ with tempfile.TemporaryDirectory() as directory:
             results.append({"frontend": frontend, "backend": backend, "session": "passed", "contract": "passed"})
         (lab / "state.json").write_text(json.dumps({"frontend": "new", "backend": "new", "save_mode": "422"}))
         assert request("/api/v1/props/parlays", {}, token)[0] == 422
+        # Exercise the actual PWA, in addition to the narrower component harness.
+        # Certificate trust on physical devices remains a manual requirement.
+        with sync_playwright() as pw:
+            browser = pw.chromium.launch(args=["--ignore-certificate-errors"])
+            page = browser.new_page(ignore_https_errors=True)
+            errors = []
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            page.goto("https://localhost:8443")
+            expect(page.locator("body")).to_contain_text("Jugador", timeout=30000)
+            page.get_by_role("button", name="Iniciar sesión", exact=True).first.click()
+            page.locator('input[type="password"]').fill("synthetic-lab-only")
+            page.get_by_role("button", name="Desbloquear", exact=True).click()
+            expect(page.get_by_role("button", name="Sesión activa", exact=True).first).to_be_visible()
+            page.reload()
+            expect(page.get_by_role("button", name="Sesión activa", exact=True).first).to_be_visible()
+            expect(page.locator("body")).to_contain_text("Jugador")
+            save_keys = []
+            page.on("request", lambda request: save_keys.append(request.headers.get("idempotency-key"))
+                    if request.method == "POST" and "/api/v1/props/parlays" in request.url else None)
+            page.get_by_role("button", name="Combinada", exact=True).first.click()
+            save = page.get_by_role("button", name="Guardar en Historial")
+            expect(save).to_be_enabled()
+            save.click()
+            expect(page.get_by_text("Synthetic lab: game started", exact=False)).to_be_visible()
+            expect(save).to_be_enabled()
+            save.click()
+            expect(save).to_be_enabled()
+            assert len(save_keys) == 2 and save_keys[0] and save_keys[0] == save_keys[1]
+            expect(page.get_by_text("Combinada guardada en tu historial", exact=False)).to_have_count(0)
+            page.wait_for_timeout(1000)
+            assert not errors, errors
+            page.screenshot(path="reports/pwa-lab-smoke-ui.png", full_page=True)
+            browser.close()
     finally:
         stop.set()
         worker.join(timeout=30)
         assert not worker.is_alive()
-Path("reports/pwa-lab-smoke.json").write_text(json.dumps({"physical_installation": "pending", "https_proxy_matrix": results, "injected_422": "passed"}, indent=2))
+Path("reports/pwa-lab-smoke.json").write_text(json.dumps({"physical_installation": "pending", "https_proxy_matrix": results, "injected_422": "passed", "full_pwa_render_login_reload": "passed", "full_pwa_422_retry_no_false_success": "passed"}, indent=2))
 print("HTTPS synthetic lab matrix passed; physical devices remain pending")

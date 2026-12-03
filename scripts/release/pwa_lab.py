@@ -67,7 +67,7 @@ def serve(lab, cert, key, bind, port, stop=None):
                 return
             connection = http.client.HTTPConnection("127.0.0.1", 4192 if state["backend"] == "old" else 4193, timeout=15)
             try:
-                connection.request(self.command, self.path, body=body, headers={k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection"}})
+                connection.request(self.command, self.path, body=body, headers={k: v for k, v in self.headers.items() if k.lower() not in {"host", "connection", "accept-encoding"}})
                 response = connection.getresponse()
                 data = response.read()
                 self.send_response(response.status)
