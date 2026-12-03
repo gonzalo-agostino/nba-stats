@@ -83,3 +83,13 @@ Nunca commitear ni publicar:
 - **Datos Point-in-Time:** Las tablas de historial (`odds_observations`, `injury_captures`, `injury_observations`) son append-only y usan tablas de disponibilidad local (`*_capture_availability`) para garantizar consultas causales (`observed_at <= available_at <= cutoff`).
 - **Tests:** Deben correr 100% offline (`APP_ENV=test`, `HF_DATASET_REPO=""`, `HF_TOKEN=""`, `THE_ODDS_API_KEY=""`).
 - **Windows PowerShell:** Si la política de ejecución bloquea scripts `.ps1`, invocar `npx.cmd` y `npm.cmd` para comandos del frontend.
+
+## 8. Preservación del roadmap maestro y del historial de decisiones
+
+- `docs/ROADMAP.md` es el plan maestro de NBA Stats (25 implementaciones principales: 0.1–0.7, 1.1–1.7, 2.1–2.5 y 3.1–3.6). Debe conservar las tareas futuras, subdivisiones, alcance técnico, prioridades, dependencias, criterios de aceptación, bloqueantes y evidencia histórica, incluso cuando todavía no exista código para ellas.
+- GitHub es la fuente de verdad del código, ramas, commits y CI; las decisiones aprobadas y los informes históricos también son fuentes del **plan**. No eliminar una tarea planificada por no poder encontrar un commit que la implemente. Etiquetarla como planificada, pendiente o propuesta; no inventar resultados.
+- Actualizar estados y evidencias sin resumir destructivamente, eliminar, renumerar, reemplazar o ampliar el alcance aprobado sin autorización. Si se difiere, descarta o sustituye una tarea, registrar la decisión, motivo y aprobación; conservar trazabilidad.
+- Diferenciar planificada, en implementación, implementada, validada localmente, CI aprobada, integrada en rama, integrada en main, desplegada y cerrada operativamente. No inferir despliegue de un merge, ni cierre estadístico de una contención, ni pruebas propias de un informe de agente.
+- `docs/HANDOFF.md` mantiene el estado de trabajo actual; no reemplaza al roadmap. `docs/AUDIT.md` conserva todos los identificadores históricos (ML-*, STAT-*, DATA-*, PT-*, OPS-*, CACHE-*, FRONT-*, AI-*, TEST-*, PIT-*, STORE-*, PARLAY-*, DEPLOY-*, AUD-* y RISK-*) y sus relaciones con las fases. Reconciliar IDs equivalentes, no perderlos ni convertir hipótesis en defectos confirmados.
+- Antes del commit documental, verificar que los 25 IDs principales sigan presentes y que los requisitos previos y futuros relevantes no hayan desaparecido. Conservar las fuentes, enlaces por SHA, limitaciones y la próxima tarea autorizada. Para actualizar una rama que avanzó, reconciliar su documentación; no sobrescribir trabajo de otros agentes.
+- El roadmap no autoriza por sí mismo nuevas implementaciones, despliegues, uso de datos reales o APIs pagas. Respetar aprobación por etapa y las restricciones operativas anteriores.
