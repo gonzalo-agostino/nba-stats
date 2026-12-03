@@ -938,7 +938,10 @@ def test_23_24_25_api_chat_auth_cron_rejection_and_explain_alignment(tmp_path: P
     # Login as owner
     login = client.post("/api/v1/auth/login", json={"password": "owner-pass-test"})
     assert login.status_code == 200
-    user_headers = {"Authorization": f"Bearer {login.json()['access_token']}"}
+    user_headers = {
+        "Authorization": f"Bearer {login.json()['access_token']}",
+        "X-NBA-Client-Contract": "2",
+    }
 
     # Invalid active_date rejected by schema validation (422)
     r_bad_date = client.post(

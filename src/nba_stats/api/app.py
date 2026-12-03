@@ -23,6 +23,7 @@ from nba_stats.agent.chat import run_copilot_chat
 from nba_stats.agent.graph import build_prediction_graph, run_agent_query
 from nba_stats.agent.nodes import AgentNodes
 from nba_stats.api.cache_control import get_usage_telemetry
+from nba_stats.api.client_contract import require_parlay_contract
 from nba_stats.api.injuries import InjuryService, normalize_name
 from nba_stats.api.odds import (
     DEFAULT_MARKETS,
@@ -1033,7 +1034,7 @@ def create_app(
 
     @app.post(
         "/api/v1/props/build-parlay",
-        dependencies=[limit_board],
+        dependencies=[Depends(require_parlay_contract), limit_board],
     )
     def build_parlay(request: ParlayBuildRequest) -> dict[str, Any]:
         """Build optimal parlay (combinada) suggestions matching target_odds and locked picks."""
@@ -2354,7 +2355,7 @@ def create_app(
     @app.post(
         "/api/v1/chat",
         response_model=ChatResponse,
-        dependencies=[require_user_auth, limit_ai_vertex],
+        dependencies=[require_user_auth, Depends(require_parlay_contract), limit_ai_vertex],
     )
     def chat_copilot(request: ChatRequest) -> ChatResponse:
         """Interactive multi-turn NBA Copilot with live access to ML simulator, props, parlays, injuries & WR."""
