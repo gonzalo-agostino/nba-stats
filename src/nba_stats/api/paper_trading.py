@@ -204,13 +204,33 @@ def evaluate_pregame_eligibility(
 def is_game_finalized(con: duckdb.DuckDBPyConnection, game_id: str) -> bool:
     """Verify that a game in DuckDB has verifiable final-game evidence before settling picks.
 
+    - Checks `player_game_logs` for any partial/unfinalized rows (`wl` not in {'W', 'L'}).
+      If partial boxscore rows exist for `game_id`, ALWAYS returns False even if `games`
+      contains positive scores.
     - If a row exists in `games` for `game_id`, it MUST have non-null final scores (> 0 combined).
       A row in `games` with NULL scores (e.g. postponed/suspended/in-progress) returns False.
     - If no row exists in `games`, requires at least one boxscore row in `player_game_logs`
-      with an official final `wl` ('W' or 'L'). Partial boxscores (wl IS NULL) return False.
+      with an official final `wl` ('W' or 'L').
     """
     gid = str(game_id or "").strip()
     if not gid or is_synthetic_game_id(gid):
+        return False
+
+    log_stats = con.execute(
+        """
+        SELECT
+            COUNT(*) AS total_rows,
+            SUM(CASE WHEN UPPER(COALESCE(wl, '')) IN ('W', 'L') THEN 1 ELSE 0 END) AS final_rows
+        FROM player_game_logs
+        WHERE game_id = ?
+        """,
+        [gid],
+    ).fetchone()
+    total_log_rows = int(log_stats[0] or 0) if log_stats else 0
+    final_log_rows = int(log_stats[1] or 0) if log_stats else 0
+
+    # Any boxscore row without an official final W/L indicates a partial/in-progress boxscore
+    if total_log_rows > 0 and final_log_rows < total_log_rows:
         return False
 
     game_row = con.execute(
@@ -228,16 +248,7 @@ def is_game_finalized(con: duckdb.DuckDBPyConnection, game_id: str) -> bool:
             return False
         return (float(h_pts) + float(a_pts)) > 0.0
 
-    wl_row = con.execute(
-        """
-        SELECT COUNT(*)
-        FROM player_game_logs
-        WHERE game_id = ?
-          AND UPPER(COALESCE(wl, '')) IN ('W', 'L')
-        """,
-        [gid],
-    ).fetchone()
-    return bool(wl_row and int(wl_row[0]) > 0)
+    return final_log_rows > 0
 
 
 def classify_parlay_odds_source(legs: list[dict[str, Any]]) -> str:

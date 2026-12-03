@@ -1286,6 +1286,7 @@ dependencies = [
     { name = "shap" },
     { name = "tenacity" },
     { name = "typer" },
+    { name = "tzdata" },
     { name = "uvicorn", extra = ["standard"] },
 ]
 
@@ -1316,6 +1317,7 @@ requires-dist = [
     { name = "shap", specifier = ">=0.54.1" },
     { name = "tenacity", specifier = ">=9.0.0" },
     { name = "typer", specifier = ">=0.12.0" },
+    { name = "tzdata", specifier = ">=2024.1" },
     { name = "uvicorn", extras = ["standard"], specifier = ">=0.54.0" },
 ]
 

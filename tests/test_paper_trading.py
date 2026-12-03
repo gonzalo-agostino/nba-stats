@@ -1398,3 +1398,90 @@ def test_zero_denominator_metrics_and_parlay_odds_transparency(tmp_path: Path) -
     assert hist["odds_transparency"]["includes_estimated_odds"] is True
     assert hist["odds_transparency"]["theoretical_count"] == 1
     assert hist["odds_transparency"]["estimated_count"] == 1
+
+
+def test_positive_scores_in_games_with_partial_boxscore_is_not_finalized(tmp_path: Path) -> None:
+    """Risk A: Even if `games` has positive scores, partial boxscore rows (wl IS NULL) block settlement."""
+    db_path = tmp_path / "risk_a_partial.duckdb"
+    past_date = date(2026, 11, 10)
+    with duckdb.connect(str(db_path)) as con:
+        init_schema(con)
+        _insert_pick(con, pick_id="p_risk_a", game_date=past_date, game_id="G_LIVE_SCORE", player_id=101, line=20.5, side="OVER")
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES ('G_LIVE_SCORE', '2026-27', 'Regular Season', ?, 1, 2, 62.0, 58.0)
+            """,
+            [past_date],
+        )
+        con.execute(
+            """
+            INSERT INTO player_game_logs (
+                game_id, game_date, season, season_type, player_id, player_name,
+                team_id, team_abbreviation, opp_team_id, is_home, wl,
+                min, pts, reb, ast, stl, blk, tov, pf, fga, fgm, fg3a, fg3m, fta, ftm, plus_minus
+            ) VALUES (
+                'G_LIVE_SCORE', ?, '2026-27', 'Regular Season', 101, 'Nikola Jokic',
+                1, 'DEN', 2, true, NULL,
+                20.0, 24.0, 7.0, 5.0, 0.0, 0.0, 1.0, 1.0, 11.0, 9.0, 2.0, 1.0, 5.0, 5.0, 4.0
+            )
+            """,
+            [past_date],
+        )
+
+    svc = OddsService(duckdb_path=db_path)
+    res = svc.grade_pending_picks()
+    assert res["graded"] == 0
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute("SELECT status FROM tracked_picks WHERE pick_id = 'p_risk_a'").fetchone()[0] == "PENDING"
+
+
+def test_snapshot_rechecks_tipoff_at_effective_insert_time(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Risk B: A pick whose simulation finishes AFTER tipoff must NOT be persisted as pre-game."""
+    import nba_stats.api.odds as odds_mod
+
+    db_path = tmp_path / "risk_b_tipoff.duckdb"
+    ref_date = date(2026, 11, 25)
+    _seed_prop_line(db_path, game_date=ref_date, line=25.5, over_odds=1.91)
+
+    svc = OddsService(duckdb_path=db_path)
+    monkeypatch.setattr(svc, "fetch_and_cache_game_odds", lambda target_date, force_refresh=False: 0)
+    monkeypatch.setattr(svc, "fetch_and_cache_lines", lambda target_date, markets, force_refresh=False: (1, True))
+
+    # First call to utc_now() (snapshot start) is 2 min BEFORE tipoff;
+    # Second call to utc_now() (effective insert time) is 1 min AFTER tipoff!
+    clock_ticks = iter([
+        datetime(2026, 11, 25, 23, 58, tzinfo=UTC),
+        datetime(2026, 11, 26, 0, 1, tzinfo=UTC),
+    ])
+    monkeypatch.setattr(odds_mod, "utc_now", lambda: next(clock_ticks))
+
+    slate = _FakeSlateService(
+        ref_date.isoformat(),
+        [
+            {
+                "game_id": "0022600250",
+                "away_team_id": 2,
+                "home_team_id": 1,
+                "away_abbr": "LAL",
+                "home_abbr": "DEN",
+                "game_status": "7:00 pm ET",
+                "commence_time_utc": "2026-11-26T00:00:00Z",
+                "game_state": "pre",
+            }
+        ],
+    )
+    res = svc.snapshot_and_track_picks(
+        simulator=_FakeSimulator(projected_pts=30.0),  # type: ignore[arg-type]
+        slate_service=slate,  # type: ignore[arg-type]
+        injury_service=_FakeInjuryService(),  # type: ignore[arg-type]
+        game_date_str=ref_date.isoformat(),
+        markets=("player_points",),
+    )
+    assert res["picks_registered"] == 0
+    assert res["skipped_games_reasons"]["0022600250"] == "started_during_snapshot"
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute("SELECT COUNT(*) FROM tracked_picks").fetchone()[0] == 0

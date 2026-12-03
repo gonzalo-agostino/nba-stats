@@ -1,0 +1,95 @@
+name: CI — Backend & Frontend Validation
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main, "fix/**", "feat/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    name: Backend (Python 3.12 · pytest & ruff)
+    runs-on: ubuntu-latest
+    env:
+      APP_ENV: test
+      AUTH_BYPASS_LOCAL: "false"
+      RATE_LIMIT_ENABLED: "false"
+      HF_DATASET_REPO: ""
+      HF_TOKEN: ""
+      THE_ODDS_API_KEY: ""
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install locked dependencies
+        run: uv sync --locked --python 3.12
+
+      - name: Verify ZoneInfo America/New_York (EST & EDT)
+        run: |
+          uv run python -c "
+          from datetime import UTC, datetime
+          from zoneinfo import ZoneInfo
+          tz = ZoneInfo('America/New_York')
+          winter = datetime(2026, 1, 15, 12, 0, tzinfo=UTC).astimezone(tz)
+          summer = datetime(2026, 6, 15, 12, 0, tzinfo=UTC).astimezone(tz)
+          assert winter.utcoffset().total_seconds() == -5 * 3600, f'Expected EST -5h, got {winter.utcoffset()}'
+          assert summer.utcoffset().total_seconds() == -4 * 3600, f'Expected EDT -4h, got {summer.utcoffset()}'
+          print('ZoneInfo OK:', winter.isoformat(), '|', summer.isoformat())
+          "
+
+      - name: Run full pytest suite (security, paper trading, API, agent, parlay)
+        run: uv run pytest -v
+
+      - name: Run Ruff on Paper Trading & Integrity modules
+        run: |
+          uv run ruff check \
+            src/nba_stats/api/paper_trading.py \
+            src/nba_stats/api/odds.py \
+            src/nba_stats/api/parlay.py \
+            src/nba_stats/api/schemas.py \
+            src/nba_stats/data/migrations.py \
+            src/nba_stats/data/schema.py \
+            src/nba_stats/data/cdn_sync.py \
+            tests/test_paper_trading.py \
+            scripts/verify_migration.py
+
+  frontend:
+    name: Frontend (Node 22 · tsc & vite build)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+
+      - name: Install frontend dependencies (npm ci)
+        run: npm ci
+
+      - name: TypeScript typecheck
+        run: npx tsc --noEmit
+
+      - name: Production build
+        run: npm run build

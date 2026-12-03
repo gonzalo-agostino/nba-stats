@@ -549,9 +549,11 @@ class OddsService:
         matched_players = 0
         eligible_games = 0
         skipped_games_reasons: dict[str, str] = {}
+        games_by_id: dict[str, dict[str, Any]] = {}
 
         for g in games:
             game_id = str(g["game_id"])
+            games_by_id[game_id] = g
             eligible, reason = evaluate_pregame_eligibility(g, ref_date=ref_date, now_utc=ref_now_utc)
             if not eligible:
                 skipped_games_reasons[game_id] = reason
@@ -664,12 +666,35 @@ class OddsService:
                                 odds_source,
                             )
 
-        picks_candidates = list(picks_by_id.values())
+        # Re-verify pre-game eligibility at the effective moment of persistence so a pick
+        # whose simulation finished after tipoff is never persisted as a pre-game prediction.
+        insert_now_utc = now_utc if now_utc is not None else utc_now()
+        if insert_now_utc.tzinfo is None:
+            insert_now_utc = insert_now_utc.replace(tzinfo=UTC)
+        eligible_picks_by_id: dict[str, tuple[Any, ...]] = {}
+        for pid_key, row_tuple in picks_by_id.items():
+            gid_for_pick = str(row_tuple[2])
+            g_meta = games_by_id.get(gid_for_pick, {"game_id": gid_for_pick})
+            still_eligible, late_reason = evaluate_pregame_eligibility(
+                g_meta,
+                ref_date=ref_date,
+                now_utc=insert_now_utc,
+            )
+            if not still_eligible:
+                skipped_games_reasons[gid_for_pick] = (
+                    "started_during_snapshot"
+                    if late_reason == "game_already_started"
+                    else late_reason
+                )
+                continue
+            eligible_picks_by_id[pid_key] = row_tuple
+
+        picks_candidates = list(eligible_picks_by_id.values())
         picks_inserted = 0
         picks_skipped_existing = 0
 
         if picks_candidates:
-            candidate_ids = list(picks_by_id.keys())
+            candidate_ids = list(eligible_picks_by_id.keys())
             placeholders = ", ".join(["?"] * len(candidate_ids))
             with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
                 con.execute("BEGIN TRANSACTION")
