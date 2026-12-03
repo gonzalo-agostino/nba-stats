@@ -12,7 +12,7 @@
 | `fix/pwa-api-contract` | `9e92a31` | Publicada (`origin/fix/pwa-api-contract`) | PR #5 (Draft) — DEPLOY-01 compatibilidad API/PWA |
 | `feat/odds-history` | `69dce7d` | Publicada (`origin/feat/odds-history`) | PR #4 (Draft) — Fase 0.6a historial Point-in-Time de cuotas |
 | `feat/phase-0-integration` | `bec7f75` | Publicada (`origin/feat/phase-0-integration`) | Rama de integración que combina `main` + PR #5 (`4e674d3`) + PR #4 (`bec7f75`) |
-| `feat/injury-history` | `5087842` *(+ commit actual de docs/CI en progreso)* | Publicada (`origin/feat/injury-history`) | Fase 0.6b (Etapa B) — historial Point-in-Time de lesiones NBA + gobernanza/documentación |
+| `feat/injury-history` | `2d0ec23` *(implementación `5087842` + docs/CI `2d0ec23`)* | Publicada (`origin/feat/injury-history`) | Fase 0.6b (Etapa B) — historial Point-in-Time de lesiones NBA + gobernanza/documentación |
 
 ## 2. Pull Requests activos en GitHub (comprobado vía API pública)
 
@@ -29,7 +29,7 @@
 - `feat/odds-history` (`69dce7d`): Run #16 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47090389187
 - `feat/phase-0-integration` (`bec7f75`): Run #19 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47106653915
 - `feat/injury-history` (`5087842`): Run #20 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47109268052
-- `feat/injury-history` (commit de documentación + Ruff en CI): *Se registrará al completar el push y verificar el nuevo run de GitHub Actions.*
+- `feat/injury-history` (`2d0ec23`, docs + Ruff CI): Run #21 `success` (Backend `pytest & ruff` + Frontend `tsc & vite build`) — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47110391709
 
 ## 4. Validaciones locales comprobadas en `feat/injury-history`
 
