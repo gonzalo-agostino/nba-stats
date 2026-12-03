@@ -127,3 +127,21 @@ export function humanizeFeature(name: string): string {
     .replaceAll("_", " ")
     .replace(/\b\w/g, (c) => c.toUpperCase());
 }
+
+export function formatParlayLegOddsSource(source?: string | null): string {
+  if (source === "BOOKMAKER") return "observada";
+  if (source === "ESTIMATED_FALLBACK") return "estimada";
+  return "origen desconocido";
+}
+
+export function formatParlayOddsSource(
+  legs: { odds_source?: string | null }[]
+): string {
+  if (legs.some((leg) => leg.odds_source === "ESTIMATED_FALLBACK")) {
+    return "Incluye cuotas individuales estimadas.";
+  }
+  if (legs.length > 0 && legs.every((leg) => leg.odds_source === "BOOKMAKER")) {
+    return "Todas las cuotas individuales son observadas.";
+  }
+  return "Origen de algunas cuotas individuales sin confirmar.";
+}

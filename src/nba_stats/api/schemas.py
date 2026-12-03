@@ -439,7 +439,7 @@ class SaveParlayRequest(BaseModel):
     label: str = "Combinada"
     target_odds: float | None = None
     combined_odds: float = Field(gt=1.0)
-    estimated_prob: float | None = None
+    estimated_prob: float | None = Field(default=None, description="Campo legado. El guardado descarta este valor.")
     stake_units: float = Field(default=1.0, gt=0.0, le=100.0)
     legs: list[SaveParlayLegInput] = Field(min_length=1, max_length=15)
 

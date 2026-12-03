@@ -4,11 +4,15 @@ from __future__ import annotations
 
 from datetime import date
 from pathlib import Path
+from unittest.mock import MagicMock
 
 import duckdb
+from fastapi.testclient import TestClient
 
+from nba_stats.api.app import create_app
 from nba_stats.api.parlay import ParlayService, build_parlay_recommendations
 from nba_stats.api.schemas import ParlayBuildRequest, SaveParlayLegInput, SaveParlayRequest
+from nba_stats.config import Settings
 from nba_stats.data.schema import init_schema
 
 
@@ -135,6 +139,60 @@ def test_build_parlay_allows_same_player_different_stats_and_locks_picks() -> No
     assert "2026-11-28_101_ast" in all_ids_across
 
 
+def test_dependent_legs_expose_only_a_theoretical_price_and_preserve_zero_hit_rate() -> None:
+    pts, second, *_ = _sample_board_items()
+    pts.update(odds_source="BOOKMAKER", l10={"hits": 0, "total": 10, "pct": 0.0})
+    second.update(stat="pra", odds_source="ESTIMATED_FALLBACK", l10={"hits": 0, "total": 0, "pct": 0.0})
+    request = ParlayBuildRequest(target_odds=3.5, min_legs=2, max_legs=2)
+    parlay, = build_parlay_recommendations([pts, pts.copy(), second], request)["parlays"]
+
+    assert parlay["combined_odds"] == 3.52
+    assert parlay["combined_odds_type"] == "THEORETICAL_MULTIPLIED"
+    assert parlay["odds_source"] == "ESTIMATED_FALLBACK"
+    assert parlay["probability_status"] == "UNAVAILABLE"
+    assert parlay["estimated_prob_pct"] is None
+    assert parlay["implied_prob_pct"] is None
+    assert parlay["ev_pct"] is None
+    legs = {leg["stat"]: leg for leg in parlay["legs"]}
+    assert legs["pts"]["player_id"] == legs["pra"]["player_id"]
+    assert legs["pts"]["l10_pct"] == 0.0
+    assert legs["pra"]["l10_pct"] is None
+    assert all("est_prob" not in leg for leg in legs.values())
+
+
+def test_build_route_serializes_unavailable_metrics_as_json_null() -> None:
+    odds = MagicMock()
+    odds.build_prop_board.return_value = {
+        "game_date": "2026-11-28",
+        "items": _sample_board_items()[:2],
+    }
+    app = create_app(
+        settings=Settings(app_env="test"),
+        simulator=MagicMock(),
+        odds_service=odds,
+    )
+    response = TestClient(app).post("/api/v1/props/build-parlay", json={"target_odds": 3.5})
+
+    assert response.status_code == 200
+    parlay, = response.json()["parlays"]
+    assert parlay["estimated_prob_pct"] is None
+    assert parlay["implied_prob_pct"] is None
+    assert parlay["ev_pct"] is None
+    assert parlay["combined_odds_type"] == "THEORETICAL_MULTIPLIED"
+
+
+def test_parlay_ranks_by_distance_to_target_instead_of_historical_hit_rate() -> None:
+    first, second, closest, *_ = _sample_board_items()
+    first.update(odds_decimal=2.1, conviction_score=95)
+    second.update(odds_decimal=2.2, conviction_score=90)
+    closest.update(odds_decimal=1.8, conviction_score=10)
+    request = ParlayBuildRequest(target_odds=4.0, min_legs=2, max_legs=2, exact_legs=True)
+
+    parlays = build_parlay_recommendations([first, second, closest], request)["parlays"]
+
+    assert [p["combined_odds"] for p in parlays] == [3.96, 3.78, 4.62]
+
+
 def test_parlay_persistence_and_automatic_grading(tmp_path: Path) -> None:
     db_path = tmp_path / "test_parlays.duckdb"
     with duckdb.connect(str(db_path)) as con:
@@ -193,6 +251,11 @@ def test_parlay_persistence_and_automatic_grading(tmp_path: Path) -> None:
     )
     assert saved["status"] == "PENDING"
 
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute(
+            "SELECT estimated_prob FROM tracked_parlays WHERE parlay_id = ?", [saved["parlay_id"]]
+        ).fetchone() == (None,)
+
     grade_res = svc.grade_pending_parlays()
     assert grade_res["graded"] == 1
     assert grade_res["wins"] == 1
@@ -202,6 +265,21 @@ def test_parlay_persistence_and_automatic_grading(tmp_path: Path) -> None:
     assert history["overall"]["win_rate_pct"] == 100.0
     assert history["overall"]["net_units"] == 2.65
     assert history["parlays"][0]["legs_won"] == 2
+    assert history["parlays"][0]["effective_odds_type"] == "THEORETICAL_SIMULATION"
+
+    assert history["parlays"][0]["estimated_prob"] is None
+    with duckdb.connect(str(db_path)) as con:
+        query = "SELECT estimated_prob, status, profit_units FROM tracked_parlays WHERE parlay_id = ?"
+        assert con.execute(query, [saved["parlay_id"]]).fetchone() == (None, "WIN", 2.65)
+        # Restore a representative historical record and verify history is read-only.
+        con.execute(
+            "UPDATE tracked_parlays SET estimated_prob = 52.0 WHERE parlay_id = ?", [saved["parlay_id"]]
+        )
+        original = con.execute(query, [saved["parlay_id"]]).fetchone()
+        assert original == (52.0, "WIN", 2.65)
+    assert svc.get_parlay_history()["parlays"][0]["estimated_prob"] is None
+    with duckdb.connect(str(db_path), read_only=True) as con:
+        assert con.execute(query, [saved["parlay_id"]]).fetchone() == original
 
     # Manual override on a single leg recomputes parlay status & effective odds
     updated = svc.manual_grade_leg(
@@ -226,10 +304,18 @@ def test_parlay_persistence_and_automatic_grading(tmp_path: Path) -> None:
     assert updated_loss["status"] == "LOSS"
     assert updated_loss["legs_lost"] == 1
     assert updated_loss["profit_units"] == -1.0
+    assert updated_loss["estimated_prob"] is None
+    assert updated_loss["effective_odds_type"] == "THEORETICAL_SIMULATION"
+    with duckdb.connect(str(db_path)) as con:
+        assert con.execute(
+            "SELECT estimated_prob FROM tracked_parlays WHERE parlay_id = ?", [saved["parlay_id"]]
+        ).fetchone() == (52.0,)
+
 
 
 def test_grading_does_not_use_previous_day_back_to_back_boxscore(tmp_path: Path) -> None:
     from datetime import datetime
+
     from nba_stats.api.odds import OddsService
 
     db_path = tmp_path / "b2b_grade.duckdb"

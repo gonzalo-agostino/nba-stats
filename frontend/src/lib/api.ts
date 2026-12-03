@@ -1253,7 +1253,6 @@ export interface ParlayLeg {
   l10_hits?: number;
   l10_total?: number;
   conviction_score: number | null;
-  est_prob?: number;
   locked: boolean;
   status?: "PENDING" | "WIN" | "LOSS" | "PUSH" | "VOID" | string;
   actual_value?: number | null;
@@ -1268,9 +1267,9 @@ export interface ParlaySuggestion {
   combined_odds: number;
   target_odds: number;
   odds_diff: number;
-  estimated_prob_pct: number;
-  implied_prob_pct: number;
-  ev_pct: number;
+  combined_odds_type?: "THEORETICAL_MULTIPLIED";
+  odds_source?: string | null;
+  probability_status?: "UNAVAILABLE";
   avg_conviction: number;
   warnings: string[];
 }
@@ -1309,7 +1308,6 @@ export interface TrackedParlayItem {
   target_odds: number | null;
   combined_odds: number;
   odds_source?: "THEORETICAL" | "ESTIMATED_FALLBACK" | "UNKNOWN" | string;
-  estimated_prob: number | null;
   stake_units: number;
   legs: ParlayLeg[];
   status: "PENDING" | "WIN" | "LOSS" | "VOID" | string;
@@ -1360,7 +1358,6 @@ export function saveTrackedParlay(
     label: string;
     target_odds?: number | null;
     combined_odds: number;
-    estimated_prob?: number | null;
     stake_units?: number;
     legs: ParlayLeg[];
   },

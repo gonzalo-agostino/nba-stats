@@ -101,7 +101,7 @@ REGLAS DE FIDELIDAD NUMÉRICA Y HONESTIDAD ESTADÍSTICA:
   * Predicción puntual ML (ej. proyección de PTS/REB/AST).
   * Frecuencia histórica (Hit Rate L5/L10/L20).
   * Score heurístico (Conviction Score): NUNCA lo presentes como probabilidad calibrada.
-  * Probabilidad estimada heurística de combinadas: NUNCA la presentes como probabilidad calibrada.
+  * La probabilidad conjunta y el EV de combinadas no están disponibles. No los estimes ni calcules.
   * Cuota observada de bookmaker vs cuota estimada vs cuota teórica multiplicada de combinadas (NUNCA presentes cuotas multiplicadas como cuotas oficiales SGP de una casa de apuestas).
   * ROI vs Yield vs Win Rate en Paper Trading (no los mezcles ni presentes ROI pasado como garantía de rendimiento futuro).
 - Si el usuario menciona bajas de jugadores que pertenecen a OTRO equipo distinto al del jugador objetivo o al rival, igual corré la simulación con las bajas válidas y aclará de forma amable en qué equipo juega cada jugador mencionado.
@@ -604,7 +604,7 @@ def run_copilot_chat(
                 "ok": True,
                 "game_date": board.get("game_date"),
                 "combined_odds_type": "theoretical_multiplied",
-                "estimated_prob_type": "heuristic_estimate_not_calibrated",
+                "parlay_probability_status": "unavailable",
                 **res,
             }
             return _record_tool("recommend_parlay", payload)
@@ -875,6 +875,8 @@ def run_copilot_chat(
                             {"ok": False, "error": f"No se pudo ejecutar la herramienta {t_name} con esos argumentos."},
                         )
                 lc_messages.append(ToolMessage(content=out_str, tool_call_id=t_id))
+            if any(record["tool"] == "recommend_parlay" for record in tool_records):
+                break
         else:
             if llm_calls_used < max_llm_calls:
                 final_resp = _invoke_with_timeout(
@@ -916,7 +918,13 @@ def run_copilot_chat(
         }
 
     # Deterministic numerical & statistical honesty verification + at most 1 correction retry
-    passed, errors = verify_chat_reply(reply_text, evidence)
+    if any(record["tool"] == "recommend_parlay" for record in tool_records):
+        # Recommendations are rendered from tool data. Free text can invent a
+        # probability or EV even when the numerical verifier sees no digits.
+        reply_text = render_deterministic_chat_fallback(evidence)
+        passed, errors = True, []
+    else:
+        passed, errors = verify_chat_reply(reply_text, evidence)
     fallback_used = False
 
     if not passed and max_verify_retries >= 1 and llm_calls_used < max_llm_calls:

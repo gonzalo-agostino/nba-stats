@@ -25,7 +25,7 @@ import {
   type PropBoardItem,
 } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
-import { cn, formatSigned } from "@/lib/utils";
+import { cn, formatParlayLegOddsSource, formatParlayOddsSource } from "@/lib/utils";
 
 interface ParlayBuilderModalProps {
   gameDate?: string;
@@ -45,7 +45,7 @@ const ODDS_PRESETS = [
   { label: "x10", value: 10.0 },
 ];
 
-const TOP_ROI_STATS = ["pts", "ast", "pr"];
+const STAT_PRESET = ["pts", "ast", "pr"];
 
 function formatStatLabel(stat: string): string {
   if (stat === "fg3m") return "3PM";
@@ -68,7 +68,7 @@ export function ParlayBuilderModal({
   const [exactLegs, setExactLegs] = useState<number | null>(gameId ? 3 : null);
   const [maxLegs, setMaxLegs] = useState<number>(4);
   const [sgpOnly, setSgpOnly] = useState<boolean>(Boolean(gameId));
-  const [topRoiOnly, setTopRoiOnly] = useState<boolean>(false);
+  const [statPresetOnly, setStatPresetOnly] = useState<boolean>(false);
   const [requireMlAgrees, setRequireMlAgrees] = useState<boolean>(true);
   const [excludeBlowout, setExcludeBlowout] = useState<boolean>(true);
   const [excludeDtd, setExcludeDtd] = useState<boolean>(true);
@@ -123,7 +123,7 @@ export function ParlayBuilderModal({
           excluded_pick_ids: customExcluded ?? excludedIds,
           min_legs: effectiveMin,
           max_legs: effectiveMax,
-          allowed_stats: topRoiOnly ? TOP_ROI_STATS : null,
+          allowed_stats: statPresetOnly ? STAT_PRESET : null,
           require_ml_agrees: requireMlAgrees,
           exclude_blowout: excludeBlowout,
           exclude_dtd: excludeDtd,
@@ -160,7 +160,7 @@ export function ParlayBuilderModal({
     maxLegs,
     sgpOnly,
     gameId,
-    topRoiOnly,
+    statPresetOnly,
     requireMlAgrees,
     excludeBlowout,
     excludeDtd,
@@ -189,6 +189,7 @@ export function ParlayBuilderModal({
   }, [boardItems, sgpOnly, gameId, pickerQuery]);
 
   const activeParlay: ParlaySuggestion | null = result?.parlays?.[activeIdx] ?? null;
+  const activeStrategy = activeParlay?.probability_status ? activeParlay.strategy : "Cuota objetivo";
   const stakeNum = Number.parseFloat(stakeAmount) || 0;
   const payout = activeParlay ? Math.round(stakeNum * activeParlay.combined_odds) : 0;
 
@@ -201,19 +202,17 @@ export function ParlayBuilderModal({
   async function handleCopySlip() {
     if (!activeParlay) return;
     const lines = [
-      `🏀 Combinada NBA (${activeParlay.strategy}) — Cuota x${activeParlay.combined_odds.toFixed(2)}`,
+      `🏀 Combinada NBA (${activeStrategy}) — Cuota teórica x${activeParlay.combined_odds.toFixed(2)}`,
       ...activeParlay.legs.map(
         (lg) =>
           `• ${lg.player_name} (${lg.team_abbreviation} vs ${lg.opponent_abbreviation}): ${lg.side} ${lg.line.toFixed(
             1
-          )} ${formatStatLabel(lg.stat)} @${lg.odds_decimal.toFixed(2)} (ML ${
+          )} ${formatStatLabel(lg.stat)} @${lg.odds_decimal.toFixed(2)} (${formatParlayLegOddsSource(lg.odds_source)}) (ML ${
             lg.ml_projection?.toFixed(1) ?? "-"
-          } · L10 ${lg.l10_pct?.toFixed(0) ?? "-"}%)`
+          } · L10 ${lg.l10_pct == null ? "sin muestra" : `${lg.l10_pct.toFixed(0)}%`})`
       ),
-      `Prob. estimada: ${activeParlay.estimated_prob_pct.toFixed(1)}% · EV: ${formatSigned(
-        activeParlay.ev_pct,
-        1
-      )}%`,
+      formatParlayOddsSource(activeParlay.legs),
+      "Probabilidad conjunta y EV no disponibles.",
     ];
     try {
       await navigator.clipboard.writeText(lines.join("\n"));
@@ -240,10 +239,9 @@ export function ParlayBuilderModal({
       }).format(new Date());
       const payload = {
         game_date: result?.game_date || gameDate || fallbackNbaDate,
-        label: `${activeParlay.strategy} (${activeParlay.num_legs} patas)`,
+        label: `${activeStrategy} (${activeParlay.num_legs} patas)`,
         target_odds: activeParlay.target_odds,
         combined_odds: activeParlay.combined_odds,
-        estimated_prob: activeParlay.estimated_prob_pct,
         stake_units: 1.0,
         legs: activeParlay.legs,
       };
@@ -433,9 +431,9 @@ export function ParlayBuilderModal({
               {(
                 [
                   {
-                    label: "Top ROI (PTS/AST/PR)",
-                    active: topRoiOnly,
-                    toggle: () => setTopRoiOnly((v) => !v),
+                    label: "Solo PTS / AST / PR",
+                    active: statPresetOnly,
+                    toggle: () => setStatPresetOnly((v) => !v),
                   },
                   {
                     label: "Solo ML ✓",
@@ -533,7 +531,7 @@ export function ParlayBuilderModal({
           {loading ? (
             <div className="flex items-center justify-center gap-2 py-12 text-xs text-[var(--text-muted)]">
               <Loader2 className="h-4 w-4 animate-spin text-amber-500" />
-              Calculando mejores combinadas...
+              Buscando combinadas por cuota objetivo...
             </div>
           ) : !activeParlay ? (
             <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 py-10 text-center text-xs text-[var(--text-muted)]">
@@ -547,7 +545,7 @@ export function ParlayBuilderModal({
                 <div className="grid grid-cols-3 gap-1.5">
                   {result.parlays.map((p, idx) => (
                     <button
-                      key={p.strategy}
+                      key={p.probability_status ? p.strategy : `Opción ${idx + 1}`}
                       type="button"
                       onClick={() => {
                         setActiveIdx(idx);
@@ -561,11 +559,10 @@ export function ParlayBuilderModal({
                       )}
                     >
                       <div className="truncate text-[11px] font-semibold text-[var(--text-primary)]">
-                        {p.strategy}
+                        {p.probability_status ? p.strategy : `Opción ${idx + 1}`}
                       </div>
                       <div className="mt-0.5 flex items-center justify-between text-[11px] num">
                         <span className="font-bold text-amber-500">x{p.combined_odds.toFixed(2)}</span>
-                        <span className="text-[var(--text-muted)]">{p.estimated_prob_pct.toFixed(0)}%</span>
                       </div>
                     </button>
                   ))}
@@ -573,34 +570,15 @@ export function ParlayBuilderModal({
               ) : null}
 
               {/* Active Parlay Summary Strip */}
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+              <div className="grid grid-cols-2 gap-2">
                 <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2">
-                  <div className="text-[10px] text-[var(--text-muted)]">Cuota Total</div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Cuota teórica</div>
                   <div className="num text-lg font-bold text-amber-500">
                     x{activeParlay.combined_odds.toFixed(2)}
                   </div>
                 </div>
                 <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2">
-                  <div className="text-[10px] text-[var(--text-muted)]">Prob. Estimada</div>
-                  <div className="num text-lg font-bold text-[var(--text-primary)]">
-                    {activeParlay.estimated_prob_pct.toFixed(1)}%
-                  </div>
-                </div>
-                <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2">
-                  <div className="text-[10px] text-[var(--text-muted)]">EV Estimado</div>
-                  <div
-                    className={cn(
-                      "num text-lg font-bold",
-                      activeParlay.ev_pct >= 0
-                        ? "text-emerald-600 dark:text-emerald-400"
-                        : "text-rose-500"
-                    )}
-                  >
-                    {formatSigned(activeParlay.ev_pct, 1)}%
-                  </div>
-                </div>
-                <div className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-2">
-                  <div className="text-[10px] text-[var(--text-muted)]">Simulador apuesta</div>
+                  <div className="text-[10px] text-[var(--text-muted)]">Retorno bruto simulado</div>
                   <div className="mt-0.5 flex items-center gap-1 num text-xs">
                     <span className="text-[var(--text-muted)]">$</span>
                     <input
@@ -613,6 +591,11 @@ export function ParlayBuilderModal({
                   </div>
                 </div>
               </div>
+
+              <p className="text-xs text-[var(--text-muted)]">
+                La cuota teórica multiplica las cuotas individuales. {formatParlayOddsSource(activeParlay.legs)}
+                {" "}Probabilidad conjunta y EV no disponibles.
+              </p>
 
               {/* Warnings if any */}
               {activeParlay.warnings.length > 0 ? (
@@ -664,14 +647,14 @@ export function ParlayBuilderModal({
                           </span>
                           <span className="text-[var(--text-muted)]">·</span>
                           <span className="font-semibold text-[var(--text-primary)]">
-                            @{lg.odds_decimal.toFixed(2)}
+                            @{lg.odds_decimal.toFixed(2)} ({formatParlayLegOddsSource(lg.odds_source)})
                           </span>
                           <span className="text-[var(--text-muted)]">·</span>
                           <span className="text-amber-600 dark:text-amber-400">
                             ML {lg.ml_projection?.toFixed(1)}
                           </span>
                           <span className="text-[var(--text-muted)]">
-                            L10 {lg.l10_hits}/{lg.l10_total}
+                            L10 {lg.l10_total ? `${lg.l10_hits}/${lg.l10_total}` : "sin muestra"}
                           </span>
                         </div>
                       </div>
