@@ -77,11 +77,11 @@ Para reproducir el entorno y verificar artefactos en cualquier computadora nueva
 
 > **Regla:** No publicar artefactos de rollback ni sobrescribir el Dataset remoto sin verificar su integridad y contar con autorización explícita.
 
-1. **Compatibilidad hacia atrás de migraciones:** Las migraciones `001` a `004` son estrictamente aditivas (no borran ni renombran tablas/columnas previas). Por ello, una versión anterior del backend puede leer tablas core si no exige exactamente el mismo manifiesto, **pero** `StorageManager` detecta escritores obsoletos que no actualicen el manifiesto (`test_43_rollback_old_writer_without_manifest_update_detected`).
+1. **Compatibilidad hacia atrás de migraciones:** Las migraciones `001` a `005` son estrictamente aditivas (no borran ni renombran tablas/columnas previas). Por ello, una versión anterior del backend puede leer tablas core si no exige exactamente el mismo manifiesto, **pero** `StorageManager` detecta escritores obsoletos que no actualicen el manifiesto (`test_43_rollback_old_writer_without_manifest_update_detected`).
 2. **Rollback de código (Backend / Frontend):**
    - Revertir el Space o el despliegue de Vercel al commit/digest previamente verificado.
    - Si el backend anterior no soporta tablas o manifiestos más recientes, habilitar primero modo de solo lectura / desactivar escrituras antes de restaurar tráfico.
 3. **Rollback de datos (HF Dataset):**
    - Identificar el commit histórico del Dataset en Hugging Face cuyo `nba.duckdb` y `nba.duckdb.manifest.json` coincidan en SHA-256 y `applied_migrations`.
-   - Descargar ambos archivos a un directorio aislado, verificar SHA-256, abrir con DuckDB en modo solo lectura y validar conteos de `tracked_picks`, `tracked_parlays`, `grading_audit_log`, `odds_observations` e `injury_captures`.
+   - Descargar ambos archivos a un directorio aislado, verificar SHA-256, abrir con DuckDB en modo solo lectura y validar conteos de `tracked_picks`, `tracked_parlays`, `grading_audit_log`, `odds_observations`, `injury_captures`, `prediction_runs` y `prediction_snapshots`.
    - Solo tras verificación íntegra y autorización explícita del propietario, restaurar el par `nba.duckdb` + `nba.duckdb.manifest.json` en el Dataset.

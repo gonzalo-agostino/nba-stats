@@ -78,12 +78,29 @@ class InjuryService:
         self,
         capture: dict[str, Any],
         observations: list[dict[str, Any]],
-    ) -> None:
+    ) -> dict[str, Any]:
         """Persist an injury capture append-only without breaking live serving or creating empty remote DBs."""
+        ordinals_by_name = {
+            str(obs["player_name_norm"]): int(obs["observation_ordinal"])
+            for obs in observations
+            if obs.get("player_name_norm")
+        }
+        provenance: dict[str, Any] = {
+            "capture_id": str(capture["capture_id"]),
+            "observed_at": capture.get("observed_at"),
+            "available_at": None,
+            "completeness": capture.get("completeness"),
+            "persisted": False,
+            "availability_confirmed": False,
+            "persistence_error": None,
+            "observation_ordinals_by_name": ordinals_by_name,
+        }
         if self.duckdb_path is None:
-            return
+            provenance["capture_id"] = None
+            return provenance
         if self.history_storage_repo is not None and not self.duckdb_path.exists():
-            return
+            provenance["persistence_error"] = "local_db_unavailable_pending_recovery"
+            return provenance
         try:
             with STORAGE_WRITE_LOCK:
                 self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
@@ -101,22 +118,39 @@ class InjuryService:
                     except Exception:
                         con.rollback()
                         raise
+                    provenance["persisted"] = True
                     if inserted:
                         try:
-                            publish_injury_availability(
+                            avail_ts = datetime.now(UTC)
+                            stamped = publish_injury_availability(
                                 con,
-                                datetime.now(UTC),
+                                avail_ts,
                                 capture_ids=[str(capture["capture_id"])],
                             )
+                            if stamped > 0:
+                                provenance["available_at"] = avail_ts
+                                provenance["availability_confirmed"] = True
                         finally:
                             if self.on_history_commit is not None:
                                 self.on_history_commit()
+                        con.execute("CHECKPOINT")
+                    else:
+                        row = con.execute(
+                            "SELECT available_at FROM injury_capture_availability WHERE capture_id = ?::UUID",
+                            [str(capture["capture_id"])],
+                        ).fetchone()
+                        if row is not None and isinstance(row[0], datetime):
+                            provenance["available_at"] = row[0].astimezone(UTC)
+                            provenance["availability_confirmed"] = True
         except Exception as exc:  # noqa: BLE001
+            err_text = sanitize_error_message(exc)
+            provenance["persistence_error"] = err_text
             logger.warning(
                 "Failed to persist injury history capture %s: %s",
                 capture.get("capture_id"),
-                sanitize_error_message(exc),
+                err_text,
             )
+        return provenance
 
     def _fetch_raw_json(self) -> dict[str, Any]:
         resp = requests.get(ESPN_INJURIES_URL, timeout=8)
@@ -234,6 +268,12 @@ class InjuryService:
                     if nba_abbr and entries:
                         by_team[nba_abbr] = entries
 
+                history_provenance: dict[str, Any] | None = None
+                if history_capture is not None:
+                    history_provenance = self._persist_history_capture(
+                        history_capture, history_observations
+                    )
+
                 payload = {
                     "updated_at": updated_at,
                     "by_team": by_team,
@@ -246,13 +286,12 @@ class InjuryService:
                     "age_seconds": 0.0,
                     "source": "espn_injuries",
                     "fingerprint": compute_injuries_fingerprint(by_name),
+                    "history_provenance": history_provenance,
                 }
                 with self._lock:
                     self._cache_payload = payload
                     self._cache_ts = time.monotonic()
                     self._next_retry_at = 0.0
-                if history_capture is not None:
-                    self._persist_history_capture(history_capture, history_observations)
                 return payload
             except Exception as exc:  # noqa: BLE001
                 latency_ms = (time.perf_counter() - t0) * 1000.0

@@ -72,6 +72,7 @@ jobs:
             src/nba_stats/data/hf_sync.py \
             src/nba_stats/data/odds_history.py \
             src/nba_stats/data/injury_history.py \
+            src/nba_stats/data/prediction_history.py \
             src/nba_stats/agent/chat.py \
             src/nba_stats/agent/chat_verifier.py \
             src/nba_stats/agent/verifier.py \
@@ -84,6 +85,7 @@ jobs:
             tests/test_cache_efficiency.py \
             tests/test_odds_history.py \
             tests/test_injury_history.py \
+            tests/test_prediction_history.py \
             scripts/verify_migration.py
 
   frontend:

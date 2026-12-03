@@ -194,7 +194,18 @@ def create_app(
         if state["simulator"] is None:
             with _init_lock:
                 if state["simulator"] is None:
-                    state["simulator"] = WhatIfSimulator(settings=cfg)
+                    sim = WhatIfSimulator(settings=cfg)
+                    sim.record_prediction_history = True
+                    sim.history_storage_repo = hf_sync.manager.repo_id if hf_sync.enabled else None
+                    sim.on_prediction_commit = lambda: hf_sync.mark_dirty("prediction_history")
+                    state["simulator"] = sim
+        elif isinstance(state["simulator"], WhatIfSimulator):
+            state["simulator"].history_storage_repo = (
+                hf_sync.manager.repo_id if hf_sync.enabled else None
+            )
+            state["simulator"].on_prediction_commit = lambda: hf_sync.mark_dirty(
+                "prediction_history"
+            )
         return state["simulator"]
 
     def _get_agent_nodes() -> AgentNodes:

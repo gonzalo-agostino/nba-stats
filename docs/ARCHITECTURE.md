@@ -27,7 +27,7 @@ flowchart TD
 
     subgraph Storage ["Persistencia & Confiabilidad (data/)"]
         SM["StorageManager + STORAGE_WRITE_LOCK (data/storage.py)"]
-        MIG["Migrations 001..004 (data/migrations.py)"]
+        MIG["Migrations 001..005 (data/migrations.py)"]
         DUCK[("DuckDB Warehouse (nba.duckdb)")]
         HF[("HF Dataset Repo (Snapshot + Manifest CAS)")]
     end
@@ -62,8 +62,8 @@ El warehouse local es un archivo DuckDB (`data/warehouse/nba.duckdb`) sincroniza
   4. `StorageManager._state_lock` (lock hoja para metadatos en memoria)
 - **Máquina de estados de persistencia:** `CLEAN`, `DIRTY`, `SYNCING`, `SYNCED`, `ERROR`, `CONFLICT`, `RECOVERY_REQUIRED`.
 - **Publicación atómica con CAS:** Cada publicación sube `data/warehouse/nba.duckdb` junto a `data/warehouse/nba.duckdb.manifest.json` (SHA-256, `size_bytes`, `applied_migrations`, `record_counts`, `parent_commit`, `local_generation`).
-- **Protección anti-truncamiento:** Bloquea cualquier subida si el snapshot local tiene menos filas que el baseline remoto en tablas críticas append-only (`grading_audit_log`, `odds_observations`, `odds_capture_availability`, `injury_captures`, `injury_observations`, `injury_capture_availability`).
-- **Recuperación en startup:** Nunca crea una base vacía silenciosa si falla el pull remoto (`RECOVERY_REQUIRED`). Al restaurar desde remoto, aplica migraciones pendientes y recupera observaciones locales no publicadas (`recover_observations` y `recover_injury_history`) cuando pertenecen al mismo `storage_repo`.
+- **Protección anti-truncamiento:** Bloquea cualquier subida si el snapshot local tiene menos filas que el baseline remoto en tablas críticas append-only (`grading_audit_log`, `odds_observations`, `odds_capture_availability`, `injury_captures`, `injury_observations`, `injury_capture_availability`, `prediction_runs`, `prediction_snapshots`, `prediction_market_bindings`, `prediction_run_availability`).
+- **Recuperación en startup:** Nunca crea una base vacía silenciosa si falla el pull remoto (`RECOVERY_REQUIRED`). Al restaurar desde remoto, aplica migraciones pendientes y recupera observaciones locales no publicadas (`recover_observations`, `recover_injury_history` y `recover_prediction_history`) cuando pertenecen al mismo `storage_repo`.
 
 ## 3. Esquema y migraciones aditivas (`src/nba_stats/data/migrations.py`)
 
@@ -75,10 +75,11 @@ Todas las migraciones son transaccionales, aditivas e idempotentes, registradas 
 | `002_storage_reliability_metadata` | Idempotencia de escrituras críticas | Tabla `idempotency_keys (idempotency_key, endpoint)` para reintentos seguros. |
 | `003_odds_observations` | Historial Point-in-Time de cuotas | Tablas `odds_observations` y `odds_capture_availability`. |
 | `004_injury_history` | Historial Point-in-Time de lesiones | Tablas `injury_captures`, `injury_observations` e `injury_capture_availability`. |
+| `005_prediction_history` | Historial Point-in-Time de predicciones y vínculos de mercado | Tablas `prediction_runs`, `prediction_snapshots`, `prediction_market_bindings` y `prediction_run_availability`. |
 
-## 4. Arquitectura de datos Point-in-Time (Fase 0.6a y 0.6b)
+## 4. Arquitectura de datos Point-in-Time (Fases 0.6a, 0.6b y 0.6c)
 
-Tanto Odds History (`src/nba_stats/data/odds_history.py`) como Injury History (`src/nba_stats/data/injury_history.py`) siguen un contrato causal común (ver [ADR-0001](adr/0001-point-in-time-append-only-history.md)):
+Odds History (`src/nba_stats/data/odds_history.py`), Injury History (`src/nba_stats/data/injury_history.py`) y Prediction History (`src/nba_stats/data/prediction_history.py`) siguen un contrato causal común (ver [ADR-0001](adr/0001-point-in-time-append-only-history.md)):
 
 1. **Append-only e idempotencia:** Cada captura tiene un `capture_id` UUID y ordinals canónicos determinísticos ordenados de forma invariante al orden del payload.
 2. **Elegibilidad causal por marcador de disponibilidad:** Las consultas históricas solo ven capturas presentes en `*_capture_availability` cumpliendo `observed_at <= available_at <= cutoff` (UTC con zona horaria obligatoria).

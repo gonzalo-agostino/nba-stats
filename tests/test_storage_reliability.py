@@ -34,6 +34,12 @@ from nba_stats.config import Settings
 from nba_stats.data.hf_sync import HFStorageSync
 from nba_stats.data.injury_history import latest_injury_observation
 from nba_stats.data.odds_history import latest_observation
+from nba_stats.data.prediction_history import (
+    append_prediction_run,
+    deterministic_prediction_id,
+    latest_prediction_snapshot,
+    publish_prediction_availability,
+)
 from nba_stats.data.schema import init_schema
 from nba_stats.data.storage import (
     MANIFEST_FORMAT_VERSION,
@@ -1914,6 +1920,206 @@ def test_injury_history_truncation_blocked(tmp_path: Path) -> None:
 
     mgr.mark_dirty("test_truncation", critical=True)
     res = mgr.sync_to_remote("should block truncation")
+    assert res.durable is False
+    assert res.state == PersistenceState.RECOVERY_REQUIRED
+    assert "truncamiento" in (res.error or "").lower()
+
+
+@pytest.mark.parametrize("retry_path", ["/api/v1/sync", "/api/v1/storage/sync"])
+def test_prediction_history_survives_failed_publication_and_restart(
+    tmp_path: Path, retry_path: str
+) -> None:
+    """Prediction history survives remote failure & restart with AUTO_SYNC_ENABLED=false and zero picks."""
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed)
+
+    cfg = _make_settings(
+        tmp_path / "writer",
+        hf_dataset_repo="test/prediction-history",
+        auto_sync_enabled=False,
+        storage_sync_max_retries=0,
+        storage_require_remote_durability=True,
+    )
+    restarted_injuries = MagicMock()
+    restarted_injuries.cache_info.return_value = {"fingerprint": "noop"}
+    restarted_injuries.get_injuries.return_value = {"by_name": {}, "fingerprint": "noop"}
+    app = create_app(
+        settings=cfg,
+        storage_backend=remote,
+        simulator=MagicMock(),
+        injury_service=restarted_injuries,
+    )
+    manager = app.state.hf_sync.manager
+    assert manager.initialize_on_startup().ok
+
+    orphan_run = "50000000-0000-0000-0000-000000000001"
+    confirmed_run = "50000000-0000-0000-0000-000000000002"
+    gen_ts = datetime(2026, 1, 15, 19, 0, tzinfo=UTC)
+    avail_ts = datetime(2026, 1, 15, 19, 1, tzinfo=UTC)
+
+    def _make_run_and_snap(rid: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        pid = deterministic_prediction_id(rid, 1)
+        run = {
+            "run_id": rid,
+            "storage_repo": "test/prediction-history",
+            "source": "simulate",
+            "game_id": "G-REC",
+            "game_date": nba_today(),
+            "team_id": 1,
+            "opponent_team_id": 2,
+            "prediction_cutoff": gen_ts,
+            "generated_at": gen_ts,
+            "model_version": "mv-1",
+            "model_artifact_sha256": "a" * 64,
+            "feature_version": "fv-1",
+            "config_json": "{}",
+            "injury_capture_id": None,
+            "injury_provenance_status": "not_applicable",
+            "injury_context_json": None,
+            "completeness": "complete",
+            "missing_reasons_json": None,
+        }
+        snap = {
+            "prediction_id": pid,
+            "run_id": rid,
+            "snapshot_ordinal": 1,
+            "storage_repo": "test/prediction-history",
+            "game_id": "G-REC",
+            "nba_player_id": 102,
+            "player_name": "Jamal Murray",
+            "team_abbreviation": "DEN",
+            "opponent_abbreviation": "LAL",
+            "stat": "pts",
+            "projected_value": 24.5,
+            "projected_minutes": 34.0,
+            "intermediate_json": "{}",
+            "prediction_cutoff": gen_ts,
+            "generated_at": gen_ts,
+            "model_version": "mv-1",
+            "model_artifact_sha256": "a" * 64,
+            "feature_version": "fv-1",
+            "features_json": '{"pred_min":34.0}',
+            "injury_capture_id": None,
+            "injury_observation_ordinal": None,
+            "injury_provenance_status": "not_applicable",
+            "completeness": "complete",
+            "missing_reasons_json": None,
+        }
+        return run, [snap]
+
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        r1, s1 = _make_run_and_snap(orphan_run)
+        r2, s2 = _make_run_and_snap(confirmed_run)
+        assert append_prediction_run(con, r1, s1) is True
+        assert append_prediction_run(con, r2, s2) is True
+        # Only confirmed_run gets an availability marker; orphan_run simulates interrupted publish
+        assert publish_prediction_availability(con, avail_ts, run_ids=[confirmed_run]) == 1
+        con.execute("FORCE CHECKPOINT")
+
+    manager.mark_dirty("prediction_history")
+    remote.fail_commit_queue = [StorageTransientError("remote offline")]
+    assert manager.sync_to_remote("prediction sync attempt").durable is False
+
+    # Simulated restart with local file intact, AUTO_SYNC_ENABLED=false, zero new picks
+    remote.fail_commit_queue = []
+    restarted_app = create_app(
+        settings=cfg,
+        storage_backend=remote,
+        simulator=MagicMock(),
+        injury_service=restarted_injuries,
+    )
+    restarted_mgr = restarted_app.state.hf_sync.manager
+    assert restarted_mgr.initialize_on_startup().ok
+    assert restarted_mgr.has_pending_changes
+
+    # Recovery MUST NOT invent available_at for orphan_run
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM prediction_runs").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM prediction_snapshots").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM prediction_run_availability").fetchone() == (1,)
+        assert (
+            con.execute(
+                "SELECT count(*) FROM prediction_run_availability WHERE run_id = ?::UUID",
+                [orphan_run],
+            ).fetchone()
+            == (0,)
+        )
+
+    client = TestClient(restarted_app)
+    with patch(
+        "nba_stats.api.app.sync_finished_games_from_cdn",
+        return_value={"games_ingested": 0, "player_logs_ingested": 0},
+    ):
+        resp = client.post(retry_path, headers={"X-Cron-Token": TEST_CRON_TOKEN})
+    assert resp.status_code == 200
+    assert not restarted_mgr.has_pending_changes
+
+    # Fresh reader confirms remote durability and exact original availability timestamp
+    reader_cfg = _make_settings(
+        tmp_path / "reader",
+        hf_dataset_repo="test/prediction-history",
+        auto_sync_enabled=False,
+    )
+    reader_mgr = StorageManager(reader_cfg, backend=remote, sleep_fn=lambda _: None)
+    assert reader_mgr.initialize_on_startup().ok
+    with duckdb.connect(str(reader_cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM prediction_runs").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM prediction_run_availability").fetchone() == (1,)
+        snap = latest_prediction_snapshot(con, nba_player_id=102, stat="pts", cutoff=avail_ts)
+        assert snap is not None
+        assert str(snap["run_id"]) == confirmed_run
+        assert snap["available_at"] == avail_ts
+
+
+def test_prediction_history_truncation_blocked(tmp_path: Path) -> None:
+    """StorageManager blocks upload if append-only prediction history shrinks below remote baseline."""
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    gen_ts = datetime(2026, 1, 15, 19, 0, tzinfo=UTC)
+    rid = "50000000-0000-0000-0000-000000000009"
+    with duckdb.connect(str(seed)) as con:
+        append_prediction_run(
+            con,
+            {
+                "run_id": rid,
+                "storage_repo": None,
+                "source": "simulate",
+                "game_id": "G-BASE",
+                "game_date": nba_today(),
+                "team_id": 1,
+                "opponent_team_id": 2,
+                "prediction_cutoff": gen_ts,
+                "generated_at": gen_ts,
+                "model_version": "mv-1",
+                "model_artifact_sha256": "b" * 64,
+                "feature_version": "fv-1",
+                "config_json": "{}",
+                "injury_capture_id": None,
+                "injury_provenance_status": "not_applicable",
+                "injury_context_json": None,
+                "completeness": "complete",
+                "missing_reasons_json": None,
+            },
+            [],
+        )
+        publish_prediction_availability(con, gen_ts, run_ids=[rid])
+        con.execute("FORCE CHECKPOINT")
+
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed, include_manifest=True)
+
+    cfg = _make_settings(tmp_path / "pred_trunc", storage_sync_max_retries=0)
+    mgr = StorageManager(cfg, backend=remote, sleep_fn=lambda _: None)
+    assert mgr.initialize_on_startup().ok
+
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        con.execute("DELETE FROM prediction_runs")
+        con.execute("FORCE CHECKPOINT")
+
+    mgr.mark_dirty("test_pred_truncation", critical=True)
+    res = mgr.sync_to_remote("should block prediction truncation")
     assert res.durable is False
     assert res.state == PersistenceState.RECOVERY_REQUIRED
     assert "truncamiento" in (res.error or "").lower()

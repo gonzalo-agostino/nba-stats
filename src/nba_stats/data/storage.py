@@ -42,6 +42,7 @@ from nba_stats.config import Settings
 from nba_stats.data.injury_history import recover_injury_history
 from nba_stats.data.migrations import MIGRATIONS, run_migrations
 from nba_stats.data.odds_history import recover_observations
+from nba_stats.data.prediction_history import recover_prediction_history
 from nba_stats.data.schema import init_schema
 
 logger = logging.getLogger(__name__)
@@ -64,6 +65,10 @@ CRITICAL_TABLES: tuple[str, ...] = (
     "injury_captures",
     "injury_observations",
     "injury_capture_availability",
+    "prediction_runs",
+    "prediction_snapshots",
+    "prediction_market_bindings",
+    "prediction_run_availability",
 )
 ALL_COUNTED_TABLES: tuple[str, ...] = (
     "tracked_picks",
@@ -79,6 +84,10 @@ ALL_COUNTED_TABLES: tuple[str, ...] = (
     "injury_captures",
     "injury_observations",
     "injury_capture_availability",
+    "prediction_runs",
+    "prediction_snapshots",
+    "prediction_market_bindings",
+    "prediction_run_availability",
 )
 REQUIRED_CORE_TABLES: frozenset[str] = frozenset(
     {
@@ -1096,6 +1105,7 @@ class StorageManager:
                     staging_live = db_path.parent / f".nba.duckdb.staging.{uuid.uuid4().hex[:8]}"
                     recovered_quotes = 0
                     recovered_injuries = 0
+                    recovered_predictions = 0
                     try:
                         shutil.copyfile(staged_db, staging_live)
                         os.chmod(staging_live, 0o644)
@@ -1107,6 +1117,9 @@ class StorageManager:
                             if db_path.exists() and self.repo_id:
                                 recovered_quotes = recover_observations(con, db_path, self.repo_id)
                                 recovered_injuries = recover_injury_history(con, db_path, self.repo_id)
+                                recovered_predictions = recover_prediction_history(
+                                    con, db_path, self.repo_id
+                                )
                             post_migrations = [
                                 str(r[0])
                                 for r in con.execute(
@@ -1155,7 +1168,7 @@ class StorageManager:
                     self._last_error = None
                     self._conflict_detected = False
 
-                    if newly_applied or recovered_quotes or recovered_injuries:
+                    if newly_applied or recovered_quotes or recovered_injuries or recovered_predictions:
                         self._pending_migrations = list(newly_applied)
                         self._local_generation += 1
                         self._pending_critical_writes = True
@@ -1395,11 +1408,19 @@ class StorageManager:
                     < baseline_counts.get("injury_observations", 0)
                     or snap.record_counts.get("injury_capture_availability", 0)
                     < baseline_counts.get("injury_capture_availability", 0)
+                    or snap.record_counts.get("prediction_runs", 0)
+                    < baseline_counts.get("prediction_runs", 0)
+                    or snap.record_counts.get("prediction_snapshots", 0)
+                    < baseline_counts.get("prediction_snapshots", 0)
+                    or snap.record_counts.get("prediction_market_bindings", 0)
+                    < baseline_counts.get("prediction_market_bindings", 0)
+                    or snap.record_counts.get("prediction_run_availability", 0)
+                    < baseline_counts.get("prediction_run_availability", 0)
                 ):
                     err_msg = (
                         "Se bloqueó la subida porque el snapshot local aparece vacío o con "
-                        "truncamiento de tablas append-only (grading_audit_log, odds_observations o injury_history) "
-                        "respecto al baseline remoto."
+                        "truncamiento de tablas append-only (grading_audit_log, odds_observations, "
+                        "injury_history o prediction_history) respecto al baseline remoto."
                     )
                     logger.error(err_msg)
                     with self._state_lock:
