@@ -7,9 +7,11 @@ NEVER connects to Hugging Face, ESPN, The Odds API, or production data.
 from __future__ import annotations
 
 import json
+import os
 import shutil
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 
 import duckdb
@@ -425,7 +427,23 @@ def test_market_bindings_exact_thresholds_estimated_legacy_and_zero_extra_calls(
         append_observations(con, odds_rows)
         publish_availability(con, NOW + timedelta(seconds=10), capture_ids=[CAP_ODDS_1])
 
-        # Verify distinct thresholds map to distinct selection_ordinals
+        ord_205_over = next(
+            r["selection_ordinal"]
+            for r in odds_rows
+            if r["side"] == "OVER" and abs(r["line"] - 20.5) < 1e-6
+        )
+        ord_205_under = next(
+            r["selection_ordinal"]
+            for r in odds_rows
+            if r["side"] == "UNDER" and abs(r["line"] - 20.5) < 1e-6
+        )
+        ord_215_over = next(
+            r["selection_ordinal"]
+            for r in odds_rows
+            if r["side"] == "OVER" and abs(r["line"] - 21.5) < 1e-6
+        )
+
+        # Verify distinct thresholds map to distinct selection_ordinals when propagated
         ref_205 = resolve_exact_odds_reference(
             con,
             event_id="evt-den-lal",
@@ -438,6 +456,8 @@ def test_market_bindings_exact_thresholds_estimated_legacy_and_zero_extra_calls(
             nba_player_id=102,
             cutoff=NOW + timedelta(minutes=1),
             odds_source="THE_ODDS_API",
+            odds_capture_id=CAP_ODDS_1,
+            odds_selection_ordinal=ord_205_over,
         )
         ref_215 = resolve_exact_odds_reference(
             con,
@@ -451,6 +471,8 @@ def test_market_bindings_exact_thresholds_estimated_legacy_and_zero_extra_calls(
             nba_player_id=102,
             cutoff=NOW + timedelta(minutes=1),
             odds_source="THE_ODDS_API",
+            odds_capture_id=CAP_ODDS_1,
+            odds_selection_ordinal=ord_215_over,
         )
         assert ref_205["odds_provenance_status"] == "verified_observation"
         assert ref_215["odds_provenance_status"] == "verified_observation"
@@ -471,6 +493,8 @@ def test_market_bindings_exact_thresholds_estimated_legacy_and_zero_extra_calls(
             nba_player_id=102,
             cutoff=NOW + timedelta(seconds=5),  # before available_at (NOW+10s)
             odds_source="THE_ODDS_API",
+            odds_capture_id=CAP_ODDS_1,
+            odds_selection_ordinal=ord_205_over,
         )
         assert ref_future["odds_capture_id"] is None
         assert ref_future["odds_selection_ordinal"] is None
@@ -509,7 +533,7 @@ def test_market_bindings_exact_thresholds_estimated_legacy_and_zero_extra_calls(
         assert ref_legacy["odds_capture_id"] is None
         assert ref_legacy["odds_provenance_status"] == "legacy_line"
 
-        # Seed prop_lines for build_prop_board (0 external requests!)
+        # Seed prop_lines + prop_line_provenance for build_prop_board (0 external requests!)
         con.execute(
             """
             INSERT INTO prop_lines VALUES
@@ -517,6 +541,14 @@ def test_market_bindings_exact_thresholds_estimated_legacy_and_zero_extra_calls(
              'Jamal Murray', 'jamal murray', 'pts', 20.5, 1.91, 1.89, current_timestamp)
             """,
             [today],
+        )
+        con.execute(
+            """
+            INSERT INTO prop_line_provenance VALUES
+            (?, 'evt-den-lal', 'fanduel', 'jamal murray', 'pts', 20.5,
+             1.91, ?::UUID, ?, 1.89, ?::UUID, ?)
+            """,
+            [today, CAP_ODDS_1, ord_205_over, CAP_ODDS_1, ord_205_under],
         )
 
     odds_svc = OddsService(cfg.duckdb_path, api_key=None)
@@ -617,7 +649,8 @@ def test_double_migration_005_preserves_all_prior_tables(tmp_path: Path) -> None
 
         first = migrations.run_migrations(con)
         second = migrations.run_migrations(con)
-        assert first == ["005_prediction_history"]
+        assert "005_prediction_history" in first
+        assert "006_odds_line_provenance" in first
         assert second == []
 
         assert con.execute("SELECT count(*), sum(profit_units) FROM tracked_picks").fetchone() == (1, 0.91)
@@ -627,3 +660,239 @@ def test_double_migration_005_preserves_all_prior_tables(tmp_path: Path) -> None
         assert con.execute("SELECT count(*) FROM prediction_snapshots").fetchone() == (0,)
         assert con.execute("SELECT count(*) FROM prediction_market_bindings").fetchone() == (0,)
         assert con.execute("SELECT count(*) FROM prediction_run_availability").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM prop_line_provenance").fetchone() == (0,)
+
+
+def test_data04_capture_a_b_c_cache_propagation_no_value_inference_and_identity(
+    trained_template: Settings, tmp_path: Path
+) -> None:
+    """DATA-04 mandatory regressions:
+    1-5: Captures A (1.90), B (1.80), C (1.90); consumer using A from cache MUST reference A, never C.
+    6: Unknown original capture -> NULL reference + explicit incomplete provenance.
+    7: Contradictory NBA player_id with matching player_name -> rejected (fail-closed).
+    8: Partial updates with independent per-side (OVER/UNDER) capture references.
+    9: Cache hits, restarts (new OddsService instance), and StorageManager recovery.
+    10: Field-by-field business output parity and simulator cache non-invalidation.
+    """
+    cfg = _clone_env(trained_template, tmp_path / "data04")
+    today = nba_today()
+    cap_a = "aaaaaaaa-0000-4000-8000-00000000000a"
+    cap_b = "bbbbbbbb-0000-4000-8000-00000000000b"
+    cap_c = "cccccccc-0000-4000-8000-00000000000c"
+
+    def _payload(over_price: float | None, under_price: float | None) -> dict[str, Any]:
+        outcomes: list[dict[str, Any]] = []
+        if over_price is not None:
+            outcomes.append(
+                {
+                    "name": "Over",
+                    "point": 20.5,
+                    "price": over_price,
+                    "description": "Jamal Murray",
+                    "player_id": "p-murray",
+                }
+            )
+        if under_price is not None:
+            outcomes.append(
+                {
+                    "name": "Under",
+                    "point": 20.5,
+                    "price": under_price,
+                    "description": "Jamal Murray",
+                    "player_id": "p-murray",
+                }
+            )
+        return {
+            "bookmakers": [
+                {
+                    "key": "fanduel",
+                    "markets": [{"key": "player_points", "outcomes": outcomes}],
+                }
+            ]
+        }
+
+    odds_svc = OddsService(cfg.duckdb_path, api_key="fake-key")
+    events = [
+        {
+            "id": "evt-abc",
+            "commence_time": f"{today.isoformat()}T23:30:00Z",
+            "home_team": "Denver Nuggets",
+            "away_team": "Los Angeles Lakers",
+        }
+    ]
+
+    # Step 1: Capture A (OVER 1.90, UNDER 1.90) persisted through real OddsService pipeline
+    with (
+        patch.object(odds_svc, "_fetch_events", return_value=events),
+        patch.object(odds_svc, "_fetch_event_props", return_value=_payload(1.90, 1.90)),
+        patch("nba_stats.api.odds.uuid.uuid4", return_value=cap_a),
+    ):
+        cnt, used_cache = odds_svc.fetch_and_cache_lines(
+            today, markets=("player_points",), force_refresh=True
+        )
+        assert cnt == 1
+        assert used_cache is False
+
+    # Steps 2 & 3: Insert later Captures B (1.80) and C (1.90) into odds_observations ONLY
+    # while prop_lines cache still holds Capture A (1.90).
+    t_b = datetime.now(UTC) + timedelta(seconds=2)
+    t_c = datetime.now(UTC) + timedelta(seconds=4)
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        obs_b = parse_observations(
+            _payload(1.80, 1.80),
+            capture_id=cap_b,
+            event_id="evt-abc",
+            observed_at=t_b,
+            storage_repo=None,
+        )
+        obs_c = parse_observations(
+            _payload(1.90, 1.90),
+            capture_id=cap_c,
+            event_id="evt-abc",
+            observed_at=t_c,
+            storage_repo=None,
+        )
+        OddsService._resolve_observation_players(con, obs_b)
+        OddsService._resolve_observation_players(con, obs_c)
+        append_observations(con, obs_b)
+        append_observations(con, obs_c)
+        publish_availability(con, t_b + timedelta(seconds=1), capture_ids=[cap_b])
+        publish_availability(con, t_c + timedelta(seconds=1), capture_ids=[cap_c])
+
+        # Verify historical observations A, B, C are all intact and unmodified
+        caps_in_db = {
+            str(r[0])
+            for r in con.execute("SELECT DISTINCT capture_id FROM odds_observations").fetchall()
+        }
+        assert {cap_a, cap_b, cap_c}.issubset(caps_in_db)
+
+    # Step 4 & 5 & 9: Restarted OddsService reads A from DuckDB cache (0 provider calls)
+    restarted_odds = OddsService(cfg.duckdb_path, api_key=None)
+    cached_lines_no_prov = restarted_odds.get_lines_for_date(today)
+    cached_lines_with_prov = restarted_odds.get_lines_for_date(today, include_provenance=True)
+    # Business shape preserved when include_provenance=False
+    assert "over_capture_id" not in cached_lines_no_prov[0]
+    assert cached_lines_with_prov[0]["over_capture_id"] == cap_a
+    assert cached_lines_with_prov[0]["under_capture_id"] == cap_a
+
+    # Build prop board using restarted service -> binding MUST reference Capture A, NEVER Capture C!
+    sim = WhatIfSimulator(settings=cfg)
+    sim.record_prediction_history = True
+    inj_svc = InjuryService(ttl_seconds=600, duckdb_path=cfg.duckdb_path)
+    slate = MagicMock()
+    slate.get_cached_espn_game_odds.return_value = []
+    slate.get_today_slate.return_value = {
+        "game_date": today.isoformat(),
+        "games": [
+            {
+                "game_id": "0022500999",
+                "away_team_id": 2,
+                "home_team_id": 1,
+                "away_abbr": "LAL",
+                "home_abbr": "DEN",
+                "away_b2b": False,
+                "home_b2b": False,
+                "status_code": 1,
+            }
+        ],
+    }
+
+    with (
+        patch.object(inj_svc, "_fetch_raw_json", return_value=_espn_payload("Nikola Jokić", "Out")),
+        patch.object(restarted_odds, "_fetch_events", side_effect=AssertionError("0 paid calls")),
+    ):
+        dv_before = sim.data_version
+        board_1 = restarted_odds.build_prop_board(sim, slate, inj_svc, game_date_str=today.isoformat())
+        # Simulator data_version MUST NOT be invalidated by prediction history / binding writes
+        assert sim.data_version == dv_before
+        board_2 = restarted_odds.build_prop_board(sim, slate, inj_svc, game_date_str=today.isoformat())
+        assert board_2["meta"]["cache_hit"] is True
+        assert board_1["items"] == board_2["items"]
+
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        rows = con.execute(
+            """
+            SELECT odds_capture_id, odds_selection_ordinal, odds_provenance_status
+            FROM prediction_market_bindings
+            WHERE event_id = 'evt-abc'
+            """
+        ).fetchall()
+        assert len(rows) == 1
+        assert str(rows[0][0]) == cap_a
+        assert str(rows[0][0]) != cap_c
+        assert rows[0][1] is not None
+        assert rows[0][2] == "verified_observation"
+
+        # Step 6: Unknown original capture (no propagated capture_id) -> NULL ref, NEVER value match C!
+        ref_unknown = resolve_exact_odds_reference(
+            con,
+            event_id="evt-abc",
+            bookmaker="fanduel",
+            market="player_points",
+            side="OVER",
+            line=20.5,
+            decimal_price=1.90,
+            player_name="Jamal Murray",
+            nba_player_id=102,
+            cutoff=t_c + timedelta(minutes=1),
+            odds_source="THE_ODDS_API",
+            odds_capture_id=None,
+            odds_selection_ordinal=None,
+        )
+        assert ref_unknown["odds_capture_id"] is None
+        assert ref_unknown["odds_selection_ordinal"] is None
+        assert ref_unknown["odds_provenance_status"] == "cached_without_capture"
+        assert "odds_capture_reference_not_propagated" in ref_unknown["missing_reasons"]
+
+        # Step 7: Contradictory NBA player_id (999999 vs 102) with matching player_name -> FAIL CLOSED!
+        ref_id_conflict = resolve_exact_odds_reference(
+            con,
+            event_id="evt-abc",
+            bookmaker="fanduel",
+            market="player_points",
+            side="OVER",
+            line=20.5,
+            decimal_price=1.90,
+            player_name="Jamal Murray",
+            nba_player_id=999999,
+            cutoff=t_c + timedelta(minutes=1),
+            odds_source="THE_ODDS_API",
+            odds_capture_id=cap_a,
+            odds_selection_ordinal=cached_lines_with_prov[0]["over_selection_ordinal"],
+        )
+        assert ref_id_conflict["odds_capture_id"] is None
+        assert ref_id_conflict["odds_selection_ordinal"] is None
+        assert ref_id_conflict["odds_provenance_status"] == "missing_reference"
+        assert "odds_player_id_mismatch" in ref_id_conflict["missing_reasons"]
+
+    # Step 8: Partial update (UNDER-only Capture D at 1.85) preserves OVER from Capture A
+    # and updates UNDER to Capture D independently!
+    cap_d = "dddddddd-0000-4000-8000-00000000000d"
+    with (
+        patch.object(odds_svc, "_fetch_events", return_value=events),
+        patch.object(odds_svc, "_fetch_event_props", return_value=_payload(None, 1.85)),
+        patch("nba_stats.api.odds.uuid.uuid4", return_value=cap_d),
+    ):
+        odds_svc.fetch_and_cache_lines(today, markets=("player_points",), force_refresh=True)
+
+    merged_lines = odds_svc.get_lines_for_date(today, include_provenance=True)
+    assert len(merged_lines) == 1
+    assert merged_lines[0]["over_odds"] == pytest.approx(1.90)
+    assert merged_lines[0]["over_capture_id"] == cap_a
+    assert merged_lines[0]["under_odds"] == pytest.approx(1.85)
+    assert merged_lines[0]["under_capture_id"] == cap_d
+    assert merged_lines[0]["over_capture_id"] != merged_lines[0]["under_capture_id"]
+
+    # Step 10 (extra): Verify real warehouse write (new game) DOES invalidate simulator data_version
+    dv_before_ext = sim.data_version
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES ('0022599999', '2025-26', 'Regular Season', DATE '2026-03-01', 1, 2, 110, 105)
+            """
+        )
+        con.execute("CHECKPOINT")
+    orig_stat = cfg.duckdb_path.stat()
+    os.utime(cfg.duckdb_path, ns=(orig_stat.st_atime_ns, orig_stat.st_mtime_ns + 1_000_000))
+    assert sim.data_version != dv_before_ext

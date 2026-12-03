@@ -78,6 +78,7 @@ ALL_COUNTED_TABLES: tuple[str, ...] = (
     "games",
     "player_game_logs",
     "prop_lines",
+    "prop_line_provenance",
     "game_odds",
     "odds_observations",
     "odds_capture_availability",

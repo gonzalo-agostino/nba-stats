@@ -125,6 +125,7 @@ class WhatIfSimulator:
         self._history_schema_ready: bool = False
         self._last_self_write_sig: str | None = None
         self._last_self_write_size: int | None = None
+        self._last_checked_db_sig: str | None = None
         self._effective_db_sig: str | None = None
         self._run_meta_by_result_id: dict[int, dict[str, Any]] = {}
         self._data_version_counter: int = 0
@@ -161,28 +162,70 @@ class WhatIfSimulator:
                 parts.append(f"{fname}:{st.st_mtime_ns}:{st.st_size}")
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
+    def _current_db_sig(self) -> str:
+        if self.duckdb_path is None or not self.duckdb_path.exists():
+            return "missing"
+        try:
+            st = self.duckdb_path.stat()
+            return f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            return "err"
+
+    def _read_warehouse_fingerprint(self) -> str | None:
+        if self.duckdb_path is None or not self.duckdb_path.exists():
+            return None
+        try:
+            with duckdb.connect(str(self.duckdb_path), read_only=True) as con:
+                row = con.execute(
+                    """
+                    SELECT
+                        (SELECT count(*) FROM player_game_logs),
+                        (SELECT max(game_date) FROM player_game_logs),
+                        (SELECT count(*) FROM games),
+                        (SELECT count(*) FROM players)
+                    """
+                ).fetchone()
+            if row is None:
+                return None
+            return f"{row[0]}:{row[1]}:{row[2]}:{row[3]}"
+        except Exception:  # noqa: BLE001
+            return None
+
     @property
     def data_version(self) -> str:
-        if getattr(self, "record_prediction_history", False):
-            return f"v{self._data_version_counter}"
-        db_sig = "missing"
-        if self.duckdb_path.exists():
-            try:
-                st = self.duckdb_path.stat()
-                db_sig = f"{st.st_size}:{st.st_mtime_ns}"
-            except OSError:
-                db_sig = "err"
-        return f"v{self._data_version_counter}:{db_sig}"
+        lock = getattr(self, "_cache_lock", None)
+        if lock is None:
+            return f"v{getattr(self, '_data_version_counter', 0)}:{self._current_db_sig()}"
+        with lock:
+            current_sig = self._current_db_sig()
+            last_self = getattr(self, "_last_self_write_sig", None)
+            last_checked = getattr(self, "_last_checked_db_sig", None)
+            eff = getattr(self, "_effective_db_sig", None)
+            if eff is not None and (current_sig == last_checked or current_sig == last_self):
+                return f"v{self._data_version_counter}:{eff}"
+            wh_fp = self._read_warehouse_fingerprint()
+            self._last_checked_db_sig = current_sig
+            self._effective_db_sig = wh_fp if wh_fp is not None else current_sig
+            return f"v{self._data_version_counter}:{self._effective_db_sig}"
 
     def acknowledge_non_warehouse_db_write(self) -> None:
         """Record a history-only DuckDB write so append-only metadata does not invalidate simulation caches."""
-        if self.duckdb_path is not None and self.duckdb_path.exists():
-            try:
-                st = self.duckdb_path.stat()
-                self._last_self_write_sig = f"{st.st_size}:{st.st_mtime_ns}"
-                self._last_self_write_size = st.st_size
-            except OSError:
-                pass
+        lock = getattr(self, "_cache_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if self.duckdb_path is not None and self.duckdb_path.exists():
+                try:
+                    st = self.duckdb_path.stat()
+                    new_sig = f"{st.st_size}:{st.st_mtime_ns}"
+                    if getattr(self, "_effective_db_sig", None) is None:
+                        wh_fp = self._read_warehouse_fingerprint()
+                        self._effective_db_sig = wh_fp if wh_fp is not None else new_sig
+                    self._last_self_write_sig = new_sig
+                    self._last_checked_db_sig = new_sig
+                    self._last_self_write_size = st.st_size
+                except OSError:
+                    pass
 
     def get_run_meta(self, result_obj: Any) -> dict[str, Any] | None:
         """Return prediction history run metadata associated with a simulation result object."""
@@ -434,6 +477,9 @@ class WhatIfSimulator:
         """Invalidate all in-memory feature/roster/projection/simulation caches (e.g. after data sync)."""
         with self._cache_lock:
             self._data_version_counter += 1
+            self._last_self_write_sig = None
+            self._last_checked_db_sig = None
+            self._effective_db_sig = None
             self._team_abbr_cache.clear()
             self._roster_cache.clear()
             self._player_feats_cache.clear()

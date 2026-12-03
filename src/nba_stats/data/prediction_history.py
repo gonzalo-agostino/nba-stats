@@ -150,6 +150,27 @@ def create_prediction_history(con: duckdb.DuckDBPyConnection) -> None:
     """)
 
 
+def create_odds_line_provenance(con: duckdb.DuckDBPyConnection) -> None:
+    """Create companion provenance table mapping projected prop_lines sides to exact odds observations (DATA-04)."""
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS prop_line_provenance (
+            game_date DATE NOT NULL,
+            event_id VARCHAR NOT NULL,
+            bookmaker VARCHAR NOT NULL,
+            player_name_norm VARCHAR NOT NULL,
+            stat VARCHAR NOT NULL,
+            line DOUBLE NOT NULL,
+            over_odds DOUBLE,
+            over_capture_id UUID,
+            over_selection_ordinal INTEGER,
+            under_odds DOUBLE,
+            under_capture_id UUID,
+            under_selection_ordinal INTEGER,
+            PRIMARY KEY (game_date, event_id, bookmaker, player_name_norm, stat)
+        )
+    """)
+
+
 def _require_aware_utc(ts: datetime, label: str) -> datetime:
     if ts.utcoffset() is None:
         raise ValueError(f"{label} debe incluir zona horaria.")
@@ -418,13 +439,18 @@ def resolve_exact_odds_reference(
     nba_player_id: int | None,
     cutoff: datetime,
     odds_source: str | None = None,
+    odds_capture_id: str | None = None,
+    odds_selection_ordinal: int | None = None,
 ) -> dict[str, Any]:
-    """Validate and resolve the exact `(capture_id, selection_ordinal)` for a consumed market line.
+    """Validate a propagated `(odds_capture_id, odds_selection_ordinal)` against `odds_observations`.
 
+    NEVER infers a capture reference by matching line/price values (DATA-04).
     Fails closed (returns NULL references + explicit status/reason) when:
     - odds are estimated (`ESTIMATED_DEFAULT`) or legacy (`UNKNOWN`)
-    - exact line/price/side/bookmaker/market/event_id does not exist in `odds_observations`
-      with confirmed availability `observed_at <= available_at <= cutoff`.
+    - `(odds_capture_id, odds_selection_ordinal)` was not propagated from the actual capture/cache
+    - the exact observation does not exist with confirmed availability `observed_at <= available_at <= cutoff`
+    - selection fields (event/bookmaker/market/side/line/price) do not match the referenced observation
+    - player identity is ambiguous or a known `nba_player_id` contradicts the observation's `nba_player_id`.
     """
     cutoff_utc = _require_aware_utc(cutoff, "El binding_cutoff")
     src = str(odds_source or "").strip().upper()
@@ -456,6 +482,31 @@ def resolve_exact_odds_reference(
             "odds_provenance_status": "missing_reference",
             "missing_reasons": ["incomplete_market_selection_keys"],
         }
+    if not odds_capture_id or odds_selection_ordinal is None:
+        return {
+            "odds_capture_id": None,
+            "odds_selection_ordinal": None,
+            "odds_provenance_status": "cached_without_capture",
+            "missing_reasons": ["odds_capture_reference_not_propagated"],
+        }
+
+    try:
+        validated_capture_id = str(uuid.UUID(str(odds_capture_id)))
+        validated_ordinal = int(odds_selection_ordinal)
+    except (TypeError, ValueError):
+        return {
+            "odds_capture_id": None,
+            "odds_selection_ordinal": None,
+            "odds_provenance_status": "missing_reference",
+            "missing_reasons": ["invalid_odds_capture_reference"],
+        }
+    if validated_ordinal < 1:
+        return {
+            "odds_capture_id": None,
+            "odds_selection_ordinal": None,
+            "odds_provenance_status": "missing_reference",
+            "missing_reasons": ["invalid_odds_capture_reference"],
+        }
 
     has_tables = con.execute(
         """
@@ -472,40 +523,29 @@ def resolve_exact_odds_reference(
             "missing_reasons": ["odds_history_tables_absent"],
         }
 
-    norm_name = normalize_name(player_name) if player_name else None
     row = con.execute(
         """
-        SELECT o.capture_id, o.selection_ordinal
+        SELECT
+            o.capture_id,
+            o.selection_ordinal,
+            o.event_id,
+            o.bookmaker,
+            o.market,
+            o.side,
+            o.line,
+            o.decimal_price,
+            o.nba_player_id,
+            o.player_name_norm,
+            o.identity_status,
+            o.observed_at,
+            a.available_at
         FROM odds_observations AS o
-        JOIN odds_capture_availability AS a USING (capture_id)
-        WHERE o.event_id = ?
-          AND o.bookmaker = ?
-          AND o.market = ?
-          AND o.side = ?
-          AND ABS(o.line - ?) <= 1e-6
-          AND ABS(o.decimal_price - ?) <= 1e-4
-          AND a.available_at >= o.observed_at
-          AND a.available_at <= ?
-          AND (
-              (?::BIGINT IS NOT NULL AND o.nba_player_id = ?)
-              OR (?::VARCHAR IS NOT NULL AND o.player_name_norm = ? AND o.identity_status <> 'ambiguous_name')
-          )
-        ORDER BY a.available_at DESC, o.observed_at DESC, o.capture_id ASC, o.selection_ordinal ASC
+        LEFT JOIN odds_capture_availability AS a USING (capture_id)
+        WHERE o.capture_id = ?::UUID
+          AND o.selection_ordinal = ?
         LIMIT 1
         """,
-        [
-            str(event_id),
-            str(bookmaker).strip().lower(),
-            str(market).strip(),
-            str(side).strip().upper(),
-            float(line),
-            float(decimal_price),
-            cutoff_utc,
-            nba_player_id,
-            nba_player_id,
-            norm_name,
-            norm_name,
-        ],
+        [validated_capture_id, validated_ordinal],
     ).fetchone()
 
     if row is None:
@@ -513,12 +553,85 @@ def resolve_exact_odds_reference(
             "odds_capture_id": None,
             "odds_selection_ordinal": None,
             "odds_provenance_status": "cached_without_capture",
-            "missing_reasons": ["no_verified_odds_observation_matching_selection_at_cutoff"],
+            "missing_reasons": ["odds_observation_not_found"],
+        }
+
+    (
+        o_capture_id,
+        o_selection_ordinal,
+        o_event_id,
+        o_bookmaker,
+        o_market,
+        o_side,
+        o_line,
+        o_price,
+        o_nba_player_id,
+        o_player_name_norm,
+        o_identity_status,
+        o_observed_at,
+        o_available_at,
+    ) = row
+
+    if o_available_at is None or o_observed_at is None:
+        return {
+            "odds_capture_id": None,
+            "odds_selection_ordinal": None,
+            "odds_provenance_status": "cached_without_capture",
+            "missing_reasons": ["odds_capture_not_available_at_cutoff"],
+        }
+    avail_utc = o_available_at.astimezone(UTC)
+    obs_utc = o_observed_at.astimezone(UTC)
+    if avail_utc < obs_utc or avail_utc > cutoff_utc:
+        return {
+            "odds_capture_id": None,
+            "odds_selection_ordinal": None,
+            "odds_provenance_status": "cached_without_capture",
+            "missing_reasons": ["odds_capture_not_available_at_cutoff"],
+        }
+
+    if (
+        str(o_event_id) != str(event_id)
+        or str(o_bookmaker).strip().lower() != str(bookmaker).strip().lower()
+        or str(o_market).strip() != str(market).strip()
+        or str(o_side).strip().upper() != str(side).strip().upper()
+        or abs(float(o_line) - float(line)) > 1e-6
+        or abs(float(o_price) - float(decimal_price)) > 1e-4
+    ):
+        return {
+            "odds_capture_id": None,
+            "odds_selection_ordinal": None,
+            "odds_provenance_status": "missing_reference",
+            "missing_reasons": ["odds_observation_selection_mismatch"],
+        }
+
+    if str(o_identity_status or "") == "ambiguous_name":
+        return {
+            "odds_capture_id": None,
+            "odds_selection_ordinal": None,
+            "odds_provenance_status": "missing_reference",
+            "missing_reasons": ["odds_player_identity_ambiguous"],
+        }
+
+    norm_name = normalize_name(player_name) if player_name else None
+    if nba_player_id is not None and o_nba_player_id is not None:
+        if int(o_nba_player_id) != int(nba_player_id):
+            return {
+                "odds_capture_id": None,
+                "odds_selection_ordinal": None,
+                "odds_provenance_status": "missing_reference",
+                "missing_reasons": ["odds_player_id_mismatch"],
+            }
+    elif norm_name is None or str(o_player_name_norm or "") != norm_name:
+        return {
+            "odds_capture_id": None,
+            "odds_selection_ordinal": None,
+            "odds_provenance_status": "missing_reference",
+            "missing_reasons": ["odds_player_name_mismatch"],
         }
 
     return {
-        "odds_capture_id": str(row[0]),
-        "odds_selection_ordinal": int(row[1]),
+        "odds_capture_id": str(o_capture_id),
+        "odds_selection_ordinal": int(o_selection_ordinal),
         "odds_provenance_status": "verified_observation",
         "missing_reasons": [],
     }

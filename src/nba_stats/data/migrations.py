@@ -17,7 +17,10 @@ import duckdb
 
 from nba_stats.data.injury_history import create_injury_history
 from nba_stats.data.odds_history import create_odds_history
-from nba_stats.data.prediction_history import create_prediction_history
+from nba_stats.data.prediction_history import (
+    create_odds_line_provenance,
+    create_prediction_history,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -136,6 +139,11 @@ MIGRATIONS: tuple[tuple[str, str, Callable[[duckdb.DuckDBPyConnection], None]], 
         "005_prediction_history",
         "Create append-only Point-in-Time prediction history and market bindings.",
         create_prediction_history,
+    ),
+    (
+        "006_odds_line_provenance",
+        "Create prop_line_provenance to propagate exact odds capture references per side (DATA-04).",
+        create_odds_line_provenance,
     ),
 )
 
