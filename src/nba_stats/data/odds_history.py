@@ -190,7 +190,11 @@ def latest_observation(
     player_name: str | None = None,
     line: float | None = None,
 ) -> dict[str, Any] | None:
-    """Look up one side at an inclusive cutoff. Unidentified or conflicting names fail closed."""
+    """Look up one side at an inclusive cutoff. Unidentified or conflicting names fail closed.
+
+    Price CLV must specify the exact `line` to avoid comparing different thresholds.
+    A prediction can reference the returned `(capture_id, selection_ordinal)`.
+    """
     if cutoff.utcoffset() is None:
         raise ValueError("El cutoff debe incluir zona horaria.")
     identities = {

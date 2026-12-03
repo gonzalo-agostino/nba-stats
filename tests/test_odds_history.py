@@ -265,6 +265,32 @@ def test_partial_capture_keeps_each_side_and_legacy_projection(tmp_path: Path):
         ).fetchall() == [("ambiguous_name", None)]
 
 
+def test_interrupted_request_batch_does_not_commit_earlier_responses(tmp_path: Path) -> None:
+    path = tmp_path / "test.duckdb"
+    service = OddsService(path, api_key="test-key")
+    today = nba_today()
+    events = [
+        {"id": event_id, "commence_time": f"{today}T23:00:00Z"}
+        for event_id in ("first", "second")
+    ]
+    first_response = _payload(("Over", 20.5, 1.91), ("Under", 20.5, 1.90))
+    with (
+        patch.object(service, "_fetch_events", return_value=events),
+        patch.object(
+            service, "_fetch_event_props",
+            side_effect=[first_response, RuntimeError("interrupted before commit")],
+        ) as fetch,
+        pytest.raises(RuntimeError, match="interrupted before commit"),
+    ):
+        service.fetch_and_cache_lines(today, (MARKET,), force_refresh=True)
+
+    assert fetch.call_count == 2
+    with duckdb.connect(str(path)) as con:
+        assert con.execute("SELECT count(*) FROM prop_lines").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM odds_observations").fetchone() == (0,)
+        assert con.execute("SELECT count(*) FROM odds_capture_availability").fetchone() == (0,)
+
+
 def test_migration_preserves_previous_data():
     with duckdb.connect() as con:
         with patch.object(migrations, "MIGRATIONS", migrations.MIGRATIONS[:-1]):

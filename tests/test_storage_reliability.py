@@ -20,6 +20,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import duckdb
+import pytest
 from fastapi.testclient import TestClient
 
 from nba_stats.api.app import create_app
@@ -52,7 +53,10 @@ TEST_AUTH_SECRET = "test-storage-reliability-secret-key-at-least-32-chars!"
 TEST_CRON_TOKEN = "test-cron-token-at-least-24-characters!"
 
 
-def test_odds_history_only_survives_failed_publication_and_restart(tmp_path: Path) -> None:
+@pytest.mark.parametrize("retry_path", ["/api/v1/sync", "/api/v1/storage/sync"])
+def test_odds_history_only_survives_failed_publication_and_restart(
+    tmp_path: Path, retry_path: str,
+) -> None:
     seed = tmp_path / "seed" / "nba.duckdb"
     _build_seed_db(seed)
     today = nba_today()
@@ -66,7 +70,7 @@ def test_odds_history_only_survives_failed_publication_and_restart(tmp_path: Pat
     remote.seed_from_db_path(seed)
     cfg = _make_settings(
         tmp_path / "writer", hf_dataset_repo="test/odds-history",
-        storage_sync_max_retries=0, storage_require_remote_durability=True,
+        auto_sync_enabled=False, storage_sync_max_retries=0, storage_require_remote_durability=True,
     )
     slate = MagicMock()
     slate.get_today_slate.return_value = {"game_date": today.isoformat(), "games": []}
@@ -88,7 +92,7 @@ def test_odds_history_only_survives_failed_publication_and_restart(tmp_path: Pat
                       "name": "Over", "point": 21.5, "price": 1.91}],
     }]}]}
     with (
-        patch.object(odds, "_fetch_events", return_value=events),
+        patch.object(odds, "_fetch_events", return_value=events) as list_events,
         patch.object(odds, "_fetch_event_props", return_value=payload) as fetch,
         patch.object(odds, "fetch_and_cache_game_odds", return_value=0),
     ):
@@ -123,7 +127,12 @@ def test_odds_history_only_survives_failed_publication_and_restart(tmp_path: Pat
         assert manager.has_pending_changes
         assert remote.fetch_manifest().record_counts["odds_observations"] == 0
         # Keep the local file and simulate process termination before shutdown's best-effort flush.
-        restarted = StorageManager(cfg, backend=remote, sleep_fn=lambda _: None)
+        restarted_app = create_app(
+            settings=cfg, storage_backend=remote, simulator=MagicMock(),
+            slate_service=slate, injury_service=injuries, odds_service=odds,
+            enable_scheduler=True,
+        )
+        restarted = restarted_app.state.hf_sync.manager
         assert restarted.initialize_on_startup().ok
         assert restarted.has_pending_changes
         with duckdb.connect(str(cfg.duckdb_path)) as con:
@@ -131,8 +140,16 @@ def test_odds_history_only_survives_failed_publication_and_restart(tmp_path: Pat
                 SELECT * FROM odds_observations JOIN odds_capture_availability USING (capture_id)
             """).fetchall() == captured
         remote.drop_response_after_commit = True
-        assert restarted.sync_to_remote("Retry captured odds").durable
+        with patch(
+            "nba_stats.api.app.sync_finished_games_from_cdn",
+            return_value={"games_ingested": 0, "player_logs_ingested": 0},
+        ):
+            retry = TestClient(restarted_app).post(retry_path, headers=headers)
+        assert retry.status_code == 200
+        assert retry.json()["persistence"]["durable"] is True
+        assert not restarted.has_pending_changes
         assert fetch.call_count == 2
+        assert list_events.call_count == 2
         assert remote.fetch_manifest().record_counts["odds_observations"] == 2
         assert remote.fetch_manifest().record_counts["odds_capture_availability"] == 1
 
