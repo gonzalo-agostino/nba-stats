@@ -53,3 +53,42 @@ Para el integrador, sin sobrescribir ROADMAP/AUDIT/HANDOFF: registrar 0.7 implem
 Implementación publicada: `dac60d62fc25159161c2731bfff85fdc0bfbc5a3` en origin/feat/phase-0-quality-gates. CI de ese candidato: https://github.com/gonzalo-agostino/nba-stats/actions/runs/47145346699. Comprobado por API: auditoría Python aprobada; TypeScript y build aprobados; job frontend falla en npm audit, como exige QG-01. Backend/Chromium todavía en ejecución al registrar esta evidencia. El commit documental posterior no modifica implementación; consultar los runs por el SHA final de la rama.
 
 Apertura Draft PR intentada con conector GitHub: HTTP 403 `Resource not accessible by integration`. No es rechazo de revisión automática: faltan permisos del conector para crear PRs. `gh` tampoco está autenticado. Enlace manual preparado contra la rama base aprobada: https://github.com/gonzalo-agostino/nba-stats/compare/feat/paper-trading-temporal-integrity...feat/phase-0-quality-gates?expand=1. Título: Fase 0.7: offline quality gates, coverage and Chromium contracts. Abrir como Draft. No se solicitó ni ejecutó merge.
+
+## QG-01 — Corrección focalizada (2026-12-03)
+
+Continuación autorizada sobre `0c7525cb1019c9d5f15923d87343ac67394fa461`. Los resultados anteriores se conservan como historia; QG-01 queda corregido localmente en esta revisión. [Evidencia JSON versionada](2026-12-03-qg01-evidence.json) contiene auditorías completas antes/después, cambios de versiones, precache y cobertura. No se modificaron controles de CI, pisos, aislamiento, negocio, StorageManager, migraciones ni Docker. La corrección independiente F-STORE-007 no está integrada aquí.
+
+### Diagnóstico actualizado
+
+Ejecutados desde raíz: `npm.cmd --prefix frontend ci`, `npm.cmd --prefix frontend audit --json`, `npm.cmd --prefix frontend ls --all --json` y `npm.cmd --prefix frontend explain cross-spawn glob minimatch vite-plugin-pwa workbox-build`. Consultadas versiones/dependencias/engines/peers mediante `npm view` y contrastados los advisories GitHub actuales el 2026-12-03.
+
+| Dependencia instalada inicialmente | Tipo / cadena | Advisory y severidad comprobada | Corrección publicada |
+|---|---|---|---|
+| cross-spawn 7.0.6 | Transitiva dev: vite-plugin-pwa → workbox-build → glob → foreground-child → cross-spawn | [GHSA-ghv9-86vm-4v8m](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), crítica, inyección de argumentos batch Windows; afecta >=7.0.0 <7.1.0 o <6.0.7 | 7.1.0 / 6.0.7; aquí se elimina la cadena que lo incorpora |
+| glob 11.1.0 | Transitiva dev: vite-plugin-pwa → workbox-build → glob | [GHSA-3g3m-2fjr-6pw4](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4), moderada; cancelación sin detener recorrido; >=9 <13.0.7 y 14.0.0–14.0.1 | 13.0.7 / 14.0.2 para este advisory; ver restricción adicional abajo |
+| minimatch 10.2.6 | Transitiva dev: vite-plugin-pwa → workbox-build → glob → minimatch | [GHSA-g3hv-75wg-m249](https://github.com/advisories/GHSA-g3hv-75wg-m249), moderada, amplificación de patrones >=7 <11.0.1; [GHSA-c859-jr93-m5j4](https://github.com/advisories/GHSA-c859-jr93-m5j4), moderada, escape no literal >=7.4 <=11.0.7 | 11.0.1 y 11.0.8 respectivamente; instalada finalmente 11.0.10 |
+| vite-plugin-pwa 2.0.0 | Directa dev | Moderada propagada desde workbox-build; sin advisory propio en la auditoría | Se conserva 2.0.0, última publicada consultada |
+| workbox-build 7.4.1 | Transitiva y peer de vite-plugin-pwa | Moderada propagada desde glob; sin advisory propio en la auditoría | Se conserva 7.4.1, última publicada consultada |
+
+La copia separada de minimatch 5.1.9 usada por filelist no está dentro de los rangos informados y se conserva. `npm audit` cuenta cinco paquetes afectados, con cuatro advisories originales; no son cinco fallos independientes. El build se ejecuta en Node y recorre archivos locales: el impacto corresponde a herramientas de desarrollo/build/CI, incluida exposición Windows si reciben argumentos no confiables. Estas dependencias no forman parte del runtime JavaScript del navegador. Esto no elimina el riesgo de supply chain ni prueba que ninguna aplicación que use esos paquetes sea explotable.
+
+### Selección y compatibilidad
+
+Único override, acotado: `overrides.workbox-build.glob = "14.0.6"`. Se retienen versiones y rangos de todas las dependencias directas. No se ejecutó audit fix ni se aceptaron excepciones.
+
+Justificación: Workbox 7.4.1 sigue declarando glob ^11.0.1; no ofrece actualización directa corregida. Downgradear vite-plugin-pwa a la versión que propone audit cambiaría el plugin principal y la cadena de generación PWA. glob 13.0.7 todavía declara minimatch ^10, que requeriría otra sustitución incompatible. La serie 14 declara minimatch 11 y conserva `require('glob').globSync(pattern, {cwd, follow, ignore})`, interfaz utilizada por Workbox (inspección de get-file-details.js y documentación de glob). Los cambios mayores incluyen eliminación de CLI y cambios de matcher/ignore; Workbox no usa CLI ni interfaces internas de matcher. [README oficial](https://github.com/isaacs/node-glob/blob/v14.0.6/README.md) y [changelog](https://github.com/isaacs/node-glob/blob/v14.0.6/changelog.md).
+
+Al evaluar 14.0.2 se detectó además [GHSA-qxr8-q827-836c](https://github.com/advisories/GHSA-qxr8-q827-836c), moderada, límites de expansión de patrones ignore, afecta 13.0.5–14.0.5 y se corrige en **14.0.6**. Por ello se fijó 14.0.6, mínimo de esa serie que cubre todos los advisories consultados, en lugar de saltar a glob 15. La cadena final elimina foreground-child y cross-spawn. Compatibilidad comprobada en Windows Node 24; CI usa Node 22. glob admite Node 18/20/>=22; minimatch admite 20/>=22; plugin PWA exige >=20.19 y admite Vite 6; Workbox exige >=20. Vite permanece 6.4.6.
+
+Lockfile: glob 11.1.0 → 14.0.6, minimatch 10.2.6 → 11.0.10, path-scurry 2.0.2 → 3.0.3, brace-expansion 5.1.0 → 5.1.2 y lru-cache anidado 11.5.3 → 11.5.4; nuevo @isaacs/nonrecursive-glob-match 1.1.0. Se retiran las herramientas CLI de glob y su cadena cross-spawn. Todos los cambios de versión quedan enumerados en evidencia JSON; sin actualización de React/Vite/TypeScript/Workbox/plugin PWA. Se usó npm install para reconciliar el lock: package-lock-only produjo inicialmente faltantes opcionales WASI al ejecutar npm ci; la instalación normal los reconcilió y la instalación limpia final pasó, sin añadir dependencias directas.
+
+### Validaciones de esta corrección
+
+- Instalación limpia `npm.cmd --prefix frontend ci`: OK; `npm audit --json`: **0 vulnerabilidades en todas las severidades**, frente a 1 crítica + 4 moderadas. `npm ls --all --json`: OK, sin dependencias inválidas; `npm explain` confirma el override y las versiones finales.
+- En frontend `npx.cmd tsc --noEmit` y `npm.cmd run build`: OK, Vite y generateSW. Precache antes/después: **12 entradas idénticas incluyendo revisiones**, runtime Workbox con mismo hash. Persiste aviso histórico de bundle >500 kB.
+- `uv run --no-sync python scripts/run_browser_contract.py`: **8/8 passed**, contratos nullable/client_contract=2, HTTP 409 y CORS real de la matriz; modal 422, ausencia de falso guardado exitoso, reintento con misma clave, SW controlador y aviso/actualización/recarga: OK, sin pageerrors. Backend comprueba además CORS rechazado y ninguna inserción ante 422.
+- `uv run --no-sync pytest -q --cov --cov-report=json --cov-report=xml --cov-report=html --junitxml=reports/pytest.xml`: **225 passed, 2 warnings**, 129.68s. Incluye seguridad, persistencia sintética, contratos e idempotencia. Protección global de red sin cambios.
+- Cobertura: **81.0444% líneas / 67.9152% ramas**; `uv run --no-sync python scripts/check_coverage.py`: OK, pisos globales y por módulo preservados.
+- Ruff: lista completa de ci.yml, OK. `git diff --check`: OK.
+
+Publicación en un commit independiente QG-01 sobre feat/phase-0-quality-gates. Consultar la [CI de esta rama](https://github.com/gonzalo-agostino/nba-stats/actions/workflows/ci.yml?query=branch%3Afeat%2Fphase-0-quality-gates) por el SHA publicado; el resultado y URL exacta se entregan tras verificar el run. El informe histórico conserva el bloqueo anterior sin presentarlo como resultado actual. Retirar el override cuando Workbox publique una cadena corregida compatible, después de repetir estos gates. La compatibilidad comprobada cubre la configuración actual; patrones nuevos requieren nueva validación. Siguen pendientes PWA instalada en dispositivos y repetición conjunta después de Release Engineering/F-STORE-007. Sin merge, producción, APIs pagas ni HF real.
