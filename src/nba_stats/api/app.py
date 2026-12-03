@@ -1102,8 +1102,11 @@ def create_app(
                 ref_d = None
         build_exclusions: list[dict[str, Any]] = []
         parlay_svc: ParlayService = state["parlay_service"]
-        ro_con = (
-            duckdb.connect(str(cfg.duckdb_path), read_only=True)
+        # Use the same connection mode as _connect_db() and service connections;
+        # DuckDB rejects mixing read_only=True with an open read-write connection
+        # to the same database file in the same process.
+        eval_con = (
+            duckdb.connect(str(cfg.duckdb_path))
             if cfg.duckdb_path.exists()
             else None
         )
@@ -1115,13 +1118,13 @@ def create_app(
                 ref_date=ref_d,
                 now_utc=utc_now(),
                 slate_meta=slate_meta,
-                con=ro_con,
+                con=eval_con,
                 storage_repo=parlay_svc.history_storage_repo,
                 exclusion_out=build_exclusions,
             )
         finally:
-            if ro_con is not None:
-                ro_con.close()
+            if eval_con is not None:
+                eval_con.close()
         if build_exclusions and cfg.duckdb_path.exists():
             try:
                 with PAPER_TRADING_WRITE_LOCK, duckdb.connect(str(cfg.duckdb_path)) as rw_con:

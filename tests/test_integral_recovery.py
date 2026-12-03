@@ -1,9 +1,14 @@
 """Requirement matrix for populated migration and persistence boundaries."""
 import json
+from datetime import UTC, datetime, timedelta
+from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
+from fastapi.testclient import TestClient
 
+from nba_stats.api.app import create_app
 from nba_stats.api.parlay import ParlayService
 from nba_stats.data.migrations import MIGRATIONS, run_migrations
 from nba_stats.data.preservation import CRITICAL_TABLES, validate_references
@@ -161,3 +166,42 @@ def test_integral_pending_histories_recover_original_timestamps(tmp_path):
     assert restarted.sync_to_remote("recovered pending").durable
     final_cfg, _ = manager(tmp_path, remote, "pending-final")
     assert contents(final_cfg.duckdb_path) == before
+
+
+def test_builder_coexists_with_service_connection_without_mutating_history(tmp_path):
+    cfg = _make_settings(tmp_path / "api", hf_dataset_repo="")
+    cfg.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    build(cfg.duckdb_path)
+    tipoff = datetime.now(UTC) + timedelta(days=1)
+    game_date = tipoff.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    slate = MagicMock()
+    slate.get_today_slate.return_value = {
+        "game_date": game_date, "source": "nba_cdn_live", "freshness": "fresh",
+        "stale": False, "fallback": False, "age_seconds": 0,
+        "games": [{"game_id": f"future-{n}", "game_state": "pre",
+                   "game_status": "Scheduled", "commence_time_utc": tipoff.isoformat(),
+                   "schedule_source": "nba_cdn_live"} for n in (1, 2)],
+    }
+    odds = MagicMock()
+    odds.build_prop_board.return_value = {"game_date": game_date, "items": [
+        {"id": f"future-pick-{n}", "game_id": f"future-{n}", "player_id": n,
+         "player_name": f"Synthetic Player {n}", "team_abbreviation": "AAA",
+         "opponent_abbreviation": "BBB", "stat": "pts", "recommended_side": "OVER",
+         "line": 10.5, "odds_decimal": 1.9, "bookmaker": "synthetic", "ml_projection": 12.,
+         "ml_edge": 1.5, "ml_agrees": True, "conviction_score": 80,
+         "l10": {"hits": 6, "total": 10, "pct": 60.}} for n in (1, 2)]}
+    app = create_app(settings=cfg, simulator=MagicMock(), odds_service=odds,
+                     slate_service=slate, injury_service=MagicMock())
+    with TestClient(app, raise_server_exceptions=False) as client:
+        before = contents(cfg.duckdb_path)
+        # Deterministic reproduction of an overlapping performance/service connection.
+        with duckdb.connect(str(cfg.duckdb_path)) as service_connection:
+            assert service_connection.execute("SELECT count(*) FROM tracked_picks").fetchone()[0]
+            response = client.post("/api/v1/props/build-parlay?client_contract=2", json={"target_odds": 3.5})
+        assert response.status_code == 200, response.text
+        assert response.json()["parlays"]
+        first = response.json()["parlays"][0]
+        assert first["estimated_prob_pct"] is None
+        assert first["implied_prob_pct"] is None
+        assert first["ev_pct"] is None
+        assert contents(cfg.duckdb_path) == before
