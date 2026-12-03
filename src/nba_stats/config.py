@@ -141,6 +141,20 @@ class Settings(BaseSettings):
     hf_dataset_repo: str | None = None
     hf_token: str | None = None
 
+    # Storage reliability & persistence controls (Fase 0.4)
+    storage_write_enabled: bool = True
+    storage_require_remote_durability: bool = True
+    storage_fail_closed_on_startup: bool = False
+    storage_allow_empty_bootstrap: bool = False
+    storage_auto_persist_migrations: bool = True
+    storage_require_manifest: bool = False
+    storage_sync_max_retries: int = 3
+    storage_sync_backoff_base_seconds: float = 0.75
+    storage_sync_backoff_max_seconds: float = 8.0
+    storage_sync_budget_seconds: float = 60.0
+    storage_http_timeout_seconds: float = 20.0
+    storage_writer_id: str | None = None
+
     # API security & authentication (fail-closed by default in production)
     app_env: str = "production"
     auth_password: str | None = None

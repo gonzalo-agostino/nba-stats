@@ -65,6 +65,8 @@ jobs:
             src/nba_stats/data/migrations.py \
             src/nba_stats/data/schema.py \
             src/nba_stats/data/cdn_sync.py \
+            src/nba_stats/data/storage.py \
+            src/nba_stats/data/hf_sync.py \
             src/nba_stats/agent/chat.py \
             src/nba_stats/agent/chat_verifier.py \
             src/nba_stats/agent/verifier.py \
@@ -73,6 +75,7 @@ jobs:
             tests/test_paper_trading.py \
             tests/test_chat.py \
             tests/test_agent.py \
+            tests/test_storage_reliability.py \
             scripts/verify_migration.py
 
   frontend:

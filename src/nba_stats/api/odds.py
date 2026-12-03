@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -36,6 +37,11 @@ from nba_stats.api.paper_trading import (
 )
 from nba_stats.api.slate import SlateService
 from nba_stats.data.schema import init_schema
+from nba_stats.data.storage import (
+    IdempotencyContext,
+    check_idempotency_in_tx,
+    record_idempotency_in_tx,
+)
 from nba_stats.simulator.what_if import WhatIfSimulator
 
 logger = logging.getLogger(__name__)
@@ -264,7 +270,7 @@ class OddsService:
             return 0
 
         if rows:
-            with self._connect_rw() as con:
+            with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
                 con.executemany(
                     """
                     INSERT OR REPLACE INTO game_odds (
@@ -414,7 +420,7 @@ class OddsService:
                         )
 
         if rows_to_insert:
-            with self._connect_rw() as con:
+            with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
                 con.executemany(
                     """
                     INSERT OR REPLACE INTO prop_lines (
@@ -1112,59 +1118,95 @@ class OddsService:
         status: str | None = None,
         actual_value: float | None = None,
         actor_role: str = "user",
+        *,
+        idempotency: IdempotencyContext | None = None,
+        on_commit: Callable[[], None] | None = None,
     ) -> dict[str, Any] | None:
         """Manually grade or reset a single tracked pick (0 Odds API credits).
 
-        Executes UPDATE + grading_audit_log INSERT atomically inside a single transaction.
+        Executes idempotency check + UPDATE + grading_audit_log INSERT + idempotency_keys INSERT
+        atomically inside a single DuckDB transaction.
         """
         if status is None and actual_value is None:
             raise ValueError("Debés indicar un estado (WIN/LOSS/PUSH/VOID/PENDING) o un valor real.")
 
         now_ts = utc_now_naive()
         with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
-            row = con.execute(
-                """
-                SELECT
-                    pick_id, CAST(game_date AS VARCHAR), game_id, player_id, player_name,
-                    team_abbreviation, opponent_abbreviation, stat, bookmaker,
-                    line, side, odds_decimal, projected_value, edge,
-                    status, actual_value, profit_units, grading_method, odds_source
-                FROM tracked_picks
-                WHERE pick_id = ?
-                LIMIT 1
-                """,
-                [pick_id],
-            ).fetchone()
-            if row is None:
-                return None
-
-            line = float(row[9])
-            side = str(row[10]).upper()
-            odds = float(row[11])
-            prev_status = str(row[14]) if row[14] is not None else None
-            prev_actual = float(row[15]) if row[15] is not None else None
-            prev_profit = float(row[16]) if row[16] is not None else None
-            prev_method = str(row[17]) if row[17] is not None else None
-            odds_source = str(row[18]) if row[18] is not None else "UNKNOWN"
-
-            clean_actual = round(float(actual_value), 2) if actual_value is not None else None
-            if status is not None:
-                new_status = str(status).strip().upper()
-            else:
-                assert clean_actual is not None
-                new_status = settle_pick_outcome(side, line, clean_actual)
-
-            profit = compute_pick_profit(new_status, odds, stake=1.0)
-            if new_status == "PENDING":
-                clean_actual = None
-                graded_at = None
-                new_method: str | None = None
-            else:
-                graded_at = now_ts
-                new_method = GRADING_METHOD_MANUAL
-
             con.execute("BEGIN TRANSACTION")
             try:
+                cached = check_idempotency_in_tx(con, idempotency)
+                if cached is not None:
+                    con.execute("ROLLBACK")
+                    return {
+                        **cached["response"],
+                        "_idempotent_replay": True,
+                        "_operation_id": cached["operation_id"],
+                    }
+
+                row = con.execute(
+                    """
+                    SELECT
+                        pick_id, CAST(game_date AS VARCHAR), game_id, player_id, player_name,
+                        team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                        line, side, odds_decimal, projected_value, edge,
+                        status, actual_value, profit_units, grading_method, odds_source
+                    FROM tracked_picks
+                    WHERE pick_id = ?
+                    LIMIT 1
+                    """,
+                    [pick_id],
+                ).fetchone()
+                if row is None:
+                    con.execute("ROLLBACK")
+                    return None
+
+                line = float(row[9])
+                side = str(row[10]).upper()
+                odds = float(row[11])
+                prev_status = str(row[14]) if row[14] is not None else None
+                prev_actual = float(row[15]) if row[15] is not None else None
+                prev_profit = float(row[16]) if row[16] is not None else None
+                prev_method = str(row[17]) if row[17] is not None else None
+                odds_source = str(row[18]) if row[18] is not None else "UNKNOWN"
+
+                clean_actual = round(float(actual_value), 2) if actual_value is not None else None
+                if status is not None:
+                    new_status = str(status).strip().upper()
+                else:
+                    assert clean_actual is not None
+                    new_status = settle_pick_outcome(side, line, clean_actual)
+
+                profit = compute_pick_profit(new_status, odds, stake=1.0)
+                if new_status == "PENDING":
+                    clean_actual = None
+                    graded_at = None
+                    new_method: str | None = None
+                else:
+                    graded_at = now_ts
+                    new_method = GRADING_METHOD_MANUAL
+
+                result_payload = {
+                    "pick_id": str(row[0]),
+                    "game_date": str(row[1])[:10],
+                    "game_id": str(row[2]) if row[2] is not None else None,
+                    "player_id": int(row[3]),
+                    "player_name": str(row[4]),
+                    "team_abbreviation": str(row[5]),
+                    "opponent_abbreviation": str(row[6]),
+                    "stat": str(row[7]),
+                    "bookmaker": str(row[8]),
+                    "line": line,
+                    "side": side,
+                    "odds_decimal": odds,
+                    "odds_source": odds_source,
+                    "projected_value": float(row[12]),
+                    "edge": float(row[13]),
+                    "status": new_status,
+                    "actual_value": clean_actual,
+                    "profit_units": profit,
+                    "grading_method": new_method,
+                }
+
                 con.execute(
                     """
                     UPDATE tracked_picks
@@ -1190,32 +1232,15 @@ class OddsService:
                     new_grading_method=new_method,
                     created_at=now_ts,
                 )
+                record_idempotency_in_tx(con, idempotency, result_payload, status_code=200)
                 con.execute("COMMIT")
             except Exception:
                 con.execute("ROLLBACK")
                 raise
+            if on_commit is not None:
+                on_commit()
 
-        return {
-            "pick_id": str(row[0]),
-            "game_date": str(row[1])[:10],
-            "game_id": str(row[2]) if row[2] is not None else None,
-            "player_id": int(row[3]),
-            "player_name": str(row[4]),
-            "team_abbreviation": str(row[5]),
-            "opponent_abbreviation": str(row[6]),
-            "stat": str(row[7]),
-            "bookmaker": str(row[8]),
-            "line": line,
-            "side": side,
-            "odds_decimal": odds,
-            "odds_source": odds_source,
-            "projected_value": float(row[12]),
-            "edge": float(row[13]),
-            "status": new_status,
-            "actual_value": clean_actual,
-            "profit_units": profit,
-            "grading_method": new_method,
-        }
+        return result_payload
 
     def get_performance_summary(
         self,

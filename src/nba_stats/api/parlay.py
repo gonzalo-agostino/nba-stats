@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import uuid
+from collections.abc import Callable
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,11 @@ from nba_stats.api.paper_trading import (
 )
 from nba_stats.api.schemas import ParlayBuildRequest, SaveParlayRequest
 from nba_stats.data.schema import init_schema
+from nba_stats.data.storage import (
+    IdempotencyContext,
+    check_idempotency_in_tx,
+    record_idempotency_in_tx,
+)
 
 
 def estimate_leg_probability(item: dict[str, Any]) -> float:
@@ -382,7 +388,13 @@ class ParlayService:
         init_schema(con)
         return con
 
-    def save_parlay(self, req: SaveParlayRequest) -> dict[str, Any]:
+    def save_parlay(
+        self,
+        req: SaveParlayRequest,
+        *,
+        idempotency: IdempotencyContext | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> dict[str, Any]:
         ref_date = date.fromisoformat(req.game_date[:10])
         parlay_id = f"parlay_{ref_date.isoformat()}_{uuid.uuid4().hex[:8]}"
         now_ts = utc_now_naive()
@@ -400,32 +412,7 @@ class ParlayService:
             dumped["graded_at"] = None
             legs_payload.append(dumped)
 
-        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
-            con.execute(
-                """
-                INSERT INTO tracked_parlays (
-                    parlay_id, game_date, label, target_odds, combined_odds,
-                    estimated_prob, stake_units, legs_json, status,
-                    legs_won, legs_lost, legs_void, legs_total,
-                    effective_odds, profit_units, created_at, graded_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, 0, ?, ?, NULL, ?, NULL)
-                """,
-                [
-                    parlay_id,
-                    ref_date,
-                    req.label.strip() or "Combinada",
-                    req.target_odds,
-                    round(float(req.combined_odds), 2),
-                    req.estimated_prob,
-                    round(float(req.stake_units), 2),
-                    json.dumps(legs_payload, ensure_ascii=False),
-                    len(legs_payload),
-                    round(float(req.combined_odds), 2),
-                    now_ts,
-                ],
-            )
-
-        return {
+        result_payload = {
             "parlay_id": parlay_id,
             "game_date": ref_date.isoformat(),
             "label": req.label.strip() or "Combinada",
@@ -434,15 +421,85 @@ class ParlayService:
             "status": "PENDING",
         }
 
-    def delete_parlay(self, parlay_id: str) -> bool:
         with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
-            existing = con.execute(
-                "SELECT COUNT(*) FROM tracked_parlays WHERE parlay_id = ?",
-                [parlay_id],
-            ).fetchall()[0][0]
-            if not existing:
-                return False
-            con.execute("DELETE FROM tracked_parlays WHERE parlay_id = ?", [parlay_id])
+            con.execute("BEGIN TRANSACTION")
+            try:
+                cached = check_idempotency_in_tx(con, idempotency)
+                if cached is not None:
+                    con.execute("ROLLBACK")
+                    return {
+                        **cached["response"],
+                        "_idempotent_replay": True,
+                        "_operation_id": cached["operation_id"],
+                    }
+
+                con.execute(
+                    """
+                    INSERT INTO tracked_parlays (
+                        parlay_id, game_date, label, target_odds, combined_odds,
+                        estimated_prob, stake_units, legs_json, status,
+                        legs_won, legs_lost, legs_void, legs_total,
+                        effective_odds, profit_units, created_at, graded_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', 0, 0, 0, ?, ?, NULL, ?, NULL)
+                    """,
+                    [
+                        parlay_id,
+                        ref_date,
+                        req.label.strip() or "Combinada",
+                        req.target_odds,
+                        round(float(req.combined_odds), 2),
+                        req.estimated_prob,
+                        round(float(req.stake_units), 2),
+                        json.dumps(legs_payload, ensure_ascii=False),
+                        len(legs_payload),
+                        round(float(req.combined_odds), 2),
+                        now_ts,
+                    ],
+                )
+                record_idempotency_in_tx(con, idempotency, result_payload, status_code=200)
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+            if on_commit is not None:
+                on_commit()
+
+        return result_payload
+
+    def delete_parlay(
+        self,
+        parlay_id: str,
+        *,
+        idempotency: IdempotencyContext | None = None,
+        on_commit: Callable[[], None] | None = None,
+    ) -> bool | dict[str, Any]:
+        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+            con.execute("BEGIN TRANSACTION")
+            try:
+                cached = check_idempotency_in_tx(con, idempotency)
+                if cached is not None:
+                    con.execute("ROLLBACK")
+                    return {
+                        **cached["response"],
+                        "_idempotent_replay": True,
+                        "_operation_id": cached["operation_id"],
+                    }
+                existing = con.execute(
+                    "SELECT COUNT(*) FROM tracked_parlays WHERE parlay_id = ?",
+                    [parlay_id],
+                ).fetchall()[0][0]
+                if not existing:
+                    con.execute("ROLLBACK")
+                    return False
+                con.execute("DELETE FROM tracked_parlays WHERE parlay_id = ?", [parlay_id])
+                resp_body = {"status": "deleted", "parlay_id": parlay_id}
+                record_idempotency_in_tx(con, idempotency, resp_body, status_code=200)
+                con.execute("COMMIT")
+            except Exception:
+                con.execute("ROLLBACK")
+                raise
+            if on_commit is not None:
+                on_commit()
             return True
 
     def grade_pending_parlays(
@@ -766,68 +823,102 @@ class ParlayService:
         status: str | None = None,
         actual_value: float | None = None,
         actor_role: str = "user",
+        *,
+        idempotency: IdempotencyContext | None = None,
+        on_commit: Callable[[], None] | None = None,
     ) -> dict[str, Any] | None:
-        """Manually grade a single leg of a saved parlay atomically with audit logging."""
+        """Manually grade a single leg of a saved parlay atomically with audit & idempotency."""
         if status is None and actual_value is None:
             raise ValueError("Debés indicar un estado o un valor real para la pata.")
 
         now_ts = utc_now_naive()
         now_iso = now_ts.isoformat() + "Z"
         with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
-            row = con.execute(
-                """
-                SELECT
-                    parlay_id, CAST(game_date AS VARCHAR), label, target_odds,
-                    combined_odds, estimated_prob, stake_units, legs_json,
-                    CAST(created_at AS VARCHAR)
-                FROM tracked_parlays
-                WHERE parlay_id = ?
-                LIMIT 1
-                """,
-                [parlay_id],
-            ).fetchone()
-            if row is None:
-                return None
-
-            legs: list[dict[str, Any]] = json.loads(row[7])
-            target_leg: dict[str, Any] | None = None
-            for lg in legs:
-                if str(lg.get("pick_id")) == pick_id:
-                    target_leg = lg
-                    break
-            if target_leg is None:
-                raise KeyError(f"Pata '{pick_id}' no encontrada en la combinada '{parlay_id}'.")
-
-            prev_leg_status = str(target_leg.get("status") or "PENDING")
-            prev_leg_actual = target_leg.get("actual_value")
-            prev_leg_method = target_leg.get("grading_method")
-
-            line = float(target_leg["line"])
-            side = str(target_leg["side"]).upper()
-            clean_actual = round(float(actual_value), 2) if actual_value is not None else None
-
-            if status is not None:
-                new_leg_status = str(status).strip().upper()
-            else:
-                assert clean_actual is not None
-                new_leg_status = settle_pick_outcome(side, line, clean_actual)
-
-            if new_leg_status not in VALID_PARLAY_LEG_STATUSES:
-                raise ValueError(f"Estado inválido: {new_leg_status}")
-
-            target_leg["status"] = new_leg_status
-            target_leg["actual_value"] = None if new_leg_status == "PENDING" else clean_actual
-            target_leg["grading_method"] = None if new_leg_status == "PENDING" else GRADING_METHOD_MANUAL
-            target_leg["graded_at"] = None if new_leg_status == "PENDING" else now_iso
-
-            stake = float(row[6] or 1.0)
-            summary = evaluate_parlay_legs(legs, stake)
-            new_status = summary["status"]
-            profit = summary["profit_units"]
-            graded_at = None if new_status == "PENDING" else now_ts
-
             con.execute("BEGIN TRANSACTION")
             try:
+                cached = check_idempotency_in_tx(con, idempotency)
+                if cached is not None:
+                    con.execute("ROLLBACK")
+                    return {
+                        **cached["response"],
+                        "_idempotent_replay": True,
+                        "_operation_id": cached["operation_id"],
+                    }
+
+                row = con.execute(
+                    """
+                    SELECT
+                        parlay_id, CAST(game_date AS VARCHAR), label, target_odds,
+                        combined_odds, estimated_prob, stake_units, legs_json,
+                        CAST(created_at AS VARCHAR)
+                    FROM tracked_parlays
+                    WHERE parlay_id = ?
+                    LIMIT 1
+                    """,
+                    [parlay_id],
+                ).fetchone()
+                if row is None:
+                    con.execute("ROLLBACK")
+                    return None
+
+                legs: list[dict[str, Any]] = json.loads(row[7])
+                target_leg: dict[str, Any] | None = None
+                for lg in legs:
+                    if str(lg.get("pick_id")) == pick_id:
+                        target_leg = lg
+                        break
+                if target_leg is None:
+                    con.execute("ROLLBACK")
+                    raise KeyError(f"Pata '{pick_id}' no encontrada en la combinada '{parlay_id}'.")
+
+                prev_leg_status = str(target_leg.get("status") or "PENDING")
+                prev_leg_actual = target_leg.get("actual_value")
+                prev_leg_method = target_leg.get("grading_method")
+
+                line = float(target_leg["line"])
+                side = str(target_leg["side"]).upper()
+                clean_actual = round(float(actual_value), 2) if actual_value is not None else None
+
+                if status is not None:
+                    new_leg_status = str(status).strip().upper()
+                else:
+                    assert clean_actual is not None
+                    new_leg_status = settle_pick_outcome(side, line, clean_actual)
+
+                if new_leg_status not in VALID_PARLAY_LEG_STATUSES:
+                    raise ValueError(f"Estado inválido: {new_leg_status}")
+
+                target_leg["status"] = new_leg_status
+                target_leg["actual_value"] = None if new_leg_status == "PENDING" else clean_actual
+                target_leg["grading_method"] = None if new_leg_status == "PENDING" else GRADING_METHOD_MANUAL
+                target_leg["graded_at"] = None if new_leg_status == "PENDING" else now_iso
+
+                stake = float(row[6] or 1.0)
+                summary = evaluate_parlay_legs(legs, stake)
+                new_status = summary["status"]
+                profit = summary["profit_units"]
+                graded_at = None if new_status == "PENDING" else now_ts
+
+                result_payload = {
+                    "parlay_id": str(row[0]),
+                    "game_date": str(row[1])[:10],
+                    "label": str(row[2]),
+                    "target_odds": float(row[3]) if row[3] is not None else None,
+                    "combined_odds": float(row[4]),
+                    "estimated_prob": float(row[5]) if row[5] is not None else None,
+                    "stake_units": stake,
+                    "legs": legs,
+                    "status": new_status,
+                    "legs_won": summary["legs_won"],
+                    "legs_lost": summary["legs_lost"],
+                    "legs_push": summary["legs_push"],
+                    "legs_void": summary["legs_void"],
+                    "legs_total": len(legs),
+                    "effective_odds": summary["effective_odds"],
+                    "profit_units": profit,
+                    "created_at": str(row[8])[:19],
+                }
+
                 con.execute(
                     """
                     UPDATE tracked_parlays
@@ -862,30 +953,15 @@ class ParlayService:
                     new_grading_method=target_leg["grading_method"],
                     created_at=now_ts,
                 )
+                record_idempotency_in_tx(con, idempotency, result_payload, status_code=200)
                 con.execute("COMMIT")
             except Exception:
                 con.execute("ROLLBACK")
                 raise
+            if on_commit is not None:
+                on_commit()
 
-        return {
-            "parlay_id": str(row[0]),
-            "game_date": str(row[1])[:10],
-            "label": str(row[2]),
-            "target_odds": float(row[3]) if row[3] is not None else None,
-            "combined_odds": float(row[4]),
-            "estimated_prob": float(row[5]) if row[5] is not None else None,
-            "stake_units": stake,
-            "legs": legs,
-            "status": new_status,
-            "legs_won": summary["legs_won"],
-            "legs_lost": summary["legs_lost"],
-            "legs_push": summary["legs_push"],
-            "legs_void": summary["legs_void"],
-            "legs_total": len(legs),
-            "effective_odds": summary["effective_odds"],
-            "profit_units": profit,
-            "created_at": str(row[8])[:19],
-        }
+        return result_payload
 
     def get_parlay_history(self, limit: int = 100) -> dict[str, Any]:
         """Return accumulated Win Rate, ROI, Yield, net units, and list of tracked parlays."""

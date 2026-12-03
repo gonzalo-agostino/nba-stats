@@ -42,7 +42,7 @@ LOCAL_DEV_ORIGINS = (
     "http://127.0.0.1:4173",
 )
 ALLOWED_CORS_METHODS = ["GET", "POST", "PATCH", "DELETE", "OPTIONS"]
-ALLOWED_CORS_HEADERS = ["Authorization", "Content-Type", "X-Cron-Token"]
+ALLOWED_CORS_HEADERS = ["Authorization", "Content-Type", "X-Cron-Token", "Idempotency-Key"]
 
 MIN_TOKEN_SECRET_LENGTH = 32
 MIN_CRON_TOKEN_LENGTH = 24

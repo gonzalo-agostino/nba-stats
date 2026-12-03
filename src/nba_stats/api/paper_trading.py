@@ -31,7 +31,6 @@ Conventions documented for NBA Stats Paper Trading (Phase 0.2):
 from __future__ import annotations
 
 import re
-import threading
 import uuid
 from datetime import UTC, date, datetime, timedelta, timezone
 from typing import Any
@@ -39,8 +38,10 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import duckdb
 
-# Process-wide lock serializing concurrent Paper Trading writes & grading within a single instance.
-PAPER_TRADING_WRITE_LOCK = threading.RLock()
+from nba_stats.data.storage import STORAGE_WRITE_LOCK
+
+# Process-wide lock serializing concurrent DuckDB/Paper Trading writes, migrations & snapshot capture.
+PAPER_TRADING_WRITE_LOCK = STORAGE_WRITE_LOCK
 
 # ---------------------------------------------------------------------------
 # Constants

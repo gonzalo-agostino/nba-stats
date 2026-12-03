@@ -245,6 +245,18 @@ DDL_STATEMENTS: tuple[str, ...] = (
         created_at TIMESTAMP NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS idempotency_keys (
+        idempotency_key VARCHAR NOT NULL,
+        endpoint VARCHAR NOT NULL,
+        request_hash VARCHAR NOT NULL,
+        operation_id VARCHAR NOT NULL,
+        status_code INTEGER NOT NULL,
+        response_json VARCHAR NOT NULL,
+        created_at TIMESTAMP NOT NULL,
+        PRIMARY KEY (idempotency_key, endpoint)
+    )
+    """,
 )
 
 

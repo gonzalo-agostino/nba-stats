@@ -402,6 +402,13 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
           const body = await res.json();
           if (typeof body?.detail === "string") {
             detail = body.detail;
+          } else if (
+            body?.detail &&
+            typeof body.detail === "object" &&
+            !Array.isArray(body.detail) &&
+            typeof (body.detail as { message?: unknown }).message === "string"
+          ) {
+            detail = String((body.detail as { message: string }).message);
           } else if (Array.isArray(body?.detail)) {
             detail = body.detail
               .map((d: { msg?: string; loc?: unknown[] }) =>
@@ -777,6 +784,59 @@ export function gradeTrackedPicks(
   return requestJson(`/api/v1/props/grade${qs}`, { method: "POST" });
 }
 
+export interface PersistenceConfirmation {
+  durable: boolean;
+  mode: "remote_confirmed" | "local_only" | "ephemeral_only";
+  status: string;
+  state: "CLEAN" | "DIRTY" | "SYNCING" | "SYNCED" | "ERROR" | "CONFLICT" | "RECOVERY_REQUIRED";
+  operation_id: string;
+  local_generation: number;
+  synced_generation: number;
+  remote_commit_sha?: string | null;
+  conflict_detected?: boolean;
+  error?: string | null;
+}
+
+export interface StorageStatusResponse {
+  state: "CLEAN" | "DIRTY" | "SYNCING" | "SYNCED" | "ERROR" | "CONFLICT" | "RECOVERY_REQUIRED";
+  recovery_status: string;
+  remote_enabled: boolean;
+  writes_enabled: boolean;
+  has_pending_changes: boolean;
+  has_pending_critical_writes: boolean;
+  local_generation: number;
+  synced_generation: number;
+  remote_commit_sha: string | null;
+  manifest_present: boolean;
+  schema_version: string | null;
+  pending_migrations: string[];
+  last_sync_at: string | null;
+  last_sync_duration_ms: number | null;
+  last_snapshot_size_bytes: number | null;
+  consecutive_failures: number;
+  last_error: string | null;
+  conflict_detected: boolean;
+}
+
+export function createIdempotencyKey(prefix: string): string {
+  const rand =
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 12)}`;
+  return `${prefix}_${rand}`.slice(0, 120);
+}
+
+export function fetchStorageStatus(): Promise<StorageStatusResponse> {
+  return requestJson<StorageStatusResponse>("/api/v1/storage/status");
+}
+
+export function triggerStorageSync(): Promise<{
+  status: string;
+  persistence: PersistenceConfirmation;
+}> {
+  return requestJson("/api/v1/storage/sync", { method: "POST" });
+}
+
 export interface ManualGradePayload {
   status?: "WIN" | "LOSS" | "PUSH" | "VOID" | "PENDING" | null;
   actual_value?: number | null;
@@ -784,12 +844,14 @@ export interface ManualGradePayload {
 
 export function manualGradePick(
   pickId: string,
-  payload: ManualGradePayload
-): Promise<TrackedPickItem> {
-  return requestJson<TrackedPickItem>(
+  payload: ManualGradePayload,
+  idempotencyKey?: string
+): Promise<TrackedPickItem & { persistence?: PersistenceConfirmation }> {
+  return requestJson<TrackedPickItem & { persistence?: PersistenceConfirmation }>(
     `/api/v1/props/picks/${encodeURIComponent(pickId)}/grade`,
     {
       method: "PATCH",
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       body: JSON.stringify(payload),
     }
   );
@@ -798,12 +860,14 @@ export function manualGradePick(
 export function manualGradeParlayLeg(
   parlayId: string,
   pickId: string,
-  payload: ManualGradePayload
-): Promise<TrackedParlayItem> {
-  return requestJson<TrackedParlayItem>(
+  payload: ManualGradePayload,
+  idempotencyKey?: string
+): Promise<TrackedParlayItem & { persistence?: PersistenceConfirmation }> {
+  return requestJson<TrackedParlayItem & { persistence?: PersistenceConfirmation }>(
     `/api/v1/props/parlays/${encodeURIComponent(parlayId)}/legs/${encodeURIComponent(pickId)}/grade`,
     {
       method: "PATCH",
+      headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
       body: JSON.stringify(payload),
     }
   );
@@ -1077,17 +1141,21 @@ export function buildParlay(req: ParlayBuildRequest): Promise<ParlayBuildRespons
   });
 }
 
-export function saveTrackedParlay(payload: {
-  game_date: string;
-  label: string;
-  target_odds?: number | null;
-  combined_odds: number;
-  estimated_prob?: number | null;
-  stake_units?: number;
-  legs: ParlayLeg[];
-}): Promise<{ parlay_id: string; status: string }> {
+export function saveTrackedParlay(
+  payload: {
+    game_date: string;
+    label: string;
+    target_odds?: number | null;
+    combined_odds: number;
+    estimated_prob?: number | null;
+    stake_units?: number;
+    legs: ParlayLeg[];
+  },
+  idempotencyKey?: string
+): Promise<{ parlay_id: string; status: string; persistence?: PersistenceConfirmation }> {
   return requestJson("/api/v1/props/parlays", {
     method: "POST",
+    headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
     body: JSON.stringify(payload),
   });
 }
@@ -1096,9 +1164,13 @@ export function fetchTrackedParlays(limit = 100): Promise<ParlayHistoryResponse>
   return requestJson<ParlayHistoryResponse>(`/api/v1/props/parlays?limit=${limit}`);
 }
 
-export function deleteTrackedParlay(parlayId: string): Promise<{ status: string }> {
+export function deleteTrackedParlay(
+  parlayId: string,
+  idempotencyKey?: string
+): Promise<{ status: string; persistence?: PersistenceConfirmation }> {
   return requestJson(`/api/v1/props/parlays/${encodeURIComponent(parlayId)}`, {
     method: "DELETE",
+    headers: idempotencyKey ? { "Idempotency-Key": idempotencyKey } : undefined,
   });
 }
 
