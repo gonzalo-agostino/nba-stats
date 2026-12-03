@@ -519,7 +519,8 @@ class HuggingFaceBackend:
                     force_download=True,
                     etag_timeout=min(10.0, self.http_timeout_seconds),
                 )
-                shutil.copy2(downloaded, dest_path)
+                shutil.copyfile(downloaded, dest_path)
+                os.chmod(dest_path, 0o644)
             return dest_path
         except Exception as exc:
             raise _classify_hf_exception(exc) from exc
@@ -1083,9 +1084,10 @@ class StorageManager:
                     wal_path = Path(f"{db_path}.wal")
                     if wal_path.exists():
                         wal_path.unlink()
-                    # Copy to same filesystem first so os.replace is atomic
+                    # Copy to same filesystem first so os.replace is atomic (use copyfile + writable mode)
                     staging_live = db_path.parent / f".nba.duckdb.staging.{uuid.uuid4().hex[:8]}"
-                    shutil.copy2(staged_db, staging_live)
+                    shutil.copyfile(staged_db, staging_live)
+                    os.chmod(staging_live, 0o644)
                     os.replace(staging_live, db_path)
 
                     # Run idempotent schema + migrations on restored DB
