@@ -39,10 +39,16 @@ from typing import Any, Protocol
 import duckdb
 
 from nba_stats.config import Settings
+from nba_stats.data import preservation
 from nba_stats.data.injury_history import recover_injury_history
 from nba_stats.data.migrations import MIGRATIONS, run_migrations
 from nba_stats.data.odds_history import recover_observations
 from nba_stats.data.prediction_history import recover_prediction_history
+from nba_stats.data.preservation import (
+    ALL_COUNTED_TABLES,
+    capture,
+    validate,
+)
 from nba_stats.data.schema import init_schema
 from nba_stats.data.temporal_integrity import recover_paper_trading_exclusions
 
@@ -55,44 +61,8 @@ STORAGE_WRITE_LOCK = threading.RLock()
 REMOTE_DB_PATH = "data/warehouse/nba.duckdb"
 REMOTE_MANIFEST_PATH = "data/warehouse/nba.duckdb.manifest.json"
 MANIFEST_FORMAT_VERSION = 1
+CRITICAL_TABLES = preservation.CRITICAL_TABLES
 
-CRITICAL_TABLES: tuple[str, ...] = (
-    "tracked_picks",
-    "tracked_parlays",
-    "grading_audit_log",
-    "schema_migrations",
-    "odds_observations",
-    "odds_capture_availability",
-    "injury_captures",
-    "injury_observations",
-    "injury_capture_availability",
-    "prediction_runs",
-    "prediction_snapshots",
-    "prediction_market_bindings",
-    "prediction_run_availability",
-    "paper_trading_exclusions",
-)
-ALL_COUNTED_TABLES: tuple[str, ...] = (
-    "tracked_picks",
-    "tracked_parlays",
-    "grading_audit_log",
-    "schema_migrations",
-    "games",
-    "player_game_logs",
-    "prop_lines",
-    "prop_line_provenance",
-    "game_odds",
-    "odds_observations",
-    "odds_capture_availability",
-    "injury_captures",
-    "injury_observations",
-    "injury_capture_availability",
-    "prediction_runs",
-    "prediction_snapshots",
-    "prediction_market_bindings",
-    "prediction_run_availability",
-    "paper_trading_exclusions",
-)
 REQUIRED_CORE_TABLES: frozenset[str] = frozenset(
     {
         "teams",
@@ -851,6 +821,7 @@ class StorageManager:
         self._last_snapshot_size_bytes: int | None = None
         self._last_snapshot_sha256: str | None = None
         self._baseline_counts: dict[str, int] = {}
+        self._preservation_baseline = {}
         self._consecutive_failures: int = 0
         self._last_error: str | None = None
         self._conflict_detected: bool = False
@@ -1103,6 +1074,12 @@ class StorageManager:
                         f"Validación de integridad falló al restaurar nba.duckdb: {sanitize_error_message(exc)}"
                     )
 
+                # Capture the verified remote baseline BEFORE migration/recovery changes.
+                try:
+                    preservation_baseline = capture(staged_db)
+                except (ValueError, duckdb.Error) as exc:
+                    return self._enter_recovery_required(sanitize_error_message(exc))
+
                 # Prepare the replacement before discarding the live DB or its WAL.
                 with STORAGE_WRITE_LOCK:
                     db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1128,6 +1105,9 @@ class StorageManager:
                                 recovered_exclusions = recover_paper_trading_exclusions(
                                     con, db_path, self.repo_id
                                 )
+                            if db_path.exists():
+                                # Checkpoint above makes this a stable local read under write lock.
+                                preservation.protect_unreconciled_core(db_path, staged_db)
                             post_migrations = [
                                 str(r[0])
                                 for r in con.execute(
@@ -1135,8 +1115,9 @@ class StorageManager:
                                 ).fetchall()
                             ]
                             con.execute("FORCE CHECKPOINT")
+                        validate(preservation_baseline, capture(staging_live, preservation_baseline))
                         os.replace(staging_live, db_path)
-                    except (duckdb.Error, OSError) as exc:
+                    except (duckdb.Error, OSError, ValueError) as exc:
                         return self._enter_recovery_required(
                             f"No se pudo preparar la restauración: {sanitize_error_message(exc)}"
                         )
@@ -1169,6 +1150,7 @@ class StorageManager:
                     self._manifest_present = manifest is not None
                     self._schema_version = post_schema_ver
                     self._baseline_counts = counts
+                    self._preservation_baseline = preservation_baseline
                     self._last_snapshot_size_bytes = db_path.stat().st_size
                     self._last_snapshot_sha256 = actual_sha
                     self._writes_enabled = bool(self.settings.storage_write_enabled)
@@ -1396,46 +1378,17 @@ class StorageManager:
                             error=err_msg,
                         )
 
-                # Safety guard: NEVER allow an empty DB or truncated append-only audit log to overwrite remote
-                audit_truncated = (
-                    baseline_counts.get("grading_audit_log", 0) > 0
-                    and snap.record_counts.get("grading_audit_log", 0)
-                    < baseline_counts.get("grading_audit_log", 0)
-                )
-                if (
-                    (
-                        baseline_counts.get("tracked_picks", 0) > 0
-                        and snap.record_counts.get("tracked_picks", 0) == 0
-                    )
-                    or (
-                        baseline_counts.get("games", 0) > 0
-                        and snap.record_counts.get("games", 0) == 0
-                    )
-                    or audit_truncated
-                    or snap.record_counts.get("odds_observations", 0)
-                    < baseline_counts.get("odds_observations", 0)
-                    or snap.record_counts.get("odds_capture_availability", 0)
-                    < baseline_counts.get("odds_capture_availability", 0)
-                    or snap.record_counts.get("injury_captures", 0)
-                    < baseline_counts.get("injury_captures", 0)
-                    or snap.record_counts.get("injury_observations", 0)
-                    < baseline_counts.get("injury_observations", 0)
-                    or snap.record_counts.get("injury_capture_availability", 0)
-                    < baseline_counts.get("injury_capture_availability", 0)
-                    or snap.record_counts.get("prediction_runs", 0)
-                    < baseline_counts.get("prediction_runs", 0)
-                    or snap.record_counts.get("prediction_snapshots", 0)
-                    < baseline_counts.get("prediction_snapshots", 0)
-                    or snap.record_counts.get("prediction_market_bindings", 0)
-                    < baseline_counts.get("prediction_market_bindings", 0)
-                    or snap.record_counts.get("prediction_run_availability", 0)
-                    < baseline_counts.get("prediction_run_availability", 0)
-                ):
-                    err_msg = (
-                        "Se bloqueó la subida porque el snapshot local aparece vacío o con "
-                        "truncamiento de tablas append-only (grading_audit_log, odds_observations, "
-                        "injury_history o prediction_history) respecto al baseline remoto."
-                    )
+                # Compare historical keys/content against the last verified durable snapshot.
+                try:
+                    candidate_baseline = capture(snap.path, self._preservation_baseline)
+                    validate(self._preservation_baseline, candidate_baseline)
+                    if baseline_counts.get("games", 0) and not snap.record_counts.get("games", 0):
+                        raise ValueError("Preservation violation: empty games")
+                    preservation.validate_references(snap.path)
+                    # Adopt newly added columns only after successful CAS publication.
+                    next_baseline = capture(snap.path)
+                except (ValueError, duckdb.Error) as exc:
+                    err_msg = sanitize_error_message(exc)
                     logger.error(err_msg)
                     with self._state_lock:
                         self._state = PersistenceState.RECOVERY_REQUIRED
@@ -1643,6 +1596,7 @@ class StorageManager:
                     self._manifest_present = True
                     self._schema_version = snap.schema_version
                     self._baseline_counts = dict(snap.record_counts)
+                    self._preservation_baseline = next_baseline
                     self._last_snapshot_sha256 = snap.sha256
                     self._last_snapshot_size_bytes = snap.size_bytes
                     self._last_sync_at = now_iso
