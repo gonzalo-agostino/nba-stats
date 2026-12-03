@@ -2,7 +2,7 @@ name: Release validation (no deployment)
 on:
   workflow_dispatch:
   push:
-    branches: [fix/phase-0-release-reproducibility]
+    branches: [fix/phase-0-release-reproducibility, "release/**"]
   pull_request:
     paths: [Dockerfile, .dockerignore, 'scripts/release/**', .github/workflows/release-validation.yml]
 permissions:
@@ -40,6 +40,11 @@ jobs:
           docker run --name release-gate --user root -v "$PWD/tests:/home/user/app/tests:ro" -v "$PWD/scripts:/home/user/app/scripts:ro" nba-release:validation uv sync --locked --no-cache
           docker commit release-gate nba-release:test-tools
           docker run --name release-tests --network none --user user -e APP_ENV=test -e HF_DATASET_REPO= -e HF_TOKEN= -e THE_ODDS_API_KEY= -v "$PWD/tests:/home/user/app/tests:ro" -v "$PWD/scripts:/home/user/app/scripts:ro" nba-release:test-tools python scripts/release/validate.py
+      - name: Preservation benchmark
+        run: |
+          for rows in 10000 100000 1000000; do
+            docker run --rm --network none -v "$PWD/scripts:/home/user/app/scripts:ro" nba-release:test-tools python scripts/benchmark_preservation.py --rows "$rows" > release-evidence/benchmark-$rows.json
+          done
       - name: Collect recovery evidence
         if: always()
         run: docker cp release-tests:/home/user/app/release-evidence/. release-evidence/ || true

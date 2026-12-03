@@ -104,3 +104,8 @@ Odds History (`src/nba_stats/data/odds_history.py`), Injury History (`src/nba_st
 ## Preservaci?n estructural F-STORE-007
 
 La pol?tica vigente en fix/storage-history-preservation se centraliza en data/preservation.py. Listas cr?ticas y conteos/manifiesto derivan del mismo registro; una tabla sin clasificaci?n bloquea publicaci?n. El baseline se construye del snapshot remoto verificado y fijado a SHA, comparando claves y contenido hist?rico inmutable, no solo conteos. Availability e idempotencia son persistentes; grading tiene columnas mutables expl?citas; combinadas requieren recibo DELETE_PARLAY para eliminaci?n; provenance actual sigue el refresco de la cuota. Tras CAS se adopta ?nicamente el snapshot publicado. Startup verifica que la recuperaci?n no cambie remoto y bloquea antes de reemplazar core local divergente. Detalles/costos en [informe](reports/2026-12-03-storage-history-preservation.md).
+
+
+## Integraci?n final Fase 0 (2026-12-03)
+
+Rama `release/phase-0-final`: merges storage ? quality gates ? release, sin conflictos. Estado: integrada en rama, validaci?n conjunta en curso; NO-GO t?cnico/producci?n por evidencias pendientes. QG-01/F-STORE-007 preservados; OPS-01/DEPLOY-01/DEPLOY-02 requieren cierre. Ver [informe de integraci?n](reports/2026-12-03-phase-0-final-integration.md) para resultados, l?mites, recuperaci?n y protocolo manual. No implica merge, despliegue ni cierre operativo.

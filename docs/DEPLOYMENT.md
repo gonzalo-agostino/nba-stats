@@ -93,3 +93,8 @@ Antes de promover: ejecutar suite y gate scripts/release/test_recovery.py sobre 
 Si startup detecta core local divergente, conserva el archivo local y bloquea restauraci?n: preservar copias local/remota, reconciliar manualmente por referencias y auditor?as y repetir validaci?n. Los historiales repo-scoped pendientes siguen recuper?ndose autom?ticamente sin inventar timestamps. No eliminar idempotencia: todav?a no existe TTL. Borrado leg?timo de combinadas produce recibo DELETE_PARLAY en la misma transacci?n.
 
 Las instrucciones hist?ricas de restauraci?n de un snapshot antiguo no autorizan sobrescribir el head durable con p?rdida de registros posteriores. Rollback debe preservar 001..007 y toda informaci?n posterior, y usar binario compatible con estas pol?ticas. No hay GO por esta correcci?n aislada: repetir Etapa F con Quality Gates integrados y autorizaci?n operativa. [Informe](reports/2026-12-03-storage-history-preservation.md).
+
+
+## Integraci?n final Fase 0 (2026-12-03)
+
+Rama `release/phase-0-final`: merges storage ? quality gates ? release, sin conflictos. Estado: integrada en rama, validaci?n conjunta en curso; NO-GO t?cnico/producci?n por evidencias pendientes. QG-01/F-STORE-007 preservados; OPS-01/DEPLOY-01/DEPLOY-02 requieren cierre. Ver [informe de integraci?n](reports/2026-12-03-phase-0-final-integration.md) para resultados, l?mites, recuperaci?n y protocolo manual. No implica merge, despliegue ni cierre operativo.

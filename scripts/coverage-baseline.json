@@ -57,6 +57,10 @@
     "src/nba_stats/data/temporal_integrity.py": {
       "lines": 86,
       "branches": 80
+    },
+    "src/nba_stats/data/preservation.py": {
+      "lines": 93,
+      "branches": 85
     }
   }
 }

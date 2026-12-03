@@ -4,7 +4,7 @@ on:
   pull_request:
     branches: [main, "feat/**"]
   push:
-    branches: [main, "fix/**", "feat/**"]
+    branches: [main, "fix/**", "feat/**", "release/**"]
 
 permissions:
   contents: read
@@ -71,6 +71,8 @@ jobs:
             src/nba_stats/data/migrations.py \
             src/nba_stats/data/schema.py \
             src/nba_stats/data/cdn_sync.py \
+            src/nba_stats/data/preservation.py \
+            tests/test_storage_preservation.py \
             src/nba_stats/data/storage.py \
             src/nba_stats/data/hf_sync.py \
             src/nba_stats/data/odds_history.py \

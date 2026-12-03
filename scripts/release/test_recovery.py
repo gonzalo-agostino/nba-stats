@@ -62,3 +62,30 @@ def test_007_exclusion_truncation_must_be_blocked(tmp_path):
     manager.mark_dirty("synthetic truncation", critical=True)
     result = manager.sync_to_remote("must reject exclusion loss")
     assert not result.durable, "BLOCKER: migration 007 exclusions can be truncated remotely"
+
+
+def test_populated_integral_publication_restart(tmp_path):
+    # Reuse the nonempty 001-007 matrix fixture; compare every field of every table.
+    from nba_stats.data.preservation import CRITICAL_TABLES, validate_references
+    from tests.test_storage_preservation import populate
+
+    seed = tmp_path / "integral.duckdb"
+    populate(seed)
+    validate_references(seed)
+    before = snapshot(seed)
+    assert all(before[t]["rows"] > 0 for t in CRITICAL_TABLES)
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed)
+    cfg = _make_settings(tmp_path / "writer", hf_dataset_repo="synthetic/integral",
+                         storage_sync_max_retries=0)
+    writer = StorageManager(cfg, backend=remote)
+    assert writer.initialize_on_startup().ok
+    assert snapshot(cfg.duckdb_path) == before
+    writer.mark_dirty("integral publication", critical=True)
+    remote.drop_response_after_commit = True
+    assert writer.sync_to_remote("integral lost response").durable
+    restored_cfg = _make_settings(tmp_path / "restored", hf_dataset_repo="synthetic/integral")
+    restored = StorageManager(restored_cfg, backend=remote)
+    assert restored.initialize_on_startup().ok
+    assert snapshot(restored_cfg.duckdb_path) == before
+    validate_references(restored_cfg.duckdb_path)

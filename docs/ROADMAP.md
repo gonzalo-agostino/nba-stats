@@ -588,3 +588,8 @@ Leer AGENTS/HANDOFF/ROADMAP/AUDIT; verificar rama y SHA en GitHub; auditar códi
 En fix/storage-history-preservation, desde c2b7d9e: preservaci?n estructural de claves/contenido hist?rico, idempotencia, disponibilidad y referencias; borrado de combinadas con recibo transaccional y protecci?n del core local divergente. Pertenece a persistencia 0.4 y cierre 0.6/0.7, sin iniciar Fase 1 ni alterar las 25 implementaciones. Pendiente integrar y repetir candidato definitivo de Release con Quality Gates. [Informe reproducible](reports/2026-12-03-storage-history-preservation.md).
 
 Publicaci?n comprobada: c?digo en `1701d33614d668c983c7f732de956328988f763b`, rama `fix/storage-history-preservation`, [Draft PR #7](https://github.com/gonzalo-agostino/nba-stats/pull/7). [CI 47151043149](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47151043149) **success** (Backend pytest/Ruff + Frontend TypeScript/build). F-STORE-007 corregido y validado en esta rama; pendiente revisi?n/integraci?n y repetici?n de Etapa F sobre candidato definitivo. No implica merge ni despliegue ni GO operativo.
+
+
+## Integraci?n final Fase 0 (2026-12-03)
+
+Rama `release/phase-0-final`: merges storage ? quality gates ? release, sin conflictos. Estado: integrada en rama, validaci?n conjunta en curso; NO-GO t?cnico/producci?n por evidencias pendientes. QG-01/F-STORE-007 preservados; OPS-01/DEPLOY-01/DEPLOY-02 requieren cierre. Ver [informe de integraci?n](reports/2026-12-03-phase-0-final-integration.md) para resultados, l?mites, recuperaci?n y protocolo manual. No implica merge, despliegue ni cierre operativo.

@@ -13,16 +13,19 @@ os.environ.update(
 out = Path(sys.argv[1] if len(sys.argv) > 1 else "release-evidence")
 out.mkdir(parents=True, exist_ok=True)
 commands = [
-    [sys.executable, "-m", "pytest", "-v", "--junitxml=" + str(out / "regressions.xml")],
+    [sys.executable, "-m", "pytest", "-v", "--cov", "--cov-report=json", "--cov-report=xml", "--junitxml=" + str(out / "regressions.xml")],
     [
         sys.executable,
         "-m",
         "pytest",
         "-v",
         "scripts/release/test_recovery.py",
+        "--confcutdir=.",
+        "-p", "tests.conftest",
         "--junitxml=" + str(out / "recovery.xml"),
     ],
 ]
+commands.append([sys.executable, "scripts/check_coverage.py"])
 failed = False
 for i, command in enumerate(commands):
     with (out / f"run-{i}.log").open("w", encoding="utf-8") as log:
