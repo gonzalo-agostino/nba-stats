@@ -13,7 +13,9 @@ COPY pyproject.toml uv.lock README.md ./
 COPY src ./src
 COPY configs ./configs
 # Editable install preserves config._project_root() and data paths.
-RUN uv sync --locked --no-dev --no-cache --python /usr/local/bin/python \
+RUN uv sync --locked --no-dev --no-cache --verbose --python /usr/local/bin/python > /home/user/build-resolution.log 2>&1 \
+    || (cat /home/user/build-resolution.log && exit 1)
+RUN true \
     && mkdir -p data/warehouse data/raw data/processed artifacts/models \
     && chown -R user:user /home/user/app
 USER user
