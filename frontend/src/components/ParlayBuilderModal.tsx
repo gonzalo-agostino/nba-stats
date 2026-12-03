@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   BookmarkCheck,
@@ -18,6 +18,7 @@ import {
 } from "lucide-react";
 import {
   buildParlay,
+  createIdempotencyKey,
   saveTrackedParlay,
   type ParlayBuildResponse,
   type ParlaySuggestion,
@@ -205,6 +206,8 @@ export function ParlayBuilderModal({
     }
   }
 
+  const saveIntentKeyRef = useRef<{ sig: string; key: string } | null>(null);
+
   async function handleSaveParlay() {
     if (!activeParlay || saving) return;
     setSaving(true);
@@ -217,7 +220,7 @@ export function ParlayBuilderModal({
         month: "2-digit",
         day: "2-digit",
       }).format(new Date());
-      await saveTrackedParlay({
+      const payload = {
         game_date: result?.game_date || gameDate || fallbackNbaDate,
         label: `${activeParlay.strategy} (${activeParlay.num_legs} patas)`,
         target_odds: activeParlay.target_odds,
@@ -225,9 +228,30 @@ export function ParlayBuilderModal({
         estimated_prob: activeParlay.estimated_prob_pct,
         stake_units: 1.0,
         legs: activeParlay.legs,
-      });
-      setSavedBanner("Combinada guardada en tu historial de Win Rate (se calificará automáticamente).");
+      };
+      const intentSig = `${payload.game_date}|${payload.label}|${payload.legs
+        .map((lg) => lg.pick_id)
+        .join(",")}`;
+      if (!saveIntentKeyRef.current || saveIntentKeyRef.current.sig !== intentSig) {
+        saveIntentKeyRef.current = {
+          sig: intentSig,
+          key: createIdempotencyKey("parlay_save"),
+        };
+      }
+      const saved = await saveTrackedParlay(payload, saveIntentKeyRef.current.key);
+      // Clear intent key only after server confirmed durability
+      saveIntentKeyRef.current = null;
+      const syncTxt =
+        saved.persistence?.mode === "remote_confirmed"
+          ? " · Persistencia remota confirmada"
+          : saved.persistence?.mode === "local_only"
+          ? " · Guardado local"
+          : "";
+      setSavedBanner(
+        `Combinada guardada en tu historial de Win Rate (se calificará automáticamente)${syncTxt}.`
+      );
     } catch (err) {
+      // Preserve saveIntentKeyRef on failure so manual retry reuses the exact same Idempotency-Key
       setError(err instanceof Error ? err.message : "Error guardando la combinada.");
     } finally {
       setSaving(false);

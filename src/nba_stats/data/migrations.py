@@ -89,11 +89,34 @@ def _migration_001_paper_trading_integrity(con: duckdb.DuckDBPyConnection) -> No
     )
 
 
+def _migration_002_storage_reliability_metadata(con: duckdb.DuckDBPyConnection) -> None:
+    """Create idempotency_keys table for safe retries of critical Paper Trading writes."""
+    con.execute(
+        """
+        CREATE TABLE IF NOT EXISTS idempotency_keys (
+            idempotency_key VARCHAR NOT NULL,
+            endpoint VARCHAR NOT NULL,
+            request_hash VARCHAR NOT NULL,
+            operation_id VARCHAR NOT NULL,
+            status_code INTEGER NOT NULL,
+            response_json VARCHAR NOT NULL,
+            created_at TIMESTAMP NOT NULL,
+            PRIMARY KEY (idempotency_key, endpoint)
+        )
+        """
+    )
+
+
 MIGRATIONS: tuple[tuple[str, str, Callable[[duckdb.DuckDBPyConnection], None]], ...] = (
     (
         "001_paper_trading_integrity",
         "Add grading_method and odds_source to tracked_picks and create append-only grading_audit_log.",
         _migration_001_paper_trading_integrity,
+    ),
+    (
+        "002_storage_reliability_metadata",
+        "Create idempotency_keys table for safe retries of critical writes (Fase 0.4).",
+        _migration_002_storage_reliability_metadata,
     ),
 )
 

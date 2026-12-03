@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
@@ -78,6 +79,15 @@ from nba_stats.config import Settings, load_ingestion_config
 from nba_stats.data.cdn_sync import sync_finished_games_from_cdn
 from nba_stats.data.hf_sync import HFStorageSync
 from nba_stats.data.ingest import run_ingestion
+from nba_stats.data.storage import (
+    IdempotencyConflictError,
+    IdempotencyContext,
+    IdempotencyStore,
+    PersistenceState,
+    RemoteStorageBackend,
+    StorageConflictError,
+    StorageWriteDisabledError,
+)
 from nba_stats.simulator.schemas import ScenarioRequest, SimulationResult
 from nba_stats.simulator.what_if import EntityResolutionError, WhatIfSimulator
 
@@ -91,10 +101,12 @@ def create_app(
     injury_service: InjuryService | None = None,
     odds_service: OddsService | None = None,
     enable_scheduler: bool = False,
+    storage_backend: RemoteStorageBackend | None = None,
 ) -> FastAPI:
     """Create and configure the FastAPI application."""
     cfg = settings or Settings()
-    hf_sync = HFStorageSync(settings=cfg)
+    hf_sync = HFStorageSync(settings=cfg, backend=storage_backend)
+    idempotency_store = IdempotencyStore(duckdb_path=cfg.duckdb_path)
 
     state: dict[str, Any] = {
         "simulator": simulator,
@@ -125,7 +137,18 @@ def create_app(
             )
         return state["agent_graph"]
 
+    def _assert_db_available_for_read() -> None:
+        if not cfg.duckdb_path.exists() and hf_sync.manager.state == PersistenceState.RECOVERY_REQUIRED:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": "Base de datos no disponible: la recuperación remota inicial falló (RECOVERY_REQUIRED).",
+                    "persistence": hf_sync.get_status(),
+                },
+            )
+
     def _connect_db() -> duckdb.DuckDBPyConnection:
+        _assert_db_available_for_read()
         return duckdb.connect(str(cfg.duckdb_path))
 
     def _get_latest_game_date() -> str | None:
@@ -199,6 +222,9 @@ def create_app(
 
         while True:
             try:
+                if not hf_sync.manager.writes_enabled:
+                    await asyncio.sleep(30 * 60)
+                    continue
                 now_et = _now_nba_et()
                 today = now_et.date()
 
@@ -225,6 +251,7 @@ def create_app(
                     )
                     if grade_res.get("graded", 0) > 0:
                         logger.info("Auto-scheduler: graded %d pending picks.", grade_res["graded"])
+                    hf_sync.mark_dirty("auto_scheduler_morning", critical=True)
                     await asyncio.to_thread(hf_sync.push_db, f"Auto-sync & grade ({today})")
                     last_morning_sync_day = today
 
@@ -250,6 +277,7 @@ def create_app(
                             snap.get("picks_registered", 0),
                             snap.get("lines_from_cache", False),
                         )
+                        hf_sync.mark_dirty("auto_scheduler_snapshot", critical=True)
                         await asyncio.to_thread(hf_sync.push_db, f"Auto-snapshot ({today})")
                     last_snapshot_day = today
 
@@ -276,6 +304,7 @@ def create_app(
                         or parlay_res.get("graded", 0) > 0
                         or parlay_res.get("legs_graded", 0) > 0
                     ):
+                        hf_sync.mark_dirty("auto_scheduler_late_night", critical=True)
                         await asyncio.to_thread(hf_sync.push_db, f"Late-night auto-grade ({today})")
                     last_night_sync_day = today
             except Exception as exc:  # noqa: BLE001
@@ -300,13 +329,12 @@ def create_app(
 
     @asynccontextmanager
     async def _lifespan(_app: FastAPI) -> AsyncIterator[None]:
-        if hf_sync.enabled:
-            await asyncio.to_thread(hf_sync.pull_on_startup)
+        await asyncio.to_thread(hf_sync.initialize_on_startup)
         task: asyncio.Task[None] | None = None
         warm_task: asyncio.Task[None] | None = None
         if enable_scheduler:
             warm_task = asyncio.create_task(_warm_caches_on_startup())
-            if cfg.auto_sync_enabled:
+            if cfg.auto_sync_enabled and hf_sync.manager.writes_enabled:
                 task = asyncio.create_task(_auto_scheduler_loop())
         try:
             yield
@@ -315,6 +343,15 @@ def create_app(
                 warm_task.cancel()
             if task is not None:
                 task.cancel()
+            if (
+                hf_sync.enabled
+                and hf_sync.manager.has_pending_changes
+                and hf_sync.manager.writes_enabled
+            ):
+                try:
+                    await asyncio.to_thread(hf_sync.sync_to_remote, "Best-effort shutdown flush")
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Best-effort shutdown flush failed: %s", exc)
 
     app = FastAPI(
         title="NBA Stats Analytics API",
@@ -322,6 +359,120 @@ def create_app(
         description="Real-time What-If NBA player stats simulator (LightGBM + SHAP + WOWY) and LangGraph agent.",
         lifespan=_lifespan,
     )
+    app.state.hf_sync = hf_sync
+
+    def _assert_storage_writable() -> None:
+        try:
+            hf_sync.assert_writes_allowed()
+        except StorageConflictError as exc:
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": str(exc),
+                    "persistence": hf_sync.get_status(),
+                },
+            ) from exc
+        except StorageWriteDisabledError as exc:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": str(exc),
+                    "persistence": hf_sync.get_status(),
+                },
+            ) from exc
+
+    def _confirm_durable_sync(
+        commit_message: str,
+        *,
+        operation_id: str | None = None,
+        target_generation: int | None = None,
+        critical: bool = True,
+    ) -> dict[str, Any]:
+        sync_res = hf_sync.sync_to_remote(
+            commit_message=commit_message,
+            operation_id=operation_id,
+            target_generation=target_generation,
+        )
+        payload = sync_res.to_api_dict()
+        if sync_res.status == "CONFLICT":
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "message": (
+                        "Conflicto de versión remota: otro escritor publicó una versión más reciente. "
+                        "Tus cambios locales se preservaron pero NO se sobrescribió el almacenamiento remoto."
+                    ),
+                    "persistence": payload,
+                },
+            )
+        if not sync_res.durable and cfg.storage_require_remote_durability and critical:
+            raise HTTPException(
+                status_code=503,
+                detail={
+                    "message": (
+                        "La operación se guardó en el almacenamiento local efímero, pero NO se pudo "
+                        "confirmar en el almacenamiento remoto durable. Reintentá o revisá el estado de persistencia."
+                    ),
+                    "persistence": payload,
+                },
+            )
+        return payload
+
+    def _extract_idempotency_key(http_request: Request) -> str | None:
+        raw = (http_request.headers.get("idempotency-key") or "").strip()
+        if not raw:
+            return None
+        if len(raw) > 128:
+            raise HTTPException(status_code=400, detail="Idempotency-Key excede el límite de 128 caracteres.")
+        return raw
+
+    def _build_idempotency_ctx(
+        *,
+        http_request: Request,
+        endpoint: str,
+        payload_for_hash: Any,
+        operation_id: str,
+    ) -> IdempotencyContext | None:
+        idem_key = _extract_idempotency_key(http_request)
+        if not idem_key:
+            return None
+        return IdempotencyContext(
+            key=idem_key,
+            endpoint=endpoint,
+            request_hash=idempotency_store.hash_payload(payload_for_hash),
+            operation_id=operation_id,
+        )
+
+    def _finalize_idempotent_replay(
+        replay_raw: dict[str, Any],
+        *,
+        commit_message: str,
+    ) -> dict[str, Any]:
+        replay_resp = {k: v for k, v in replay_raw.items() if not k.startswith("_")}
+        op_id = str(replay_raw.get("_operation_id") or f"op_{uuid.uuid4().hex[:12]}")
+        if hf_sync.enabled and hf_sync.manager.has_pending_changes:
+            persistence = _confirm_durable_sync(
+                commit_message=f"{commit_message} (idempotent retry)",
+                operation_id=op_id,
+                critical=True,
+            )
+        else:
+            st = hf_sync.get_status()
+            persistence = {
+                "durable": True,
+                "mode": "remote_confirmed" if hf_sync.enabled else "local_only",
+                "status": "IDEMPOTENT_REPLAY",
+                "state": st["state"],
+                "operation_id": op_id,
+                "local_generation": st["local_generation"],
+                "synced_generation": st["synced_generation"],
+                "remote_commit_sha": st["remote_commit_sha"],
+                "conflict_detected": st["conflict_detected"],
+                "error": None,
+            }
+        replay_resp["persistence"] = persistence
+        replay_resp["idempotent_replay"] = True
+        return replay_resp
 
     auth_manager = AuthManager(settings=cfg)
     rate_limiter = InMemoryRateLimiter(enabled=cfg.rate_limit_enabled)
@@ -368,8 +519,37 @@ def create_app(
         )
 
     @app.get("/api/v1/health")
-    def health() -> dict[str, str | None]:
-        return {"status": "ok", "latest_game_date": _get_latest_game_date()}
+    def health() -> dict[str, Any]:
+        flags = hf_sync.get_public_health_flags()
+        return {
+            "status": "ok" if flags["storage_ready"] else "degraded",
+            "latest_game_date": _get_latest_game_date(),
+            "storage_ready": flags["storage_ready"],
+        }
+
+    @app.get(
+        "/api/v1/storage/status",
+        dependencies=[require_user_auth],
+    )
+    def storage_status() -> dict[str, Any]:
+        """Return sanitized persistence, recovery, and remote sync diagnostics (private)."""
+        return hf_sync.get_status()
+
+    @app.post(
+        "/api/v1/storage/sync",
+        dependencies=[limit_sync_admin],
+    )
+    def storage_sync_retry(
+        principal: AuthPrincipal = require_operator_auth,
+    ) -> dict[str, Any]:
+        """Manually retry pushing pending local DuckDB changes to durable remote storage."""
+        _assert_storage_writable()
+        with in_flight.acquire("storage_sync", "Ya hay una sincronización de almacenamiento en curso."):
+            persistence = _confirm_durable_sync(
+                commit_message=f"Manual storage sync ({principal.role})",
+                critical=True,
+            )
+            return {"status": "ok", "persistence": persistence}
 
     @app.get("/api/v1/auth/status", response_model=AuthStatusResponse)
     def auth_status(request: Request) -> AuthStatusResponse:
@@ -428,6 +608,7 @@ def create_app(
         principal: AuthPrincipal = require_operator_auth,
     ) -> dict[str, Any]:
         """Run incremental ingestion for the active season and invalidate in-memory caches."""
+        _assert_storage_writable()
         with in_flight.acquire("sync", "Ya hay una sincronización en curso. Esperá a que finalice."):
             try:
                 sync_info = _run_incremental_sync()
@@ -445,19 +626,34 @@ def create_app(
             parlay_grade_summary = state["parlay_service"].grade_pending_parlays(
                 actor_role=principal.role,
             )
-            hf_sync.push_db(commit_message="API sync & grade")
+            has_critical = (
+                grade_summary.get("graded", 0) > 0
+                or parlay_grade_summary.get("graded", 0) > 0
+                or parlay_grade_summary.get("legs_graded", 0) > 0
+            )
+            has_any_change = has_critical or sync_info.get("games_ingested", 0) > 0
+            op_gen: int | None = None
+            if has_any_change:
+                op_gen = hf_sync.mark_dirty("api_sync_and_grade", critical=has_critical)
+            persistence = _confirm_durable_sync(
+                commit_message="API sync & grade",
+                target_generation=op_gen,
+                critical=has_critical or hf_sync.manager.has_pending_changes,
+            )
 
             return {
                 "status": "ok",
                 **sync_info,
                 "graded_picks": grade_summary,
                 "graded_parlays": parlay_grade_summary,
+                "persistence": persistence,
             }
 
     @app.get("/api/v1/props/lines")
     def get_prop_lines(
         game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD."),
     ) -> dict[str, Any]:
+        _assert_db_available_for_read()
         svc: OddsService = state["odds_service"]
         try:
             ref_date = date.fromisoformat(game_date[:10]) if game_date else nba_today()
@@ -481,6 +677,7 @@ def create_app(
         min_edge: float | None = Query(default=None, ge=0.5, le=10.0),
     ) -> dict[str, Any]:
         """Auto-fetch market prop lines, run ML projections, and register high-edge picks."""
+        _assert_storage_writable()
         svc: OddsService = state["odds_service"]
         markets = FULL_MARKETS if mode.lower() == "full" else SAVER_MARKETS
         with in_flight.acquire("snapshot", "Ya hay una captura de líneas en curso. Esperá a que finalice."):
@@ -494,8 +691,6 @@ def create_app(
                     force_refresh=force_refresh,
                     min_edge_override=min_edge,
                 )
-                hf_sync.push_db(commit_message=f"API snapshot ({result.get('game_date')})")
-                return result
             except ValueError as exc:
                 logger.warning("Snapshot validation/config error: %s", exc)
                 raise HTTPException(
@@ -508,6 +703,16 @@ def create_app(
                     status_code=500,
                     detail="Error interno al capturar líneas de mercado.",
                 ) from exc
+
+            op_gen: int | None = None
+            if result.get("picks_registered", 0) > 0 or not result.get("lines_from_cache", True):
+                op_gen = hf_sync.mark_dirty("props_snapshot", critical=True)
+            persistence = _confirm_durable_sync(
+                commit_message=f"API snapshot ({result.get('game_date')})",
+                target_generation=op_gen,
+                critical=True,
+            )
+            return {**result, "persistence": persistence}
 
     @app.post(
         "/api/v1/props/grade",
@@ -528,6 +733,9 @@ def create_app(
                 status_code=403,
                 detail="El token de tareas programadas no puede sobrescribir calificaciones manuales ni históricas UNKNOWN.",
             )
+
+        if not dry_run:
+            _assert_storage_writable()
 
         svc: OddsService = state["odds_service"]
         parlay_svc: ParlayService = state["parlay_service"]
@@ -559,24 +767,32 @@ def create_app(
                 override_unknown=override_unknown,
                 dry_run=dry_run,
             )
-            if not dry_run and (
+            persistence: dict[str, Any] | None = None
+            changed = (
                 synced_logs > 0
                 or res.get("graded", 0) > 0
                 or res.get("reset_to_pending", 0) > 0
                 or parlay_res.get("graded", 0) > 0
                 or parlay_res.get("legs_graded", 0) > 0
                 or force_regrade
-            ):
-                hf_sync.push_db(
-                    commit_message=f"API {'regrade' if force_regrade else 'grade'} ({res['graded']} picks, {parlay_res['graded']} parlays)"
+            )
+            if not dry_run and changed:
+                op_gen = hf_sync.mark_dirty("props_grade", critical=True)
+                persistence = _confirm_durable_sync(
+                    commit_message=f"API {'regrade' if force_regrade else 'grade'} ({res['graded']} picks, {parlay_res['graded']} parlays)",
+                    target_generation=op_gen,
+                    critical=True,
                 )
-            return {
+            out_payload: dict[str, Any] = {
                 **res,
                 "parlays": parlay_res,
                 "synced_logs": synced_logs,
                 "latest_game_date": _get_latest_game_date(),
                 "sync_error": sync_error,
             }
+            if persistence is not None:
+                out_payload["persistence"] = persistence
+            return out_payload
 
     @app.patch(
         "/api/v1/props/picks/{pick_id}/grade",
@@ -585,9 +801,24 @@ def create_app(
     def manual_grade_tracked_pick(
         pick_id: str,
         request: ManualGradePickRequest,
+        http_request: Request,
         principal: AuthPrincipal = require_user_auth,
     ) -> dict[str, Any]:
         """Manually grade or reset a single tracked pick (0 Odds API credits)."""
+        _assert_storage_writable()
+        endpoint_key = f"PATCH:/api/v1/props/picks/{pick_id}/grade"
+        op_id = f"op_{uuid.uuid4().hex[:12]}"
+        idem_ctx = _build_idempotency_ctx(
+            http_request=http_request,
+            endpoint=endpoint_key,
+            payload_for_hash={"pick_id": pick_id, **request.model_dump()},
+            operation_id=op_id,
+        )
+        op_gen_box: list[int] = []
+
+        def _on_commit() -> None:
+            op_gen_box.append(hf_sync.mark_dirty("manual_grade_pick", critical=True))
+
         svc: OddsService = state["odds_service"]
         try:
             updated = svc.manual_grade_pick(
@@ -595,14 +826,28 @@ def create_app(
                 status=request.status,
                 actual_value=request.actual_value,
                 actor_role=principal.role,
+                idempotency=idem_ctx,
+                on_commit=_on_commit,
             )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             logger.warning("Manual grade pick validation error: %s", exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="Pick no encontrado.")
-        hf_sync.push_db(commit_message=f"Manual grade pick ({pick_id} -> {updated['status']})")
-        return updated
+        if updated.get("_idempotent_replay"):
+            return _finalize_idempotent_replay(
+                updated,
+                commit_message=f"Manual grade pick ({pick_id})",
+            )
+        persistence = _confirm_durable_sync(
+            commit_message=f"Manual grade pick ({pick_id} -> {updated['status']})",
+            operation_id=op_id,
+            target_generation=op_gen_box[0] if op_gen_box else None,
+            critical=True,
+        )
+        return {**updated, "persistence": persistence}
 
     @app.patch(
         "/api/v1/props/parlays/{parlay_id}/legs/{pick_id}/grade",
@@ -612,9 +857,24 @@ def create_app(
         parlay_id: str,
         pick_id: str,
         request: ManualGradePickRequest,
+        http_request: Request,
         principal: AuthPrincipal = require_user_auth,
     ) -> dict[str, Any]:
         """Manually grade a single leg of a saved parlay and recompute its status/ROI."""
+        _assert_storage_writable()
+        endpoint_key = f"PATCH:/api/v1/props/parlays/{parlay_id}/legs/{pick_id}/grade"
+        op_id = f"op_{uuid.uuid4().hex[:12]}"
+        idem_ctx = _build_idempotency_ctx(
+            http_request=http_request,
+            endpoint=endpoint_key,
+            payload_for_hash={"parlay_id": parlay_id, "pick_id": pick_id, **request.model_dump()},
+            operation_id=op_id,
+        )
+        op_gen_box: list[int] = []
+
+        def _on_commit() -> None:
+            op_gen_box.append(hf_sync.mark_dirty("manual_grade_parlay_leg", critical=True))
+
         parlay_svc: ParlayService = state["parlay_service"]
         try:
             updated = parlay_svc.manual_grade_leg(
@@ -623,7 +883,11 @@ def create_app(
                 status=request.status,
                 actual_value=request.actual_value,
                 actor_role=principal.role,
+                idempotency=idem_ctx,
+                on_commit=_on_commit,
             )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except ValueError as exc:
             logger.warning("Manual grade parlay leg validation error: %s", exc)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -632,10 +896,18 @@ def create_app(
             raise HTTPException(status_code=404, detail="Pata no encontrada en la combinada.") from exc
         if updated is None:
             raise HTTPException(status_code=404, detail="Combinada no encontrada.")
-        hf_sync.push_db(
-            commit_message=f"Manual grade parlay leg ({parlay_id}/{pick_id} -> {updated['status']})"
+        if updated.get("_idempotent_replay"):
+            return _finalize_idempotent_replay(
+                updated,
+                commit_message=f"Manual grade parlay leg ({parlay_id}/{pick_id})",
+            )
+        persistence = _confirm_durable_sync(
+            commit_message=f"Manual grade parlay leg ({parlay_id}/{pick_id} -> {updated['status']})",
+            operation_id=op_id,
+            target_generation=op_gen_box[0] if op_gen_box else None,
+            critical=True,
         )
-        return updated
+        return {**updated, "persistence": persistence}
 
     @app.post(
         "/api/v1/props/build-parlay",
@@ -664,6 +936,7 @@ def create_app(
         limit: int = Query(default=100, ge=10, le=300),
     ) -> dict[str, Any]:
         """Return saved parlays history, Win Rate, ROI, and net units (private)."""
+        _assert_db_available_for_read()
         parlay_svc: ParlayService = state["parlay_service"]
         return parlay_svc.get_parlay_history(limit=limit)
 
@@ -671,25 +944,91 @@ def create_app(
         "/api/v1/props/parlays",
         dependencies=[require_user_auth, limit_paper_write],
     )
-    def save_tracked_parlay(request: SaveParlayRequest) -> dict[str, Any]:
+    def save_tracked_parlay(
+        request: SaveParlayRequest,
+        http_request: Request,
+    ) -> dict[str, Any]:
         """Save a parlay to DuckDB for automatic Win Rate/ROI tracking."""
+        _assert_storage_writable()
+        endpoint_key = "POST:/api/v1/props/parlays"
+        op_id = f"op_{uuid.uuid4().hex[:12]}"
+        idem_ctx = _build_idempotency_ctx(
+            http_request=http_request,
+            endpoint=endpoint_key,
+            payload_for_hash=request.model_dump(),
+            operation_id=op_id,
+        )
+        op_gen_box: list[int] = []
+
+        def _on_commit() -> None:
+            op_gen_box.append(hf_sync.mark_dirty("save_parlay", critical=True))
+
         parlay_svc: ParlayService = state["parlay_service"]
-        saved = parlay_svc.save_parlay(request)
-        hf_sync.push_db(commit_message=f"Save parlay ({saved['parlay_id']})")
-        return saved
+        try:
+            saved = parlay_svc.save_parlay(
+                request,
+                idempotency=idem_ctx,
+                on_commit=_on_commit,
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if saved.get("_idempotent_replay"):
+            return _finalize_idempotent_replay(saved, commit_message="Save parlay")
+        persistence = _confirm_durable_sync(
+            commit_message=f"Save parlay ({saved['parlay_id']})",
+            operation_id=op_id,
+            target_generation=op_gen_box[0] if op_gen_box else None,
+            critical=True,
+        )
+        return {**saved, "persistence": persistence}
 
     @app.delete(
         "/api/v1/props/parlays/{parlay_id}",
         dependencies=[require_user_auth, limit_paper_write],
     )
-    def delete_tracked_parlay(parlay_id: str) -> dict[str, Any]:
+    def delete_tracked_parlay(
+        parlay_id: str,
+        http_request: Request,
+    ) -> dict[str, Any]:
         """Delete a saved parlay from DuckDB."""
+        _assert_storage_writable()
+        endpoint_key = f"DELETE:/api/v1/props/parlays/{parlay_id}"
+        op_id = f"op_{uuid.uuid4().hex[:12]}"
+        idem_ctx = _build_idempotency_ctx(
+            http_request=http_request,
+            endpoint=endpoint_key,
+            payload_for_hash={"parlay_id": parlay_id},
+            operation_id=op_id,
+        )
+        op_gen_box: list[int] = []
+
+        def _on_commit() -> None:
+            op_gen_box.append(hf_sync.mark_dirty("delete_parlay", critical=True))
+
         parlay_svc: ParlayService = state["parlay_service"]
-        deleted = parlay_svc.delete_parlay(parlay_id)
+        try:
+            deleted = parlay_svc.delete_parlay(
+                parlay_id,
+                idempotency=idem_ctx,
+                on_commit=_on_commit,
+            )
+        except IdempotencyConflictError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        if isinstance(deleted, dict) and deleted.get("_idempotent_replay"):
+            return _finalize_idempotent_replay(
+                deleted,
+                commit_message=f"Delete parlay ({parlay_id})",
+            )
         if not deleted:
             raise HTTPException(status_code=404, detail="Combinada no encontrada.")
-        hf_sync.push_db(commit_message=f"Delete parlay ({parlay_id})")
-        return {"status": "deleted", "parlay_id": parlay_id}
+        resp_body = {"status": "deleted", "parlay_id": parlay_id}
+        persistence = _confirm_durable_sync(
+            commit_message=f"Delete parlay ({parlay_id})",
+            operation_id=op_id,
+            target_generation=op_gen_box[0] if op_gen_box else None,
+            critical=True,
+        )
+        return {**resp_body, "persistence": persistence}
 
     @app.post(
         "/api/v1/props/parlays/grade",
@@ -699,11 +1038,18 @@ def create_app(
         principal: AuthPrincipal = require_operator_auth,
     ) -> dict[str, Any]:
         """Grade all PENDING saved parlays (and pending legs) against actual NBA boxscores."""
+        _assert_storage_writable()
         parlay_svc: ParlayService = state["parlay_service"]
         with in_flight.acquire("grade", "Ya hay una calificación en curso. Esperá a que finalice."):
             res = parlay_svc.grade_pending_parlays(actor_role=principal.role)
             if res.get("graded", 0) > 0 or res.get("legs_graded", 0) > 0:
-                hf_sync.push_db(commit_message=f"Grade parlays ({res['graded']})")
+                op_gen = hf_sync.mark_dirty("grade_parlays", critical=True)
+                persistence = _confirm_durable_sync(
+                    commit_message=f"Grade parlays ({res['graded']})",
+                    target_generation=op_gen,
+                    critical=True,
+                )
+                return {**res, "persistence": persistence}
             return res
 
     @app.get(
@@ -715,6 +1061,7 @@ def create_app(
         game_date: str | None = Query(default=None, description="Filtrar historial y KPIs por fecha YYYY-MM-DD."),
     ) -> dict[str, Any]:
         """Return live Win Rate, ROI, net units, breakdowns, and tracked pick history (private)."""
+        _assert_db_available_for_read()
         svc: OddsService = state["odds_service"]
         return svc.get_performance_summary(limit=limit, game_date_str=game_date)
 
@@ -726,6 +1073,7 @@ def create_app(
         game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD opcional."),
     ) -> dict[str, Any]:
         """Return Outlier-style visual Prop Board (cached lines + Hit Rates + Spread/Total + ML)."""
+        _assert_db_available_for_read()
         svc: OddsService = state["odds_service"]
         return svc.build_prop_board(
             simulator=_get_simulator(),

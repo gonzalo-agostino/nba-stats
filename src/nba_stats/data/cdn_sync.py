@@ -16,6 +16,7 @@ from nba_api.live.nba.endpoints import scoreboard as live_scoreboard
 
 from nba_stats.api.paper_trading import event_nba_date, nba_today
 from nba_stats.data.schema import init_schema
+from nba_stats.data.storage import STORAGE_WRITE_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -320,38 +321,46 @@ def sync_finished_games_from_cdn(
                         )
                     )
 
-        if games_rows:
-            con.executemany(
-                """
-                INSERT OR REPLACE INTO games (
-                    game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                games_rows,
-            )
-        if team_log_rows:
-            con.executemany(
-                """
-                INSERT OR REPLACE INTO team_game_logs (
-                    game_id, team_id, season, season_type, game_date, matchup, is_home, opp_team_id, wl,
-                    min, pts, fgm, fga, fg3m, fg3a, ftm, fta, oreb, dreb, reb, ast, stl, blk, tov, pf,
-                    plus_minus, off_rating, def_rating, net_rating, pace, possessions, ts_pct, efg_pct
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                team_log_rows,
-            )
-        if player_log_rows:
-            con.executemany(
-                """
-                INSERT OR REPLACE INTO player_game_logs (
-                    game_id, player_id, player_name, team_id, team_abbreviation, season, season_type,
-                    game_date, matchup, is_home, opp_team_id, wl, min, pts, reb, oreb, dreb, ast,
-                    stl, blk, tov, pf, fgm, fga, fg3m, fg3a, ftm, fta, plus_minus, usg_pct, ts_pct,
-                    efg_pct, ast_pct, reb_pct, off_rating, def_rating, pace, possessions
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                player_log_rows,
-            )
+        if games_rows or team_log_rows or player_log_rows:
+            with STORAGE_WRITE_LOCK:
+                con.execute("BEGIN TRANSACTION")
+                try:
+                    if games_rows:
+                        con.executemany(
+                            """
+                            INSERT OR REPLACE INTO games (
+                                game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            games_rows,
+                        )
+                    if team_log_rows:
+                        con.executemany(
+                            """
+                            INSERT OR REPLACE INTO team_game_logs (
+                                game_id, team_id, season, season_type, game_date, matchup, is_home, opp_team_id, wl,
+                                min, pts, fgm, fga, fg3m, fg3a, ftm, fta, oreb, dreb, reb, ast, stl, blk, tov, pf,
+                                plus_minus, off_rating, def_rating, net_rating, pace, possessions, ts_pct, efg_pct
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            team_log_rows,
+                        )
+                    if player_log_rows:
+                        con.executemany(
+                            """
+                            INSERT OR REPLACE INTO player_game_logs (
+                                game_id, player_id, player_name, team_id, team_abbreviation, season, season_type,
+                                game_date, matchup, is_home, opp_team_id, wl, min, pts, reb, oreb, dreb, ast,
+                                stl, blk, tov, pf, fgm, fga, fg3m, fg3a, ftm, fta, plus_minus, usg_pct, ts_pct,
+                                efg_pct, ast_pct, reb_pct, off_rating, def_rating, pace, possessions
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            player_log_rows,
+                        )
+                    con.execute("COMMIT")
+                except Exception:
+                    con.execute("ROLLBACK")
+                    raise
 
         logger.info(
             "CDN boxscore sync ingested %d games and %d player logs (max_date=%s).",

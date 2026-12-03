@@ -1,8 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Calendar, CheckCircle2, Layers, Loader2, Lock, Pencil, RefreshCw, ShieldCheck, Trash2, TrendingUp, X } from "lucide-react";
 import {
+  createIdempotencyKey,
   deleteTrackedParlay,
   fetchPropsPerformance,
+  fetchStorageStatus,
   fetchTrackedParlays,
   gradeTrackedPicks,
   manualGradeParlayLeg,
@@ -12,6 +14,7 @@ import {
   type ParlayHistoryResponse,
   type PerformanceSummaryResponse,
   type PropsSnapshotResponse,
+  type StorageStatusResponse,
 } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { cn, formatSigned } from "@/lib/utils";
@@ -77,6 +80,16 @@ export function PerformanceView({
   const [editingParlayLegKey, setEditingParlayLegKey] = useState<string | null>(null);
   const [manualActualInput, setManualActualInput] = useState<string>("");
   const [manualSavingKey, setManualSavingKey] = useState<string | null>(null);
+  const [storageStatus, setStorageStatus] = useState<StorageStatusResponse | null>(null);
+  const intentKeysRef = useRef<Map<string, string>>(new Map());
+
+  function getOrCreateIntentKey(intentSig: string, prefix: string): string {
+    const existing = intentKeysRef.current.get(intentSig);
+    if (existing) return existing;
+    const created = createIdempotencyKey(prefix);
+    intentKeysRef.current.set(intentSig, created);
+    return created;
+  }
 
   async function loadPerformance(dateOverride?: string, silent = false) {
     if (!canAccessPrivate) return;
@@ -86,12 +99,14 @@ export function PerformanceView({
     }
     const effDate = dateOverride ?? selectedDate;
     try {
-      const [res, parlays] = await Promise.all([
+      const [res, parlays, st] = await Promise.all([
         fetchPropsPerformance(2000, effDate === "ALL" ? undefined : effDate),
         fetchTrackedParlays(200),
+        fetchStorageStatus().catch(() => null),
       ]);
       setData(res);
       setParlayData(parlays);
+      if (st) setStorageStatus(st);
       if (effDate === "ALL") {
         writeCachedPerf(res, parlays);
       }
@@ -107,8 +122,11 @@ export function PerformanceView({
   }
 
   async function handleDeleteParlay(parlayId: string) {
+    const intentSig = `delete_parlay:${parlayId}`;
+    const idemKey = getOrCreateIntentKey(intentSig, "parlay_del");
     try {
-      await deleteTrackedParlay(parlayId);
+      await deleteTrackedParlay(parlayId, idemKey);
+      intentKeysRef.current.delete(intentSig);
       await loadPerformance();
     } catch (err) {
       setError(err instanceof Error ? err.message : "Error eliminando combinada.");
@@ -144,8 +162,11 @@ export function PerformanceView({
     if (manualSavingKey) return;
     setManualSavingKey(pickId);
     setError(null);
+    const intentSig = `grade_pick:${pickId}:${payload.status ?? ""}:${payload.actual_value ?? ""}`;
+    const idemKey = getOrCreateIntentKey(intentSig, "pick_grade");
     try {
-      const updated = await manualGradePick(pickId, payload);
+      const updated = await manualGradePick(pickId, payload, idemKey);
+      intentKeysRef.current.delete(intentSig);
       setEditingPickId(null);
       setManualActualInput("");
       const statusLabel =
@@ -156,10 +177,16 @@ export function PerformanceView({
           : updated.status === "PENDING"
           ? "PENDIENTE"
           : updated.status;
+      const syncLabel =
+        updated.persistence?.mode === "remote_confirmed"
+          ? " · Persistencia remota confirmada"
+          : updated.persistence?.mode === "local_only"
+          ? " · Guardado local"
+          : " · Pendiente de sincronización remota";
       setBanner(
         `Pick calificado manualmente (0 créditos): ${updated.player_name} ${updated.side} ${updated.line.toFixed(1)} ${updated.stat.toUpperCase()} → ${statusLabel}${
           updated.actual_value !== null ? ` (Real: ${updated.actual_value})` : ""
-        }.`
+        }${syncLabel}.`
       );
       await loadPerformance(selectedDate, true);
     } catch (err) {
@@ -178,12 +205,21 @@ export function PerformanceView({
     if (manualSavingKey) return;
     setManualSavingKey(key);
     setError(null);
+    const intentSig = `grade_leg:${parlayId}:${pickId}:${payload.status ?? ""}:${payload.actual_value ?? ""}`;
+    const idemKey = getOrCreateIntentKey(intentSig, "leg_grade");
     try {
-      const updated = await manualGradeParlayLeg(parlayId, pickId, payload);
+      const updated = await manualGradeParlayLeg(parlayId, pickId, payload, idemKey);
+      intentKeysRef.current.delete(intentSig);
       setEditingParlayLegKey(null);
       setManualActualInput("");
+      const syncLabel =
+        updated.persistence?.mode === "remote_confirmed"
+          ? " · Persistencia remota confirmada"
+          : updated.persistence?.mode === "local_only"
+          ? " · Guardado local"
+          : " · Pendiente de sincronización remota";
       setBanner(
-        `Pata calificada manualmente (0 créditos) · Combinada "${updated.label}": ${updated.status}.`
+        `Pata calificada manualmente (0 créditos) · Combinada "${updated.label}": ${updated.status}${syncLabel}.`
       );
       await loadPerformance(selectedDate, true);
     } catch (err) {
@@ -355,6 +391,29 @@ export function PerformanceView({
             {data?.requests_remaining !== null && data?.requests_remaining !== undefined ? (
               <span className="num rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-muted)]">
                 Créditos: <strong className="text-[var(--text-primary)]">{data.requests_remaining}</strong>
+              </span>
+            ) : null}
+            {storageStatus && storageStatus.remote_enabled ? (
+              <span
+                title={storageStatus.last_error || `Estado de persistencia: ${storageStatus.state}`}
+                className={cn(
+                  "rounded-md border px-2 py-0.5 text-[11px] font-medium",
+                  storageStatus.state === "CONFLICT" || storageStatus.state === "RECOVERY_REQUIRED"
+                    ? "border-rose-500/40 bg-rose-500/10 text-rose-400"
+                    : storageStatus.state === "ERROR" || storageStatus.has_pending_changes
+                    ? "border-amber-500/40 bg-amber-500/10 text-amber-400"
+                    : "border-emerald-500/35 bg-emerald-500/10 text-emerald-400"
+                )}
+              >
+                {storageStatus.state === "CONFLICT"
+                  ? "Conflicto remoto"
+                  : storageStatus.state === "RECOVERY_REQUIRED"
+                  ? "Recuperación requerida"
+                  : storageStatus.state === "ERROR"
+                  ? "Error de sync"
+                  : storageStatus.has_pending_changes
+                  ? "Sync pendiente"
+                  : "Nube sincronizada"}
               </span>
             ) : null}
           </div>
