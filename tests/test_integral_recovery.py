@@ -119,7 +119,7 @@ def test_integral_optional_fields_and_hashes(tmp_path):
         for (table,) in con.execute("SHOW TABLES").fetchall():
             if table == "schema_migrations":
                 continue
-            assert con.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0] == (3 if table == "injury_captures" else 2)
+            assert con.execute(f'SELECT count(*) FROM "{table}"').fetchone()[0] == (3 if table in {"injury_captures", "odds_observations"} else 2)
             info = con.execute(f"PRAGMA table_info('{table}')").fetchall()
             for _, col, _, required, _, pk in info:
                 if not required and not pk and col not in {"estimated_prob", "actual_value", "graded_at", "profit_units", "grading_method", "effective_odds", "error_message", "prev_actual_value", "prev_profit_units", "prev_grading_method"}:
@@ -127,6 +127,11 @@ def test_integral_optional_fields_and_hashes(tmp_path):
                     assert any(v[0] is None for v in values), (table, col)
                     assert any(v[0] is not None for v in values), (table, col)
         assert len(json.loads(con.execute("SELECT features_json FROM prediction_snapshots LIMIT 1").fetchone()[0])) == 96
+        for side in ("over", "under"):
+            rows = con.execute(f"SELECT o.side, o.line, o.decimal_price, p.line, p.{side}_odds FROM prop_line_provenance p JOIN odds_observations o ON p.{side}_capture_id=o.capture_id AND p.{side}_selection_ordinal=o.selection_ordinal WHERE p.{side}_capture_id IS NOT NULL").fetchall()
+            assert rows and all(s == side.upper() and line == expected_line and price == expected_price for s, line, price, expected_line, expected_price in rows)
+        assert con.execute("SELECT count(*) FROM prediction_runs p LEFT JOIN injury_captures i ON p.injury_capture_id=i.capture_id WHERE p.injury_capture_id IS NOT NULL AND i.capture_id IS NULL").fetchone()[0] == 0
+        assert con.execute("SELECT count(*) FROM prediction_snapshots p LEFT JOIN injury_observations i ON p.injury_capture_id=i.capture_id AND p.injury_observation_ordinal=i.observation_ordinal WHERE p.injury_capture_id IS NOT NULL AND i.capture_id IS NULL").fetchone()[0] == 0
 
 
 def test_integral_pending_histories_recover_original_timestamps(tmp_path):
@@ -141,8 +146,8 @@ def test_integral_pending_histories_recover_original_timestamps(tmp_path):
             info = con.execute(f"PRAGMA table_info('{table}')").fetchall()
             fields = ["'00000000-0000-0000-0000-000000000099'::UUID" if r[2] == "UUID" else f'"{r[1]}"' for r in info]
             # Select populated (non-null reference) variant deterministically.
-            key = next(r[1] for r in info if r[5])
-            con.execute(f'INSERT INTO "{table}" SELECT {",".join(fields)} FROM "{table}" ORDER BY "{key}" LIMIT 1')
+            keys = ",".join(f'"{r[1]}"' for r in info if r[5])
+            con.execute(f'INSERT INTO "{table}" SELECT {",".join(fields)} FROM "{table}" ORDER BY {keys} LIMIT 1')
     before = contents(cfg.duckdb_path)
     writer.mark_dirty("pending linked histories", critical=True)
     remote.fail_commit_queue = [StorageTransientError("before commit")]

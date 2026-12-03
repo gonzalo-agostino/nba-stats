@@ -50,7 +50,7 @@ def row_values(info, n, *, sparse=False):
         "malformed_entry_count": 0, "error_message": None, "selection_ordinal": n,
         "observation_ordinal": n, "snapshot_ordinal": n, "odds_selection_ordinal": n,
         "injury_observation_ordinal": n, "over_selection_ordinal": n,
-        "under_selection_ordinal": n, "request_hash": hashlib.sha256(f"request-{n}".encode()).hexdigest(),
+        "under_selection_ordinal": 2 if n == 1 else n, "request_hash": hashlib.sha256(f"request-{n}".encode()).hexdigest(),
         "model_artifact_sha256": hashlib.sha256(b"synthetic-model").hexdigest(),
         "status_code": 200, "endpoint": "/api/v1/props/parlays", "actor_role": "system",
         "action": "AUTO_GRADE", "entity_type": "PICK", "entity_id": f"pick-{n}",
@@ -123,6 +123,11 @@ def populate(con):
             values = row_values(info, 3)
             updates = {"completeness": "provider_error", "observation_count": 0,
                        "team_count": 0, "error_message": "Synthetic provider failure"}
+            values = [updates.get(r[1], v) for r, v in zip(info, values, strict=True)]
+            con.execute(f'INSERT INTO "{table}" VALUES ({",".join("?" for _ in values)})', values)
+        if table == "odds_observations":
+            values = row_values(info, 1)
+            updates = {"side": "UNDER", "selection_ordinal": 2, "decimal_price": 1.95}
             values = [updates.get(r[1], v) for r, v in zip(info, values, strict=True)]
             con.execute(f'INSERT INTO "{table}" VALUES ({",".join("?" for _ in values)})', values)
 

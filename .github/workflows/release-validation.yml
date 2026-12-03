@@ -53,8 +53,9 @@ jobs:
           free -b >> release-evidence/benchmark-resources.txt
           docker info --format '{{json .}}' > release-evidence/docker-resources.json
           for rows in 10000 100000 1000000; do
-            docker run --rm --network none -v "$PWD/scripts:/home/user/app/scripts:ro" -v "$PWD/tests:/home/user/app/tests:ro" nba-release:test-tools python scripts/benchmark_preservation.py --rows "$rows" > release-evidence/benchmark-$rows.json
+            docker run --rm --network none -v "$PWD/scripts:/home/user/app/scripts:ro" -v "$PWD/tests:/home/user/app/tests:ro" -v "$PWD/release-evidence:/evidence" nba-release:test-tools python scripts/benchmark_preservation.py --rows "$rows" --output "/evidence/benchmark-$rows.json"
           done
+          docker run --rm --network none -v "$PWD/scripts:/home/user/app/scripts:ro" -v "$PWD/tests:/home/user/app/tests:ro" -v "$PWD/release-evidence:/evidence" nba-release:test-tools python scripts/benchmark_preservation.py --rows 1000000 --no-tracemalloc --output /evidence/benchmark-1000000-without-tracing.json
       - name: Collect recovery evidence
         if: always()
         run: docker cp release-tests:/home/user/app/release-evidence/. release-evidence/ || true
