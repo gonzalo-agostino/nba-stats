@@ -20,7 +20,7 @@ BASELINE = "893237e0a214164ce290a49d7b66f965b85a9d9b"
 ORIGIN = "http://127.0.0.1:4191"
 
 
-def run_api(source: Path, port: int) -> None:
+def run_api(source: Path, port: int, manual: bool = False) -> None:
     # Uvicorn and Windows' asyncio socket pair need loopback only.
     connect = socket.socket.connect
     connect_ex = socket.socket.connect_ex
@@ -96,7 +96,9 @@ def run_api(source: Path, port: int) -> None:
             _env_file=None,
             project_root=Path.cwd(),
             app_env="test",
-            auth_bypass_local=True,
+            auth_bypass_local=not manual,
+            auth_password="synthetic-lab-only" if manual else None,
+            auth_token_secret="synthetic-lab-session-secret-minimum-32-characters" if manual else None,
             cors_origins=ORIGIN,
             hf_dataset_repo=None,
             the_odds_api_key=None,
@@ -194,7 +196,7 @@ def serve_matrix() -> None:
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 3:
-        run_api(Path(sys.argv[1]), int(sys.argv[2]))
+    if len(sys.argv) in {3, 4}:
+        run_api(Path(sys.argv[1]), int(sys.argv[2]), len(sys.argv) == 4 and sys.argv[3] == "--manual")
     else:
         serve_matrix()

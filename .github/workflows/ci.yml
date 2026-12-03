@@ -73,6 +73,10 @@ jobs:
             src/nba_stats/data/cdn_sync.py \
             src/nba_stats/data/preservation.py \
             tests/test_storage_preservation.py \
+            tests/integral_fixture.py \
+            tests/test_integral_recovery.py \
+            scripts/release \
+            scripts/benchmark_preservation.py \
             src/nba_stats/data/storage.py \
             src/nba_stats/data/hf_sync.py \
             src/nba_stats/data/odds_history.py \
@@ -116,6 +120,8 @@ jobs:
       - run: mkdir -p reports
       - name: Audit Python dependencies
         run: uv run --no-sync pip-audit --format=json --output=reports/python-audit.json
+      - name: Audit pinned build dependencies
+        run: uv run --no-sync pip-audit -r scripts/release/build-requirements.txt --no-deps --disable-pip --format=json --output=reports/build-audit.json
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -175,8 +181,17 @@ jobs:
       - run: npm --prefix frontend run build
       - name: Cross-version API contracts in Chromium
         run: uv run --no-sync python scripts/run_browser_contract.py
+      - name: Prepare isolated physical PWA lab and verify HTTPS matrix
+        run: |
+          uv run --no-sync python scripts/release/pwa_lab.py prepare > reports/pwa-prepare.log 2>&1
+          uv run --no-sync python scripts/release/check_pwa_lab.py > reports/pwa-lab-smoke.log 2>&1
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: chromium-reports
-          path: reports/
+          path: |
+            reports/chromium*
+            reports/ui.json
+            reports/browser*
+            reports/pwa-prepare.log
+            reports/pwa-lab-smoke*
