@@ -32,8 +32,17 @@ from nba_stats.api.odds import (
     SAVER_MARKETS,
     OddsService,
 )
-from nba_stats.api.paper_trading import nba_now, nba_today, resolve_odds_with_source
+from nba_stats.api.paper_trading import (
+    PAPER_TRADING_WRITE_LOCK,
+    PregameEligibilityError,
+    nba_now,
+    nba_today,
+    resolve_odds_with_source,
+    utc_now,
+)
 from nba_stats.api.parlay import ParlayService, build_parlay_recommendations
+from nba_stats.data.schema import init_schema
+from nba_stats.data.temporal_integrity import append_paper_trading_exclusions
 from nba_stats.api.schemas import (
     ActualBoxscorePlayerRow,
     ActualGameAuditSummary,
@@ -187,6 +196,13 @@ def create_app(
     if isinstance(state["odds_service"], OddsService):
         state["odds_service"].history_storage_repo = hf_sync.manager.repo_id if hf_sync.enabled else None
         state["odds_service"].on_history_commit = lambda: hf_sync.mark_dirty("odds_observations")
+    if isinstance(state["parlay_service"], ParlayService):
+        state["parlay_service"].history_storage_repo = (
+            hf_sync.manager.repo_id if hf_sync.enabled else None
+        )
+        state["parlay_service"].on_history_commit = lambda: hf_sync.mark_dirty(
+            "paper_trading_exclusions"
+        )
 
     _init_lock = threading.Lock()
 
@@ -1060,13 +1076,61 @@ def create_app(
     def build_parlay(request: ParlayBuildRequest) -> dict[str, Any]:
         """Build optimal parlay (combinada) suggestions matching target_odds and locked picks."""
         svc: OddsService = state["odds_service"]
+        slate_svc: SlateService = state["slate_service"]
         board = svc.build_prop_board(
             simulator=_get_simulator(),
-            slate_service=state["slate_service"],
+            slate_service=slate_svc,
             injury_service=state["injury_service"],
             game_date_str=request.game_date,
         )
-        result = build_parlay_recommendations(board.get("items") or [], request)
+        board_date_str = str(board.get("game_date") or "")[:10]
+        slate = slate_svc.get_today_slate(game_date=board_date_str or request.game_date) or {}
+        slate_games = slate.get("games") or []
+        games_by_id = {str(g["game_id"]): g for g in slate_games if g.get("game_id")}
+        slate_meta = {
+            "source": slate.get("source"),
+            "stale": bool(slate.get("stale", False)),
+            "fallback": bool(slate.get("fallback", False)),
+            "freshness": slate.get("freshness"),
+            "age_seconds": slate.get("age_seconds"),
+        }
+        ref_d: date | None = None
+        if board_date_str:
+            try:
+                ref_d = date.fromisoformat(board_date_str)
+            except ValueError:
+                ref_d = None
+        build_exclusions: list[dict[str, Any]] = []
+        parlay_svc: ParlayService = state["parlay_service"]
+        ro_con = (
+            duckdb.connect(str(cfg.duckdb_path), read_only=True)
+            if cfg.duckdb_path.exists()
+            else None
+        )
+        try:
+            result = build_parlay_recommendations(
+                board.get("items") or [],
+                request,
+                games_by_id=games_by_id,
+                ref_date=ref_d,
+                now_utc=utc_now(),
+                slate_meta=slate_meta,
+                con=ro_con,
+                storage_repo=parlay_svc.history_storage_repo,
+                exclusion_out=build_exclusions,
+            )
+        finally:
+            if ro_con is not None:
+                ro_con.close()
+        if build_exclusions and cfg.duckdb_path.exists():
+            try:
+                with PAPER_TRADING_WRITE_LOCK, duckdb.connect(str(cfg.duckdb_path)) as rw_con:
+                    init_schema(rw_con)
+                    inserted = append_paper_trading_exclusions(rw_con, build_exclusions)
+                if inserted > 0 and parlay_svc.on_history_commit is not None:
+                    parlay_svc.on_history_commit()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to record build_parlay exclusion audit: %s", exc)
         return {
             "game_date": board.get("game_date"),
             **result,
@@ -1113,9 +1177,19 @@ def create_app(
                 request,
                 idempotency=idem_ctx,
                 on_commit=_on_commit,
+                slate_service=state["slate_service"],
             )
         except IdempotencyConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PregameEligibilityError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "PREGAME_ELIGIBILITY_VIOLATION",
+                    "message": str(exc),
+                    "exclusions": exc.exclusions,
+                },
+            ) from exc
         if saved.get("_idempotent_replay"):
             return _finalize_idempotent_replay(saved, commit_message="Save parlay")
         persistence = _confirm_durable_sync(

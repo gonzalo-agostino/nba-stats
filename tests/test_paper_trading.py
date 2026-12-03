@@ -304,7 +304,22 @@ def test_snapshot_immutability_never_overwrites_original_prediction_or_grade(
     assert res1["picks_registered"] == 1
     assert res1["picks_skipped_existing"] == 0
 
-    # Grade the pick as WIN before second snapshot
+    # Before grading (game still pre-game): second snapshot must NOT overwrite original pick!
+    _seed_prop_line(db_path, game_date=ref_date, line=28.5, over_odds=2.15, bookmaker="draftkings")
+    sim2 = _FakeSimulator(projected_pts=33.5)
+    res_pre = svc.snapshot_and_track_picks(
+        simulator=sim2,  # type: ignore[arg-type]
+        slate_service=slate,  # type: ignore[arg-type]
+        injury_service=_FakeInjuryService(),  # type: ignore[arg-type]
+        game_date_str=ref_date.isoformat(),
+        markets=("player_points",),
+        force_refresh=False,
+        now_utc=pregame_now,
+    )
+    assert res_pre["picks_registered"] == 0
+    assert res_pre["picks_skipped_existing"] == 1
+
+    # Grade the pick as WIN before third snapshot
     with duckdb.connect(str(db_path)) as con:
         _insert_boxscore(
             con,
@@ -320,9 +335,7 @@ def test_snapshot_immutability_never_overwrites_original_prediction_or_grade(
         )
     svc.grade_pending_picks()
 
-    # Now market line, odds, bookmaker, AND simulator projection all change!
-    _seed_prop_line(db_path, game_date=ref_date, line=28.5, over_odds=2.15, bookmaker="draftkings")
-    sim2 = _FakeSimulator(projected_pts=33.5)
+    # After boxscore exists: snapshot skips finalized game AND preserves original pick & grade!
     res2 = svc.snapshot_and_track_picks(
         simulator=sim2,  # type: ignore[arg-type]
         slate_service=slate,  # type: ignore[arg-type]
@@ -333,7 +346,7 @@ def test_snapshot_immutability_never_overwrites_original_prediction_or_grade(
         now_utc=pregame_now,
     )
     assert res2["picks_registered"] == 0
-    assert res2["picks_skipped_existing"] == 1
+    assert res2["games_skipped_ineligible"] == 1
 
     with duckdb.connect(str(db_path)) as con:
         rows = con.execute(
@@ -808,7 +821,8 @@ def test_parlay_game_id_persistence_push_void_and_lost_parlay_keeps_grading_pend
                     odds_decimal=1.90,
                 ),
             ],
-        )
+        ),
+        enforce_pregame=False,
     )
 
     # Verify game_id persisted on legs
@@ -867,7 +881,8 @@ def test_parlay_game_id_persistence_push_void_and_lost_parlay_keeps_grading_pend
                     team_abbreviation="DEN", opponent_abbreviation="LAL", stat="pts", side="OVER", line=10.5, odds_decimal=1.90,
                 ),
             ],
-        )
+        ),
+        enforce_pregame=False,
     )
     r3 = svc.grade_pending_parlays()
     assert r3["voids"] == 1
@@ -1374,7 +1389,8 @@ def test_zero_denominator_metrics_and_parlay_odds_transparency(tmp_path: Path) -
                     side="OVER", line=18.5, odds_decimal=1.90, odds_source=ODDS_SOURCE_BOOKMAKER,
                 ),
             ],
-        )
+        ),
+        enforce_pregame=False,
     )
     svc.save_parlay(
         SaveParlayRequest(
@@ -1389,7 +1405,8 @@ def test_zero_denominator_metrics_and_parlay_odds_transparency(tmp_path: Path) -
                     side="OVER", line=15.5, odds_decimal=1.87, odds_source=ODDS_SOURCE_ESTIMATED,
                 ),
             ],
-        )
+        ),
+        enforce_pregame=False,
     )
     hist = svc.get_parlay_history()
     by_label = {p["label"]: p["odds_source"] for p in hist["parlays"]}

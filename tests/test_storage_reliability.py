@@ -14,7 +14,7 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -501,9 +501,45 @@ def _user_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _upcoming_game_date() -> str:
+    return (nba_today() + timedelta(days=1)).isoformat()
+
+
+def _eligible_slate() -> MagicMock:
+    slate = MagicMock()
+
+    def _get_slate(game_date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        gdate = (game_date or _upcoming_game_date())[:10]
+        return {
+            "game_date": gdate,
+            "source": "nba_cdn_live",
+            "stale": False,
+            "fallback": False,
+            "freshness": "fresh",
+            "age_seconds": 5.0,
+            "games": [
+                {
+                    "game_id": "0022600100",
+                    "away_team_id": 1610612747,
+                    "away_abbr": "LAL",
+                    "home_team_id": 1610612743,
+                    "home_abbr": "DEN",
+                    "game_status": "8:00 pm ET",
+                    "game_state": "pre",
+                    "commence_time_utc": f"{gdate}T23:30:00Z",
+                    "schedule_source": "nba_cdn_live",
+                }
+            ],
+        }
+
+    slate.get_today_slate.side_effect = _get_slate
+    return slate
+
+
 def _sample_parlay_payload(label: str = "Combinada Segura") -> dict[str, Any]:
+    gdate = _upcoming_game_date()
     return {
-        "game_date": "2026-12-01",
+        "game_date": gdate,
         "label": label,
         "target_odds": 3.5,
         "combined_odds": 3.61,
@@ -513,7 +549,7 @@ def _sample_parlay_payload(label: str = "Combinada Segura") -> dict[str, Any]:
             {
                 "pick_id": "leg_1",
                 "game_id": "0022600100",
-                "game_date": "2026-12-01",
+                "game_date": gdate,
                 "player_id": 203999,
                 "player_name": "Nikola Jokic",
                 "team_abbreviation": "DEN",
@@ -528,7 +564,7 @@ def _sample_parlay_payload(label: str = "Combinada Segura") -> dict[str, Any]:
             {
                 "pick_id": "leg_2",
                 "game_id": "0022600100",
-                "game_date": "2026-12-01",
+                "game_date": gdate,
                 "player_id": 2544,
                 "player_name": "LeBron James",
                 "team_abbreviation": "LAL",
@@ -666,7 +702,7 @@ def test_06_interrupted_upload_preserves_remote_and_local(tmp_path: Path) -> Non
     # Mutate locally
     svc = ParlayService(cfg.duckdb_path)
     req = SaveParlayRequest.model_validate(_sample_parlay_payload("Interrupted Upload"))
-    svc.save_parlay(req)
+    svc.save_parlay(req, slate_service=_eligible_slate())
     mgr.mark_dirty("save_parlay", critical=True)
 
     backend.fail_commit_queue = [
@@ -691,7 +727,7 @@ def test_07_remote_failure_after_local_write_returns_503_not_durable(tmp_path: P
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "api_fail", storage_sync_max_retries=0)
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         backend.fail_commit_queue = [StorageTransientError("HF 503 Service Unavailable")]
         resp = client.post(
@@ -719,7 +755,7 @@ def test_08_successful_sync_updates_state_and_manifest(tmp_path: Path) -> None:
     sha0 = backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "api_ok")
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         resp = client.post(
             "/api/v1/props/parlays",
@@ -777,7 +813,7 @@ def test_10_concurrent_write_during_snapshot_generation(tmp_path: Path) -> None:
         for i in range(6):
             try:
                 req = SaveParlayRequest.model_validate(_sample_parlay_payload(f"Concurrent {i}"))
-                svc.save_parlay(req)
+                svc.save_parlay(req, slate_service=_eligible_slate())
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
@@ -832,7 +868,8 @@ def test_11_two_simultaneous_syncs_serialized(tmp_path: Path) -> None:
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
     ParlayService(cfg.duckdb_path).save_parlay(
-        SaveParlayRequest.model_validate(_sample_parlay_payload("Serialize Me"))
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Serialize Me")),
+        slate_service=_eligible_slate(),
     )
     mgr.mark_dirty("save_parlay", critical=True)
 
@@ -868,11 +905,17 @@ def test_12_remote_commit_conflict_parent_mismatch(tmp_path: Path) -> None:
     # Another writer commits directly to remote!
     other_db = tmp_path / "other" / "nba.duckdb"
     _build_seed_db(other_db)
-    ParlayService(other_db).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Remote Winner")))
+    ParlayService(other_db).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Remote Winner")),
+        slate_service=_eligible_slate(),
+    )
     remote_winner_sha = backend.seed_from_db_path(other_db, include_manifest=True, message="writer B")
 
     # Local writer tries to push based on stale parent_commit
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Local Pending")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Local Pending")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save_parlay", critical=True)
     res = mgr.sync_to_remote("writer A")
 
@@ -902,7 +945,8 @@ def test_13_prevent_overwrite_with_stale_base(tmp_path: Path) -> None:
 
     # New revision saves a parlay and syncs
     ParlayService(cfg_new.duckdb_path).save_parlay(
-        SaveParlayRequest.model_validate(_sample_parlay_payload("New Rev Parlay"))
+        SaveParlayRequest.model_validate(_sample_parlay_payload("New Rev Parlay")),
+        slate_service=_eligible_slate(),
     )
     mgr_new.mark_dirty("new_rev_write", critical=True)
     assert mgr_new.sync_to_remote("new rev").durable is True
@@ -910,7 +954,8 @@ def test_13_prevent_overwrite_with_stale_base(tmp_path: Path) -> None:
 
     # Old revision attempts to push stale base -> MUST fail with CONFLICT
     ParlayService(cfg_old.duckdb_path).save_parlay(
-        SaveParlayRequest.model_validate(_sample_parlay_payload("Stale Rev Parlay"))
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Stale Rev Parlay")),
+        slate_service=_eligible_slate(),
     )
     mgr_old.mark_dirty("stale_write", critical=True)
     stale_res = mgr_old.sync_to_remote("old rev")
@@ -1009,7 +1054,7 @@ def test_17_to_21_preservation_across_simulated_restart(tmp_path: Path) -> None:
 
     # Instance 1 performs critical operations via API
     cfg1 = _make_settings(tmp_path / "inst_1")
-    app1 = create_app(settings=cfg1, storage_backend=backend)
+    app1 = create_app(settings=cfg1, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app1) as client1:
         headers = _user_headers()
 
@@ -1082,7 +1127,10 @@ def test_22_bounded_retries_on_transient_errors(tmp_path: Path) -> None:
     cfg = _make_settings(tmp_path / "retry_inst", storage_sync_max_retries=2)
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Retry OK")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Retry OK")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
 
     # 2 transient failures followed by success on 3rd attempt
@@ -1105,7 +1153,10 @@ def test_23_permanent_auth_error_never_retried(tmp_path: Path) -> None:
     cfg = _make_settings(tmp_path / "auth_err", storage_sync_max_retries=3)
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Auth Fail")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Auth Fail")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
 
     backend.fail_commit_queue = [StorageAuthError("HTTP 401 Invalid HF_TOKEN")]
@@ -1123,7 +1174,7 @@ def test_24_recovery_after_simulated_restart_from_pending_retry(tmp_path: Path) 
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg1 = _make_settings(tmp_path / "r1", storage_sync_max_retries=0)
-    app1 = create_app(settings=cfg1, storage_backend=backend)
+    app1 = create_app(settings=cfg1, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app1) as c1:
         backend.fail_commit_queue = [StorageTransientError("Temporary outage")]
         r_fail = c1.post("/api/v1/props/parlays", json=_sample_parlay_payload("Recoverable"), headers=_user_headers())
@@ -1180,7 +1231,10 @@ def test_27_new_writes_during_in_flight_upload_remain_dirty(tmp_path: Path) -> N
     mgr.initialize_on_startup()
 
     svc = ParlayService(cfg.duckdb_path)
-    svc.save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Gen 1")))
+    svc.save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Gen 1")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("gen1", critical=True)
 
     # Inject a concurrent local write WHILE generation 1 is uploading over the network!
@@ -1190,7 +1244,10 @@ def test_27_new_writes_during_in_flight_upload_remain_dirty(tmp_path: Path) -> N
         nonlocal injected
         if not injected:
             injected = True
-            svc.save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Gen 2")))
+            svc.save_parlay(
+                SaveParlayRequest.model_validate(_sample_parlay_payload("Gen 2")),
+                slate_service=_eligible_slate(),
+            )
             mgr.mark_dirty("gen2", critical=True)
 
     backend.on_commit_hook = concurrent_write_during_upload
@@ -1221,7 +1278,10 @@ def test_28_ambiguous_lost_response_after_commit_reconciled(tmp_path: Path) -> N
     cfg = _make_settings(tmp_path / "ambig", storage_sync_max_retries=1)
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Ambiguous OK")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Ambiguous OK")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
 
     # Backend commits the snapshot, then drops the HTTP response!
@@ -1247,7 +1307,7 @@ def test_29_idempotent_replay_of_critical_write_no_duplicates(tmp_path: Path) ->
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "idem", storage_sync_max_retries=0)
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         headers = {**_user_headers(), "Idempotency-Key": "parlay-key-001"}
         payload = _sample_parlay_payload("Idempotent Parlay")
@@ -1278,8 +1338,16 @@ def test_30_two_simulated_writers_conflict_detection(tmp_path: Path) -> None:
     backend = InMemoryFakeHFBackend()
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
-    app_a = create_app(settings=_make_settings(tmp_path / "writer_a", storage_writer_id="rev-a"), storage_backend=backend)
-    app_b = create_app(settings=_make_settings(tmp_path / "writer_b", storage_writer_id="rev-b"), storage_backend=backend)
+    app_a = create_app(
+        settings=_make_settings(tmp_path / "writer_a", storage_writer_id="rev-a"),
+        storage_backend=backend,
+        slate_service=_eligible_slate(),
+    )
+    app_b = create_app(
+        settings=_make_settings(tmp_path / "writer_b", storage_writer_id="rev-b"),
+        storage_backend=backend,
+        slate_service=_eligible_slate(),
+    )
 
     with TestClient(app_a) as client_a, TestClient(app_b) as client_b:
         headers = _user_headers()
@@ -1318,7 +1386,10 @@ def test_32_db_and_manifest_published_atomically(tmp_path: Path) -> None:
     cfg = _make_settings(tmp_path / "atomic_pub")
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Atomic")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Atomic")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
     res = mgr.sync_to_remote("atomic commit")
 
@@ -1423,7 +1494,7 @@ def test_36_idempotency_concurrent_same_key_single_tx_no_duplicate(tmp_path: Pat
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "idem_concurrent")
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     barrier = threading.Barrier(2)
     responses: list[Any] = []
     errors: list[Exception] = []
@@ -1489,7 +1560,11 @@ def test_37_idempotency_payload_mismatch_returns_409_and_tx_rollback(
         operation_id="op_rb",
     )
     try:
-        svc.save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Must Rollback")), idempotency=ctx)
+        svc.save_parlay(
+            SaveParlayRequest.model_validate(_sample_parlay_payload("Must Rollback")),
+            idempotency=ctx,
+            slate_service=_eligible_slate(),
+        )
         raise AssertionError("Expected RuntimeError")
     except RuntimeError:
         pass
@@ -1501,7 +1576,7 @@ def test_37_idempotency_payload_mismatch_returns_409_and_tx_rollback(
 
     # 2. Verify reusing same key with different payload returns HTTP 409
     cfg = _make_settings(tmp_path / "idem_mismatch")
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         headers = {**_user_headers(), "Idempotency-Key": "reuse-key-01"}
         r1 = client.post("/api/v1/props/parlays", json=_sample_parlay_payload("Payload A"), headers=headers)
@@ -1540,6 +1615,7 @@ def test_38_generation_bound_durability_deterministic_barrier(tmp_path: Path) ->
     svc.save_parlay(
         SaveParlayRequest.model_validate(_sample_parlay_payload("Op Gen 1")),
         on_commit=lambda: gen1_box.append(mgr.mark_dirty("gen1", critical=True)),
+        slate_service=_eligible_slate(),
     )
     assert gen1_box == [1]
 
@@ -1557,6 +1633,7 @@ def test_38_generation_bound_durability_deterministic_barrier(tmp_path: Path) ->
     svc.save_parlay(
         SaveParlayRequest.model_validate(_sample_parlay_payload("Op Gen 2")),
         on_commit=lambda: gen2_box.append(mgr.mark_dirty("gen2", critical=True)),
+        slate_service=_eligible_slate(),
     )
     assert gen2_box == [2]
 
@@ -1658,7 +1735,7 @@ def test_41_audit_log_truncation_blocked_and_legitimate_parlay_deletion_allowed(
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "guard_test")
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         headers = _user_headers()
         # Create and then legitimately delete the only parlay -> 200 OK durable
@@ -1694,7 +1771,10 @@ def test_42_sync_time_budget_exhausted_releases_locks(tmp_path: Path) -> None:
     )
     mgr = StorageManager(cfg, backend=backend)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Budget")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Budget")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
 
     def slow_fail(_manifest, _db_bytes):
@@ -1730,7 +1810,10 @@ def test_43_rollback_old_writer_without_manifest_update_detected(tmp_path: Path)
     # Simulate legacy code (00022-cog) overwriting nba.duckdb while leaving stale manifest untouched
     mutated_db = tmp_path / "mutated" / "nba.duckdb"
     _build_seed_db(mutated_db)
-    ParlayService(mutated_db).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Old Rev Write")))
+    ParlayService(mutated_db).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Old Rev Write")),
+        slate_service=_eligible_slate(),
+    )
     backend.seed_files(
         db_bytes=mutated_db.read_bytes(),
         manifest=old_manifest,  # stale manifest from sha1!

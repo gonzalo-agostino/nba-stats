@@ -25,16 +25,40 @@ from nba_stats.api.security import (
     verify_access_token,
     verify_password_hash,
 )
+from datetime import timedelta
+
+from nba_stats.api.paper_trading import nba_today
 from nba_stats.api.slate import SlateService
 from nba_stats.config import Settings
 from nba_stats.data.schema import init_schema
 
 
+def _upcoming_game_date() -> str:
+    return (nba_today() + timedelta(days=1)).isoformat()
+
+
 class _DummySlateService(SlateService):
     def get_today_slate(self, game_date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        gdate = (game_date or _upcoming_game_date())[:10]
         return {
-            "game_date": game_date or "2026-04-10",
-            "games": [],
+            "game_date": gdate,
+            "source": "nba_cdn_live",
+            "stale": False,
+            "freshness": "fresh",
+            "age_seconds": 5.0,
+            "games": [
+                {
+                    "game_id": "0022600100",
+                    "away_team_id": 1610612747,
+                    "away_abbr": "LAL",
+                    "home_team_id": 1610612743,
+                    "home_abbr": "DEN",
+                    "game_status": "8:00 pm ET",
+                    "game_state": "pre",
+                    "commence_time_utc": f"{gdate}T23:30:00Z",
+                    "schedule_source": "nba_cdn_live",
+                }
+            ],
             "fallback": False,
             "cached": False,
         }
@@ -61,8 +85,9 @@ def _make_temp_db(tmp_path: Path) -> Path:
 
 
 def _sample_parlay_payload() -> dict[str, Any]:
+    gdate = _upcoming_game_date()
     return {
-        "game_date": "2026-04-10",
+        "game_date": gdate,
         "label": "Test Parlay",
         "target_odds": 3.5,
         "combined_odds": 3.6,
@@ -71,6 +96,8 @@ def _sample_parlay_payload() -> dict[str, Any]:
         "legs": [
             {
                 "pick_id": "2026-04-10_102_pts",
+                "game_id": "0022600100",
+                "game_date": gdate,
                 "player_id": 102,
                 "player_name": "Jamal Murray",
                 "team_abbreviation": "DEN",

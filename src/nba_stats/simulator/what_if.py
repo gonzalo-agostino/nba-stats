@@ -430,7 +430,12 @@ class WhatIfSimulator:
                                 self.on_prediction_commit()
                     con.execute("CHECKPOINT")
                 self.acknowledge_non_warehouse_db_write()
-                return {"run_id": run_id, "prediction_ids": prediction_ids}
+                return {
+                    "run_id": run_id,
+                    "generated_at": gen_utc,
+                    "prediction_cutoff": eff_cutoff,
+                    "prediction_ids": prediction_ids,
+                }
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Failed to persist prediction history run %s: %s",

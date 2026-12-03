@@ -37,7 +37,6 @@ from nba_stats.api.paper_trading import (
     PAPER_TRADING_WRITE_LOCK,
     compute_odds_transparency,
     compute_pick_profit,
-    evaluate_pregame_eligibility,
     event_nba_date,
     extract_stat_value,
     is_dnp,
@@ -69,6 +68,11 @@ from nba_stats.data.storage import (
     IdempotencyContext,
     check_idempotency_in_tx,
     record_idempotency_in_tx,
+)
+from nba_stats.data.temporal_integrity import (
+    append_paper_trading_exclusions,
+    build_exclusion_record,
+    evaluate_game_pregame_policy,
 )
 from nba_stats.simulator.what_if import WhatIfSimulator
 
@@ -1618,18 +1622,50 @@ class OddsService:
         by_name: dict[str, dict[str, str]] = inj_data.get("by_name") or {}
 
         picks_by_id: dict[str, tuple[Any, ...]] = {}
+        pick_meta_by_id: dict[str, dict[str, Any]] = {}
         binding_candidates: list[dict[str, Any]] = []
+        exclusion_records: list[dict[str, Any]] = []
         matched_players = 0
         eligible_games = 0
         skipped_games_reasons: dict[str, str] = {}
         games_by_id: dict[str, dict[str, Any]] = {}
+        slate_meta = {
+            "source": slate.get("source"),
+            "stale": bool(slate.get("stale", False)),
+            "fallback": bool(slate.get("fallback", False)),
+            "freshness": slate.get("freshness"),
+            "age_seconds": slate.get("age_seconds"),
+        }
+
+        with self._connect_rw() as check_con:
+            pre_decisions = {
+                str(g["game_id"]): evaluate_game_pregame_policy(
+                    g,
+                    ref_date=ref_date,
+                    now_utc=ref_now_utc,
+                    slate_meta=slate_meta,
+                    con=check_con,
+                )
+                for g in games
+            }
 
         for g in games:
             game_id = str(g["game_id"])
             games_by_id[game_id] = g
-            eligible, reason = evaluate_pregame_eligibility(g, ref_date=ref_date, now_utc=ref_now_utc)
-            if not eligible:
-                skipped_games_reasons[game_id] = reason
+            decision = pre_decisions[game_id]
+            if not decision.eligible:
+                skipped_games_reasons[game_id] = decision.reason
+                exclusion_records.append(
+                    build_exclusion_record(
+                        operation="props_snapshot",
+                        selection_type="GAME",
+                        selection_key=f"{ref_date.isoformat()}:{game_id}",
+                        decision=decision,
+                        storage_repo=self.history_storage_repo,
+                        game_id=game_id,
+                        game_date=ref_date,
+                    )
+                )
                 continue
             eligible_games += 1
             away_id = int(g["away_team_id"])
@@ -1798,6 +1834,17 @@ class OddsService:
                                 None,
                                 odds_source,
                             )
+                            pick_meta_by_id[pick_id] = {
+                                "prediction_id": pred_id,
+                                "prediction_run_id": run_id_for_payload,
+                                "prediction_generated_at": (run_meta or {}).get("generated_at"),
+                                "player_id": int(row["player_id"]),
+                                "player_name": p_name,
+                                "stat": stat,
+                                "side": side,
+                                "line": line_val,
+                                "game_id": game_id,
+                            }
 
         # Re-verify pre-game eligibility at the effective moment of persistence so a pick
         # whose simulation finished after tipoff is never persisted as a pre-game prediction.
@@ -1807,59 +1854,92 @@ class OddsService:
         if insert_now_utc.tzinfo is None:
             insert_now_utc = insert_now_utc.replace(tzinfo=UTC)
         eligible_picks_by_id: dict[str, tuple[Any, ...]] = {}
-        for pid_key, row_tuple in picks_by_id.items():
-            gid_for_pick = str(row_tuple[2])
-            g_meta = games_by_id.get(gid_for_pick, {"game_id": gid_for_pick})
-            still_eligible, late_reason = evaluate_pregame_eligibility(
-                g_meta,
-                ref_date=ref_date,
-                now_utc=insert_now_utc,
-            )
-            if not still_eligible:
-                skipped_games_reasons[gid_for_pick] = (
-                    "started_during_snapshot"
-                    if late_reason == "game_already_started"
-                    else late_reason
+        with self._connect_rw() as check_con:
+            for pid_key, row_tuple in picks_by_id.items():
+                gid_for_pick = str(row_tuple[2])
+                g_meta = games_by_id.get(gid_for_pick, {"game_id": gid_for_pick})
+                pmeta = pick_meta_by_id.get(pid_key) or {}
+                still_decision = evaluate_game_pregame_policy(
+                    g_meta,
+                    ref_date=ref_date,
+                    now_utc=insert_now_utc,
+                    slate_meta=slate_meta,
+                    con=check_con,
+                    prediction_generated_at=pmeta.get("prediction_generated_at"),
                 )
-                continue
-            eligible_picks_by_id[pid_key] = row_tuple
+                if not still_decision.eligible:
+                    late_reason = (
+                        "started_during_snapshot"
+                        if still_decision.reason == "game_already_started"
+                        else still_decision.reason
+                    )
+                    skipped_games_reasons[gid_for_pick] = late_reason
+                    exclusion_records.append(
+                        build_exclusion_record(
+                            operation="props_snapshot",
+                            selection_type="PICK",
+                            selection_key=pid_key,
+                            decision=still_decision,
+                            storage_repo=self.history_storage_repo,
+                            game_id=gid_for_pick,
+                            game_date=ref_date,
+                            nba_player_id=pmeta.get("player_id"),
+                            player_name=pmeta.get("player_name"),
+                            stat=pmeta.get("stat"),
+                            side=pmeta.get("side"),
+                            line=pmeta.get("line"),
+                            prediction_id=pmeta.get("prediction_id"),
+                            prediction_run_id=pmeta.get("prediction_run_id"),
+                            reason_override=late_reason,
+                        )
+                    )
+                    continue
+                eligible_picks_by_id[pid_key] = row_tuple
 
         picks_candidates = list(eligible_picks_by_id.values())
         picks_inserted = 0
         picks_skipped_existing = 0
+        exclusions_recorded = 0
 
-        if picks_candidates:
-            candidate_ids = list(eligible_picks_by_id.keys())
-            placeholders = ", ".join(["?"] * len(candidate_ids))
+        if picks_candidates or exclusion_records:
             with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
                 con.execute("BEGIN TRANSACTION")
                 try:
-                    existing_rows = con.execute(
-                        f"SELECT pick_id FROM tracked_picks WHERE pick_id IN ({placeholders})",
-                        candidate_ids,
-                    ).fetchall()
-                    existing_ids = {str(r[0]) for r in existing_rows}
-                    new_picks = [row for row in picks_candidates if row[0] not in existing_ids]
-                    picks_skipped_existing = len(picks_candidates) - len(new_picks)
-                    if new_picks:
-                        con.executemany(
-                            """
-                            INSERT INTO tracked_picks (
-                                pick_id, game_date, game_id, player_id, player_name,
-                                team_abbreviation, opponent_abbreviation, stat, bookmaker,
-                                line, side, odds_decimal, projected_value, edge,
-                                status, actual_value, profit_units, created_at, graded_at,
-                                grading_method, odds_source
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT (pick_id) DO NOTHING
-                            """,
-                            new_picks,
+                    if picks_candidates:
+                        candidate_ids = list(eligible_picks_by_id.keys())
+                        placeholders = ", ".join(["?"] * len(candidate_ids))
+                        existing_rows = con.execute(
+                            f"SELECT pick_id FROM tracked_picks WHERE pick_id IN ({placeholders})",
+                            candidate_ids,
+                        ).fetchall()
+                        existing_ids = {str(r[0]) for r in existing_rows}
+                        new_picks = [row for row in picks_candidates if row[0] not in existing_ids]
+                        picks_skipped_existing = len(picks_candidates) - len(new_picks)
+                        if new_picks:
+                            con.executemany(
+                                """
+                                INSERT INTO tracked_picks (
+                                    pick_id, game_date, game_id, player_id, player_name,
+                                    team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                                    line, side, odds_decimal, projected_value, edge,
+                                    status, actual_value, profit_units, created_at, graded_at,
+                                    grading_method, odds_source
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT (pick_id) DO NOTHING
+                                """,
+                                new_picks,
+                            )
+                            picks_inserted = len(new_picks)
+                    if exclusion_records:
+                        exclusions_recorded = append_paper_trading_exclusions(
+                            con, exclusion_records
                         )
-                        picks_inserted = len(new_picks)
                     con.execute("COMMIT")
                 except Exception:
                     con.execute("ROLLBACK")
                     raise
+                if exclusions_recorded > 0 and self.on_history_commit is not None:
+                    self.on_history_commit()
 
         lines_meta = self._last_lines_meta.get(ref_date) or {}
         return {
@@ -1868,6 +1948,7 @@ class OddsService:
             "games_total": len(games),
             "games_skipped_ineligible": len(skipped_games_reasons),
             "skipped_games_reasons": skipped_games_reasons,
+            "exclusions_recorded": exclusions_recorded,
             "lines_available": lines_count,
             "lines_from_cache": from_cache,
             "lines_partial": bool(lines_meta.get("partial", False)),

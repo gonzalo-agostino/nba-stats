@@ -44,6 +44,7 @@ from nba_stats.data.migrations import MIGRATIONS, run_migrations
 from nba_stats.data.odds_history import recover_observations
 from nba_stats.data.prediction_history import recover_prediction_history
 from nba_stats.data.schema import init_schema
+from nba_stats.data.temporal_integrity import recover_paper_trading_exclusions
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +70,7 @@ CRITICAL_TABLES: tuple[str, ...] = (
     "prediction_snapshots",
     "prediction_market_bindings",
     "prediction_run_availability",
+    "paper_trading_exclusions",
 )
 ALL_COUNTED_TABLES: tuple[str, ...] = (
     "tracked_picks",
@@ -89,6 +91,7 @@ ALL_COUNTED_TABLES: tuple[str, ...] = (
     "prediction_snapshots",
     "prediction_market_bindings",
     "prediction_run_availability",
+    "paper_trading_exclusions",
 )
 REQUIRED_CORE_TABLES: frozenset[str] = frozenset(
     {
@@ -1107,6 +1110,7 @@ class StorageManager:
                     recovered_quotes = 0
                     recovered_injuries = 0
                     recovered_predictions = 0
+                    recovered_exclusions = 0
                     try:
                         shutil.copyfile(staged_db, staging_live)
                         os.chmod(staging_live, 0o644)
@@ -1119,6 +1123,9 @@ class StorageManager:
                                 recovered_quotes = recover_observations(con, db_path, self.repo_id)
                                 recovered_injuries = recover_injury_history(con, db_path, self.repo_id)
                                 recovered_predictions = recover_prediction_history(
+                                    con, db_path, self.repo_id
+                                )
+                                recovered_exclusions = recover_paper_trading_exclusions(
                                     con, db_path, self.repo_id
                                 )
                             post_migrations = [
@@ -1169,7 +1176,13 @@ class StorageManager:
                     self._last_error = None
                     self._conflict_detected = False
 
-                    if newly_applied or recovered_quotes or recovered_injuries or recovered_predictions:
+                    if (
+                        newly_applied
+                        or recovered_quotes
+                        or recovered_injuries
+                        or recovered_predictions
+                        or recovered_exclusions
+                    ):
                         self._pending_migrations = list(newly_applied)
                         self._local_generation += 1
                         self._pending_critical_writes = True

@@ -6,7 +6,7 @@ import json
 import threading
 import uuid
 from collections.abc import Callable
-from datetime import date
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,7 @@ from nba_stats.api.paper_trading import (
     record_grading_audit,
     settle_pick_outcome,
     summarize_performance,
+    utc_now,
     utc_now_naive,
 )
 from nba_stats.api.schemas import ParlayBuildRequest, SaveParlayRequest
@@ -36,6 +37,13 @@ from nba_stats.data.storage import (
     IdempotencyContext,
     check_idempotency_in_tx,
     record_idempotency_in_tx,
+)
+from nba_stats.data.temporal_integrity import (
+    EligibilityDecision,
+    PregameEligibilityError,
+    append_paper_trading_exclusions,
+    build_exclusion_record,
+    evaluate_game_pregame_policy,
 )
 
 
@@ -117,11 +125,113 @@ def _summarize_parlay(
 def build_parlay_recommendations(
     board_items: list[dict[str, Any]],
     request: ParlayBuildRequest,
+    *,
+    games_by_id: dict[str, dict[str, Any]] | None = None,
+    ref_date: date | None = None,
+    now_utc: datetime | None = None,
+    slate_meta: dict[str, Any] | None = None,
+    con: duckdb.DuckDBPyConnection | None = None,
+    storage_repo: str | None = None,
+    exclusion_out: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Build up to `max_results` theoretical parlay suggestions matching target_odds and locked picks.
 
     Allows the same player multiple times with different stats by default (deduplicates by pick_id).
+    When `games_by_id` is provided, strictly enforces server-side pre-game temporal eligibility
+    on both candidate legs and client-supplied locked picks.
     """
+    excluded_locked_picks: list[dict[str, Any]] = []
+    if games_by_id is not None:
+        eval_now = now_utc if now_utc is not None else utc_now()
+        if eval_now.tzinfo is None:
+            eval_now = eval_now.replace(tzinfo=UTC)
+        locked_set = set(request.locked_pick_ids)
+        eligible_items: list[dict[str, Any]] = []
+        raw_by_id = {str(item["id"]): item for item in board_items}
+        for item in board_items:
+            item_id = str(item["id"])
+            gid = str(item.get("game_id") or "").strip()
+            item_date = ref_date
+            if item_date is None and item.get("game_date"):
+                try:
+                    item_date = date.fromisoformat(str(item["game_date"])[:10])
+                except ValueError:
+                    item_date = None
+            if item_date is None:
+                item_date = eval_now.date()
+            decision = evaluate_game_pregame_policy(
+                games_by_id.get(gid) if gid else None,
+                ref_date=item_date,
+                now_utc=eval_now,
+                slate_meta=slate_meta,
+                con=con,
+            )
+            if decision.eligible:
+                eligible_items.append(item)
+            elif item_id in locked_set:
+                excluded_locked_picks.append(
+                    {
+                        "pick_id": item_id,
+                        "game_id": gid or None,
+                        "player_name": item.get("player_name"),
+                        "stat": item.get("stat"),
+                        "reason": decision.reason,
+                        "game_state_category": decision.game_state_category,
+                    }
+                )
+                if exclusion_out is not None:
+                    exclusion_out.append(
+                        build_exclusion_record(
+                            operation="build_parlay",
+                            selection_type="PARLAY_LEG",
+                            selection_key=item_id,
+                            decision=decision,
+                            storage_repo=storage_repo,
+                            game_id=gid or None,
+                            game_date=item_date,
+                            nba_player_id=int(item["player_id"]) if item.get("player_id") is not None else None,
+                            player_name=str(item.get("player_name") or "") or None,
+                            stat=str(item.get("stat") or "") or None,
+                            side=str(item.get("recommended_side") or "") or None,
+                            line=float(item["line"]) if item.get("line") is not None else None,
+                            extra_details={"locked": True},
+                        )
+                    )
+        for pid in request.locked_pick_ids:
+            if pid not in raw_by_id:
+                missing_decision = EligibilityDecision(
+                    eligible=False,
+                    game_state_category="unknown_schedule",
+                    reason="locked_pick_not_found_on_board",
+                    evaluated_at_utc=eval_now,
+                    cutoff_utc=None,
+                    schedule_source=str((slate_meta or {}).get("source") or "unknown"),
+                    ref_date=ref_date,
+                )
+                excluded_locked_picks.append(
+                    {
+                        "pick_id": pid,
+                        "game_id": None,
+                        "player_name": None,
+                        "stat": None,
+                        "reason": missing_decision.reason,
+                        "game_state_category": missing_decision.game_state_category,
+                    }
+                )
+                if exclusion_out is not None:
+                    exclusion_out.append(
+                        build_exclusion_record(
+                            operation="build_parlay",
+                            selection_type="PARLAY_LEG",
+                            selection_key=pid,
+                            decision=missing_decision,
+                            storage_repo=storage_repo,
+                            game_date=ref_date,
+                            extra_details={"locked": True},
+                        )
+                    )
+        board_items = eligible_items
+
     by_id = {str(item["id"]): item for item in board_items}
     excluded_set = set(request.excluded_pick_ids)
 
@@ -148,7 +258,7 @@ def build_parlay_recommendations(
         or (not is_exact and len(locked_legs) >= min_legs and locked_odds >= request.target_odds * 0.95)
     ):
         single = _summarize_parlay(locked_legs, request.target_odds, "Tus picks fijados")
-        return {
+        out_single: dict[str, Any] = {
             "target_odds": request.target_odds,
             "locked_count": len(locked_legs),
             "candidates_evaluated": 0,
@@ -159,6 +269,9 @@ def build_parlay_recommendations(
                 else "Tus picks fijados ya alcanzan la cuota objetivo."
             ),
         }
+        if excluded_locked_picks:
+            out_single["excluded_locked_picks"] = excluded_locked_picks
+        return out_single
 
     # 2. Filter candidate pool for auto-completion
     allowed_stats = (
@@ -291,13 +404,16 @@ def build_parlay_recommendations(
         found.append(best_fallback)
 
     if not found:
-        return {
+        out_empty: dict[str, Any] = {
             "target_odds": target,
             "locked_count": len(locked_legs),
             "candidates_evaluated": len(candidates),
             "parlays": [],
             "note": "No se encontraron suficientes picks para armar una combinada con estos filtros.",
         }
+        if excluded_locked_picks:
+            out_empty["excluded_locked_picks"] = excluded_locked_picks
+        return out_empty
 
     # Search is capped. Order the combinations found by distance to the target.
     # Mean conviction is a descriptive tie-breaker from the board.
@@ -312,13 +428,16 @@ def build_parlay_recommendations(
         for idx, (legs, _) in enumerate(found[:request.max_results])
     ]
 
-    return {
+    out_res: dict[str, Any] = {
         "target_odds": target,
         "locked_count": len(locked_legs),
         "candidates_evaluated": len(candidates),
         "parlays": selected,
         "note": relaxed_note,
     }
+    if excluded_locked_picks:
+        out_res["excluded_locked_picks"] = excluded_locked_picks
+    return out_res
 
 
 class ParlayService:
@@ -328,6 +447,8 @@ class ParlayService:
         self.duckdb_path = duckdb_path
         self._schema_lock = threading.Lock()
         self._schema_ready = False
+        self.history_storage_repo: str | None = None
+        self.on_history_commit: Callable[[], None] | None = None
 
     def _connect_rw(self) -> duckdb.DuckDBPyConnection:
         con = duckdb.connect(str(self.duckdb_path))
@@ -338,16 +459,155 @@ class ParlayService:
                     self._schema_ready = True
         return con
 
+    @staticmethod
+    def _resolve_game_for_leg(
+        slate_games: list[dict[str, Any]],
+        leg: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        leg_gid = str(leg.get("game_id") or "").strip()
+        if leg_gid:
+            for g in slate_games:
+                if str(g.get("game_id") or "").strip() == leg_gid:
+                    return g
+            if not is_synthetic_game_id(leg_gid):
+                return None
+        team_abbr = str(leg.get("team_abbreviation") or "").strip().upper()
+        opp_abbr = str(leg.get("opponent_abbreviation") or "").strip().upper()
+        if team_abbr and opp_abbr:
+            pair = {team_abbr, opp_abbr}
+            matches = [
+                g
+                for g in slate_games
+                if {
+                    str(g.get("away_abbr") or "").strip().upper(),
+                    str(g.get("home_abbr") or "").strip().upper(),
+                }
+                == pair
+            ]
+            if len(matches) == 1:
+                return matches[0]
+        return None
+
+    def _validate_parlay_legs_pregame(
+        self,
+        con: duckdb.DuckDBPyConnection,
+        req: SaveParlayRequest,
+        legs_payload: list[dict[str, Any]],
+        *,
+        slate_service: Any | None,
+        now_utc: datetime,
+    ) -> list[dict[str, Any]]:
+        """Validate every leg individually against the authoritative schedule & DuckDB boxscores."""
+        exclusions: list[dict[str, Any]] = []
+        slates_by_date: dict[str, dict[str, Any]] = {}
+
+        for leg in legs_payload:
+            leg_date_str = str(leg.get("game_date") or req.game_date)[:10]
+            try:
+                leg_date = date.fromisoformat(leg_date_str)
+            except ValueError:
+                leg_date = date.fromisoformat(req.game_date[:10])
+
+            if slate_service is None:
+                decision = EligibilityDecision(
+                    eligible=False,
+                    game_state_category="unknown_schedule",
+                    reason="unknown_schedule_source",
+                    evaluated_at_utc=now_utc,
+                    cutoff_utc=None,
+                    schedule_source="unavailable",
+                    game_id=leg.get("game_id"),
+                    ref_date=leg_date,
+                )
+            else:
+                if leg_date_str not in slates_by_date:
+                    slates_by_date[leg_date_str] = (
+                        slate_service.get_today_slate(game_date=leg_date_str) or {}
+                    )
+                slate = slates_by_date[leg_date_str]
+                slate_meta = {
+                    "source": slate.get("source"),
+                    "stale": bool(slate.get("stale", False)),
+                    "fallback": bool(slate.get("fallback", False)),
+                    "freshness": slate.get("freshness"),
+                    "age_seconds": slate.get("age_seconds"),
+                }
+                game_meta = self._resolve_game_for_leg(slate.get("games") or [], leg)
+                if game_meta is None and leg.get("game_id"):
+                    decision = evaluate_game_pregame_policy(
+                        None,
+                        ref_date=leg_date,
+                        now_utc=now_utc,
+                        slate_meta=slate_meta,
+                        con=con,
+                    )
+                    box_probe = evaluate_game_pregame_policy(
+                        {
+                            "game_id": leg.get("game_id"),
+                            "game_state": "pre",
+                            "commence_time_utc": None,
+                        },
+                        ref_date=leg_date,
+                        now_utc=now_utc,
+                        slate_meta=slate_meta,
+                        con=con,
+                    )
+                    if box_probe.game_state_category in {"live", "finished"}:
+                        decision = box_probe
+                else:
+                    decision = evaluate_game_pregame_policy(
+                        game_meta,
+                        ref_date=leg_date,
+                        now_utc=now_utc,
+                        slate_meta=slate_meta,
+                        con=con,
+                    )
+
+            if not decision.eligible:
+                exclusions.append(
+                    build_exclusion_record(
+                        operation="save_parlay",
+                        selection_type="PARLAY_LEG",
+                        selection_key=str(
+                            leg.get("pick_id")
+                            or f"{leg_date_str}_{leg.get('player_id')}_{leg.get('stat')}"
+                        ),
+                        decision=decision,
+                        storage_repo=self.history_storage_repo,
+                        game_id=leg.get("game_id") or decision.game_id,
+                        game_date=leg_date,
+                        nba_player_id=int(leg["player_id"]) if leg.get("player_id") is not None else None,
+                        player_name=str(leg.get("player_name") or "") or None,
+                        stat=str(leg.get("stat") or "") or None,
+                        side=str(leg.get("side") or "") or None,
+                        line=float(leg["line"]) if leg.get("line") is not None else None,
+                        extra_details={
+                            "parlay_label": req.label.strip() or "Combinada",
+                            "locked": bool(leg.get("locked", False)),
+                            "client_game_date": leg_date_str,
+                        },
+                    )
+                )
+        return exclusions
+
     def save_parlay(
         self,
         req: SaveParlayRequest,
         *,
         idempotency: IdempotencyContext | None = None,
         on_commit: Callable[[], None] | None = None,
+        slate_service: Any | None = None,
+        now_utc: datetime | None = None,
+        enforce_pregame: bool = True,
     ) -> dict[str, Any]:
         ref_date = date.fromisoformat(req.game_date[:10])
         parlay_id = f"parlay_{ref_date.isoformat()}_{uuid.uuid4().hex[:8]}"
-        now_ts = utc_now_naive()
+        eval_now = now_utc if now_utc is not None else utc_now()
+        if eval_now.tzinfo is None:
+            eval_now = eval_now.replace(tzinfo=UTC)
+        else:
+            eval_now = eval_now.astimezone(UTC)
+        now_ts = eval_now.replace(tzinfo=None)
 
         legs_payload = []
         for lg in req.legs:
@@ -383,6 +643,40 @@ class ParlayService:
                         "_operation_id": cached["operation_id"],
                     }
 
+                if enforce_pregame:
+                    exclusions = self._validate_parlay_legs_pregame(
+                        con,
+                        req,
+                        legs_payload,
+                        slate_service=slate_service,
+                        now_utc=eval_now,
+                    )
+                    if exclusions:
+                        exclusions_inserted = append_paper_trading_exclusions(con, exclusions)
+                        con.execute("COMMIT")
+                        if exclusions_inserted > 0 and self.on_history_commit is not None:
+                            self.on_history_commit()
+                        summary_exclusions = [
+                            {
+                                "selection_key": e["selection_key"],
+                                "game_id": e["game_id"],
+                                "player_name": e["player_name"],
+                                "stat": e["stat"],
+                                "reason": e["exclusion_reason"],
+                                "game_state_category": e["game_state_category"],
+                                "cutoff_utc": (
+                                    e["cutoff_utc"].isoformat()
+                                    if isinstance(e.get("cutoff_utc"), datetime)
+                                    else None
+                                ),
+                            }
+                            for e in exclusions
+                        ]
+                        raise PregameEligibilityError(
+                            "La combinada contiene selecciones que no cumplen la política temporal prepartido.",
+                            exclusions=summary_exclusions,
+                        )
+
                 con.execute(
                     """
                     INSERT INTO tracked_parlays (
@@ -408,6 +702,8 @@ class ParlayService:
                 )
                 record_idempotency_in_tx(con, idempotency, result_payload, status_code=200)
                 con.execute("COMMIT")
+            except PregameEligibilityError:
+                raise
             except Exception:
                 con.execute("ROLLBACK")
                 raise

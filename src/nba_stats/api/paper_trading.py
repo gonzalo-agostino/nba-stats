@@ -39,6 +39,11 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import duckdb
 
 from nba_stats.data.storage import STORAGE_WRITE_LOCK
+from nba_stats.data.temporal_integrity import (
+    EligibilityDecision,  # noqa: F401
+    PregameEligibilityError,  # noqa: F401
+    evaluate_game_pregame_policy,
+)
 
 # Process-wide lock serializing concurrent DuckDB/Paper Trading writes, migrations & snapshot capture.
 PAPER_TRADING_WRITE_LOCK = STORAGE_WRITE_LOCK
@@ -163,43 +168,22 @@ def evaluate_pregame_eligibility(
     game: dict[str, Any],
     ref_date: date,
     now_utc: datetime | None = None,
+    *,
+    slate_meta: dict[str, Any] | None = None,
+    con: duckdb.DuckDBPyConnection | None = None,
 ) -> tuple[bool, str]:
     """Verify whether a game is strictly eligible for pre-game Paper Trading capture.
 
-    Rejects:
-    - Historical NBA dates (ref_date < nba_today(now_utc))
-    - Finished, in-progress, or postponed/suspended/rescheduled games
-    - Games whose verifiable UTC commence_time is missing/unparseable or already passed (now >= start)
+    Delegates to the centralized fail-closed `evaluate_game_pregame_policy`.
     """
-    now = now_utc if now_utc is not None else utc_now()
-    if now.tzinfo is None:
-        now = now.replace(tzinfo=UTC)
-
-    if ref_date < nba_today(now):
-        return False, "historical_date"
-
-    game_state = str(game.get("game_state") or "").strip().lower()
-    status_text = str(game.get("game_status") or "").strip()
-
-    if game_state == "post" or _FINISHED_STATUS_RE.search(status_text):
-        return False, "game_finished"
-    if game_state == "in" or _IN_PROGRESS_STATUS_RE.search(status_text):
-        return False, "game_in_progress"
-    if game_state in ("postponed", "suspended", "canceled", "cancelled") or _POSTPONED_STATUS_RE.search(
-        status_text
-    ):
-        return False, "game_postponed_or_suspended"
-
-    start_utc = parse_utc_timestamp(
-        game.get("commence_time_utc") or game.get("commence_time") or game.get("game_time_utc")
+    decision = evaluate_game_pregame_policy(
+        game,
+        ref_date=ref_date,
+        now_utc=now_utc,
+        slate_meta=slate_meta,
+        con=con,
     )
-    if start_utc is None:
-        return False, "unknown_start_time"
-
-    if now >= start_utc:
-        return False, "game_already_started"
-
-    return True, "eligible_pregame"
+    return decision.eligible, decision.reason
 
 
 def is_game_finalized(con: duckdb.DuckDBPyConnection, game_id: str) -> bool:
