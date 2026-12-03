@@ -1,6 +1,6 @@
 # ADR-0002: Mantenimiento Seguro, Lectura Verificada y Corrección Hacia Adelante (Estrategia Operativa Temporal ante Ausencia de Segundo Binario Compatible)
 
-- **Estado:** **Propuesto — validado offline (8/8 etapas); pendiente de aprobación definitiva del propietario** *(no declara resuelto `DEPLOY-02` ni modifica criterios de aceptación sin autorización explícita)*
+- **Estado:** **Aceptado temporalmente (condicionado)** — aprobado por el propietario el 2026-12-03 tras validación offline (`scripts/rehearse_adr0002_recovery.py`, 8 etapas / 9 checkpoints PASS). **`DEPLOY-02` permanece abierto como deuda operativa (NO-GO para rollback activo).**
 - **Fecha:** 2026-12-03
 - **Candidato técnico ensayado:** `release/phase-0-final` @ `b57dd7e5a051c5d3d80fc95a586b2a54222f1ffe` ([Draft PR #8](https://github.com/gonzalo-agostino/nba-stats/pull/8))
 - **Relación:** `DEPLOY-02` *(deuda operativa abierta)*, `F-STORE-007`, `DATA-04`, `OPS-01`, `RISK-01`, Fase 0.4 / 0.6 / 0.7 / Etapa F
@@ -17,12 +17,12 @@ Sin embargo, **`DEPLOY-02` permanece abierto en estado NO-GO para rollback activ
 2. Activar un escritor incompatible sobre `001`–`007` o restaurar un snapshot histórico antiguo sobre un HEAD durable más reciente conlleva pérdida de historiales Point-in-Time, auditorías o claves de idempotencia.
 3. El segundo artefacto OCI de CI (`rebuilt.oci.tar`, digest `sha256:724b2762094bf23f29faa082a039ddd02446cf7946abb27bf9803c00e81b82ff`) es un **rebuild limpio del mismo código** (`OPS-01`), **no** un binario de rollback.
 
-## 2. Decisión propuesta y condiciones obligatorias incorporadas
+## 2. Decisión aceptada (temporal y condicionada)
 
-El propietario aceptó condicionalmente esta estrategia como contingencia operativa temporal sujeta a cumplir y validar todas las condiciones siguientes antes de su aprobación definitiva:
+El propietario aprobó el 2026-12-03 esta estrategia como contingencia operativa temporal de Fase 0 bajo las condiciones obligatorias siguientes:
 
-1. **Bloquear el ingreso de nuevas mutaciones antes de drenar el escritor** (detener el scheduler externo y cerrar el ingreso de escrituras antes de considerar drenado el escritor).
-2. **Preservar y sincronizar los cambios locales pendientes antes de detenerlo** (verificar `has_pending_changes` y `local_generation == synced_generation` tras `POST /api/v1/storage/sync`).
+1. **Bloquear el ingreso de nuevas mutaciones y preservar/sincronizar todos los cambios locales pendientes ANTES de retirar o reemplazar cualquier revisión escritora.** **No asumir jamás que una URL directa o un tag de revisión garantiza que Google Cloud Run mantenga viva la instancia escritora anterior** (Cloud Run puede escalar a cero o reciclar contenedores efímeros sin aviso).
+2. **Preservar y sincronizar los cambios locales pendientes antes de detener el escritor** (verificar `has_pending_changes == false` y `local_generation == synced_generation` tras `POST /api/v1/storage/sync`).
 3. **No destruir una instancia con cambios pendientes sin preservar** (si el sync devuelve 503/timeout transitorio, reintentar en el mismo escritor; si devuelve `CONFLICT` o `RECOVERY_REQUIRED`, detener escrituras y preservar el estado para reconciliación manual).
 4. **Configurar `STORAGE_AUTO_PERSIST_MIGRATIONS=false` en toda revisión de ensayo sin escritura** (además de `STORAGE_WRITE_ENABLED=false`, `AUTO_SYNC_ENABLED=false`, `STORAGE_ALLOW_EMPTY_BOOTSTRAP=false` y `STORAGE_REQUIRE_MANIFEST=true`), garantizando **0 escrituras remotas** incluso si existen migraciones locales pendientes.
 5. **Verificar explícitamente que no existan escritores simultáneos** (`maxScale=1`, 0 instancias escritoras en la revisión saliente antes de activar la entrante, y protección CAS por `parent_commit`).
@@ -41,11 +41,13 @@ El propietario aceptó condicionalmente esta estrategia como contingencia operat
    gh run list --workflow=keepalive-and-sync.yml --limit 5
    ```
    *(Si el inventario en vivo de GCP confirma un Cloud Scheduler adicional, pausarlo también antes de continuar.)*
-2. **Bloquear nuevas mutaciones de usuarios antes de drenar:**
-   - **Detalle operativo crítico en Cloud Run:** cambiar variables de entorno crea una *nueva revisión* (no modifica en caliente la instancia viva). Para evitar destruir un contenedor con cambios `DIRTY` pendientes:
-     1. Confirmar la URL directa (o tag de revisión) de la revisión escritora actual mientras sigue viva.
-     2. Desplegar una revisión de mantenimiento en **solo lectura** con `STORAGE_WRITE_ENABLED=false`, `STORAGE_AUTO_PERSIST_MIGRATIONS=false`, `AUTO_SYNC_ENABLED=false`, `STORAGE_ALLOW_EMPTY_BOOTSTRAP=false`, `STORAGE_REQUIRE_MANIFEST=true` y asignar 100% del tráfico público a esa revisión de mantenimiento (bloqueando así toda nueva mutación entrante con HTTP `503` mientras lecturas/health siguen verificables).
-     3. Mantener accesible la instancia escritora saliente durante la Fase B **sin destruirla** hasta confirmar el drenaje completo de pendientes. *(Si la plataforma no permite conservar el escritor vivo tras mover el tráfico, ejecutar primero el Paso 3 en ventana de mantenimiento confirmada sin usuarios activos y verificar inmediatamente después de mover el tráfico que `remote_commit_sha` no cambió.)*
+2. **Ventana de mantenimiento y drenaje previo obligatorio (regla Cloud Run):**
+   - **Prohibición de dependencia de tags/URLs en Cloud Run:** nunca asumir que desplegar una nueva revisión o asignar un tag/URL directa mantendrá viva la instancia escritora anterior con cambios `DIRTY`.
+   - **Secuencia segura obligatoria:**
+     1. Pausar el scheduler externo (Paso 1) y declarar ventana de mantenimiento deteniendo el ingreso de nuevas escrituras de usuarios (o bloqueando escrituras en frontend/operación).
+     2. Con la revisión escritora actual todavía activa y recibiendo control operativo, ejecutar inmediatamente la **Fase B** (`GET /api/v1/storage/status` → `POST /api/v1/storage/sync` hasta confirmar `has_pending_changes: false`, `local_generation == synced_generation` y `state` en `CLEAN`/`SYNCED`).
+     3. **Solo después de confirmar todos los pendientes preservados en HF** (o tras registrar explícitamente un estado `CONFLICT`/`RECOVERY_REQUIRED`), desplegar y enrutar 100% del tráfico a la revisión de mantenimiento en **solo lectura** (`STORAGE_WRITE_ENABLED=false`, `STORAGE_AUTO_PERSIST_MIGRATIONS=false`, `AUTO_SYNC_ENABLED=false`, `STORAGE_ALLOW_EMPTY_BOOTSTRAP=false`, `STORAGE_REQUIRE_MANIFEST=true`) para impedir cualquier nueva mutación (HTTP `503`) mientras se ejecuta la Fase C y la Fase D.
+     4. Verificar inmediatamente tras el cambio de tráfico que el HEAD remoto en `HF_DATASET_REPO` coincide con el `remote_commit_sha` drenado en el punto 2 (sin escrituras rezagadas).
 
 ### Fase B — Preservación y sincronización de cambios locales pendientes antes de detener el escritor
 
@@ -88,9 +90,9 @@ El propietario aceptó condicionalmente esta estrategia como contingencia operat
    - Activar `STORAGE_WRITE_ENABLED=true` (manteniendo `maxScale=1`, `AUTO_SYNC_ENABLED=false`, `STORAGE_REQUIRE_MANIFEST=true`, `STORAGE_ALLOW_EMPTY_BOOTSTRAP=false`), promover tráfico al 100%, ejecutar smoke tests de solo lectura y confirmar `storage/status`.
    - Re-habilitar el scheduler (`gh workflow enable keepalive-and-sync.yml`) únicamente tras confirmar operación estable.
 
-## 4. Resultado comprobado del ensayo offline completo (2026-12-03)
+## 4. Resultado comprobado del ensayo offline reproducible (2026-12-03)
 
-Ejecutado 100% offline sobre el candidato `b57dd7e5a051c5d3d80fc95a586b2a54222f1ffe` (`APP_ENV=test`, `HF_DATASET_REPO=""`, sin red externa, utilizando `tests.integral_fixture` con las 25 tablas / migraciones `001`–`007` y `InMemoryFakeHFBackend`):
+Script versionado y reproducible en GitHub: [`scripts/rehearse_adr0002_recovery.py`](../../scripts/rehearse_adr0002_recovery.py) (`uv run --no-sync python scripts/rehearse_adr0002_recovery.py`). Ejecutado 100% offline sobre el candidato `b57dd7e5a051c5d3d80fc95a586b2a54222f1ffe` (`APP_ENV=test`, sin `HF_DATASET_REPO`, sin red externa, utilizando `tests.integral_fixture` con 25 tablas / migraciones `001`–`007` y `InMemoryFakeHFBackend`):
 
 | Etapa | Condición ensayada | Resultado comprobado |
 |---|---|---|
@@ -115,5 +117,5 @@ Ejecutado 100% offline sobre el candidato `b57dd7e5a051c5d3d80fc95a586b2a54222f1
 
 ## 5. Consecuencias y cierre pendiente de `DEPLOY-02`
 
-- **Estado para el propietario:** Las 8 condiciones solicitadas fueron incorporadas y ensayadas offline (`8/8 PASS`). El ADR queda listo para **aprobación definitiva del propietario** como estrategia temporal de contingencia de Fase 0.
-- **Deuda operativa persistente (`DEPLOY-02`):** Aun si el propietario aprueba este ADR, **`DEPLOY-02` permanece abierto (NO-GO para rollback activo)** hasta que exista una segunda versión ejecutable compatible con `001`–`007` + `F-STORE-007` + `client_contract=2`, conservada por digest en el registro durable autorizado y validada mediante transición real ida y vuelta sobre el fixture integral.
+- **Estado vigente:** Aceptado temporalmente por el propietario el 2026-12-03 bajo las condiciones de la sección 2 (drenaje previo obligatorio antes de retirar revisiones escritoras, sin asumir persistencia de instancias por URL directa o tag en Cloud Run) y respaldado por el script reproducible [`scripts/rehearse_adr0002_recovery.py`](../../scripts/rehearse_adr0002_recovery.py).
+- **Deuda operativa persistente (`DEPLOY-02`):** **`DEPLOY-02` permanece abierto (NO-GO para rollback activo)** hasta que exista una segunda versión ejecutable compatible con `001`–`007` + `F-STORE-007` + `client_contract=2`, conservada por digest en el registro durable autorizado y validada mediante transición real ida y vuelta sobre el fixture integral.

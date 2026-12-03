@@ -25,49 +25,47 @@
 | **Hugging Face Dataset (tamaño real DuckDB, conteos por tabla, SHA remoto, manifiesto, migraciones aplicadas)** | **No verificable desde esta máquina.** Referencia histórica *no verificada en vivo* en `docs/ROADMAP.md:578` (cierre 0.4): DuckDB ~16 MB, commit `7e6540d7`, migraciones `001`/`002`, 705 picks. | **Bloqueado por credenciales locales** | No existe `.env` en el workspace, no existe `~/.cache/huggingface/token` y `HF_DATASET_REPO`/`HF_TOKEN` no están en el entorno (solo está instalado `.venv/Scripts/hf.exe`). |
 | **GHCR (paquetes existentes)** | API `GET /users/gonzalo-agostino/packages?package_type=container` devolvió **HTTP `403`** (`You need at least read:packages scope to list packages`). | **Bloqueado por scope del token** | Token Git local carece de scope `read:packages`. |
 
-### 1.2 Comandos exactos de solo lectura para destrabar las consultas faltantes (propietario)
+### 1.2 Investigación de solo lectura: por qué `keepalive-and-sync.yml` tiene `0` ejecuciones
 
-> Todos los comandos son estrictamente de **solo lectura**, no exponen valores de secretos ni ejecutan migraciones ni escrituras.
+Comprobado mediante GitHub API REST y `git` (sin disparar manualmente el scheduler):
+- **Repositorio:** `gonzalo-agostino/nba-stats`, **`private: False`**, **`default_branch: main`**, `archived: False`, `disabled: False`, `fork: False`, creado el `2026-11-26T04:26:25Z`.
+- **Permisos de Actions:** `enabled: True`, `allowed_actions: "all"`, `sha_pinning_required: False`.
+- **Existencia y validez en `main`:** `.github/workflows/keepalive-and-sync.yml` **existe en `main`** (blob `30d21b59e8d9e5b790fb869311f2e566f639459f`, idéntico al de `release/phase-0-final`), incorporado en `77c5904` el **`2026-12-02T22:33:05Z`**; YAML válido con 5 expresiones cron POSIX (`0 */6 * * *`, `30 4 * * *`, `30 8 * * *`, `30 13 * * *`, `30 21 * * *`) más `workflow_dispatch`.
+- **Ciclo de vida del workflow (`438942242`):** `state: active`, `created_at: 2026-12-02T23:27:18Z`, `updated_at: 2026-12-03T02:05:38Z` (coincide con el cierre de PR #2 / Fase 0.4). Secrets `BACKEND_URL` (`2026-11-28T17:16:09Z`) y `CRON_API_TOKEN` (`2026-12-02T22:43:27Z`) presentes.
+- **Runs registrados en todo el repositorio:** `61` runs totales entre `2026-12-03T00:30:48Z` y `2026-12-03T18:33:13Z` (45 de `ci.yml` y 16 de `release-validation.yml`), **`0` runs** para `keepalive-and-sync.yml` pese a haber transcurrido **6 ventanas cron** (`04:30Z`, `06:00Z`, `08:30Z`, `12:00Z`, `13:30Z`, `18:00Z`) hasta `2026-12-03T20:23:58Z`.
+- **Causas posibles no verificables por API de repositorio (comprobar en UI Web sin disparar el workflow):**
+  1. Comportamiento conocido de GitHub Actions `schedule`: al deshabilitar/re-habilitar o introducir un workflow cron nuevo, GitHub puede descartar los primeros disparos bajo carga de cola o no reprogramarlo hasta un push posterior a `main` que toque el workflow.
+  2. Restricción de cuenta/cuota de Actions a nivel usuario (no expuesta por el endpoint de repositorio) o corridas eliminadas manualmente.
+  3. Existencia de un **Cloud Scheduler en GCP** reemplazando este cron (verificar en Cloud Console).
+- **Verificación segura recomendada:** abrir `https://github.com/gonzalo-agostino/nba-stats/actions/workflows/keepalive-and-sync.yml` en el navegador (comprobar si hay banner de aviso y si aparece corrida automática en el próximo slot `21:30 UTC` / `00:00 UTC`), **sin pulsar "Run workflow"**.
 
-#### A) Google Cloud (Cloud Run, Artifact Registry, Cloud Scheduler)
+### 1.3 Instrucciones por interfaz web para el propietario (sin instalar herramientas nuevas en Windows)
 
-Si ejecutás desde Cloud Shell (recomendado para no instalar SDK local) o tras `winget install Google.CloudSDK` + `gcloud auth login`:
+> No necesitás instalar `gcloud` ni `vercel` en Windows. Todo lo siguiente es estrictamente de **solo lectura** desde el navegador (nunca copiar valores de secretos/tokens).
 
-```bash
-# 1. Proyecto, región y servicios Cloud Run
-gcloud config list --format="yaml(core.project,run.region)"
-gcloud run services list --platform=managed --format="table(metadata.name,region,status.url,status.latestReadyRevisionName)"
+#### A) Google Cloud Console (Cloud Run, Cloud Scheduler y Artifact Registry)
 
-# 2. Detalle técnico completo del servicio (sustituir servicio/región si difieren)
-gcloud run services describe nba-stats-api --region=us-central1 \
-  --format="yaml(spec.template.metadata.annotations,spec.template.spec.containerConcurrency,spec.template.spec.timeoutSeconds,spec.template.spec.containers[0].image,spec.template.spec.containers[0].resources,spec.template.spec.containers[0].startupProbe,spec.template.spec.containers[0].livenessProbe,status.traffic,status.latestReadyRevisionName)"
+1. **Proyecto GCP:** abrir `https://console.cloud.google.com/home/dashboard` → anotar **Project ID** (barra superior o tarjeta *Project info*).
+2. **Cloud Run (`https://console.cloud.google.com/run`):**
+   - Anotar **nombre del servicio** y **región** (ej. `us-central1`).
+   - Entrar al servicio → pestaña **Revisions**: anotar el nombre de la revisión activa con tráfico (`100%`).
+   - Pestaña **YAML** (solo lectura): copiar/reportar **únicamente** estos campos (omitir/tachar cualquier valor secreto):
+     - `spec.template.metadata.annotations`: `autoscaling.knative.dev/minScale`, `autoscaling.knative.dev/maxScale`, `run.googleapis.com/startup-cpu-boost`.
+     - `spec.template.spec.containerConcurrency` y `spec.template.spec.timeoutSeconds`.
+     - `spec.template.spec.containers[0].image` (imagen/digest desplegado).
+     - `spec.template.spec.containers[0].resources.limits` (`cpu` y `memory`).
+     - `spec.template.spec.containers[0].startupProbe` (si existe).
+     - De `env`: valores **solo** de variables no secretas (`APP_ENV`, `AUTO_SYNC_ENABLED`, `STORAGE_WRITE_ENABLED`, `STORAGE_AUTO_PERSIST_MIGRATIONS`, `STORAGE_REQUIRE_REMOTE_DURABILITY`, `STORAGE_ALLOW_EMPTY_BOOTSTRAP`, `STORAGE_REQUIRE_MANIFEST`, `STORAGE_SYNC_BUDGET_SECONDS`, `HF_DATASET_REPO`, `CORS_ORIGINS`, `GOOGLE_CLOUD_LOCATION`); del resto indicar únicamente si están definidas como secret/env sin copiar valores.
+3. **Cloud Scheduler (`https://console.cloud.google.com/cloudscheduler`):** confirmar si existe algún job apuntando al backend (nombre, frecuencia, estado `ENABLED`/`PAUSED`).
+4. **Artifact Registry (`https://console.cloud.google.com/artifacts`):** confirmar si ya existe algún repositorio Docker (nombre, región) o si la lista está vacía.
 
-# 3. Variables de persistencia/sincronización no secretas (filtra secretos explícitamente)
-gcloud run services describe nba-stats-api --region=us-central1 \
-  --format="json(spec.template.spec.containers[0].env)" | python3 -c "
-import json, sys
-safe = {'APP_ENV','AUTO_SYNC_ENABLED','STORAGE_WRITE_ENABLED','STORAGE_AUTO_PERSIST_MIGRATIONS',
-        'STORAGE_REQUIRE_REMOTE_DURABILITY','STORAGE_ALLOW_EMPTY_BOOTSTRAP','STORAGE_REQUIRE_MANIFEST',
-        'STORAGE_SYNC_BUDGET_SECONDS','STORAGE_HTTP_TIMEOUT_SECONDS','STORAGE_SYNC_MAX_RETRIES',
-        'GOOGLE_CLOUD_PROJECT','GOOGLE_CLOUD_LOCATION','VERTEX_MODEL_NAME','CORS_ORIGINS','HF_DATASET_REPO'}
-envs = json.load(sys.stdin)['spec']['template']['spec']['containers'][0].get('env', [])
-for e in envs:
-    name = e.get('name','')
-    if name in safe and 'value' in e:
-        print(f'{name}={e[\"value\"]}')
-    else:
-        src = 'secretRef' if 'valueFrom' in e else 'REDACTED'
-        print(f'{name}=<{src}>')
-"
+#### B) Hugging Face Dataset (interfaz web — sin descargar nada primero)
 
-# 4. Cloud Scheduler y Artifact Registry
-gcloud scheduler jobs list --location=us-central1
-gcloud artifacts repositories list --format="table(name,format,location,mode)"
-```
-
-#### B) Hugging Face Dataset (descarga a copia aislada + inspección `read_only=True`, sin migraciones)
-
-Ejecutar en PowerShell con `HF_DATASET_REPO` y `HF_TOKEN` cargados temporalmente en memoria (sin guardar `.env` ni imprimir el token):
+1. Abrir tu Dataset privado en `https://huggingface.co/datasets/<tu-usuario>/<tu-dataset>/tree/main/data/warehouse`.
+2. **SHA remoto:** abrir la pestaña **History / Commits** y copiar el SHA del último commit.
+3. **Tamaño real de DuckDB:** en `data/warehouse/`, anotar el tamaño exacto que muestra Hugging Face para `nba.duckdb` y confirmar si existe `nba.duckdb.manifest.json`.
+4. **Conteos por tabla y migraciones sin descargar la DB:** hacer clic directamente sobre **`nba.duckdb.manifest.json`** en la web de Hugging Face y copiar su contenido JSON (no contiene secretos; incluye `sha256`, `size_bytes`, `applied_migrations`, `record_counts`, `parent_commit` y `created_at`).
+5. *(Opcional, solo si `nba.duckdb.manifest.json` no existiera o faltaran tablas)*: ejecutar el bloque PowerShell aislado `read_only=True` usando `uv` (ya instalado en Windows), sin guardar `.env` ni mutar nada:
 
 ```powershell
 $env:HF_DATASET_REPO = "<tu-usuario>/<tu-dataset>"
@@ -82,42 +80,24 @@ repo = os.environ["HF_DATASET_REPO"]
 api = HfApi(token=os.environ["HF_TOKEN"])
 info = api.repo_info(repo_id=repo, repo_type="dataset", files_metadata=True)
 print("HF_REMOTE_HEAD_SHA:", info.sha)
-for s in info.siblings:
-    if "nba.duckdb" in s.rfilename:
-        print(f"FILE: {s.rfilename} | bytes={s.size}")
-
 with tempfile.TemporaryDirectory() as tmp:
-    d = Path(tmp)
-    db_path = Path(api.hf_hub_download(repo_id=repo, repo_type="dataset", filename="data/warehouse/nba.duckdb", revision=info.sha, local_dir=d))
-    try:
-        mf_path = Path(api.hf_hub_download(repo_id=repo, repo_type="dataset", filename="data/warehouse/nba.duckdb.manifest.json", revision=info.sha, local_dir=d))
-        mf = json.loads(mf_path.read_text(encoding="utf-8"))
-        sha = hashlib.sha256(db_path.read_bytes()).hexdigest()
-        print("MANIFEST_PRESENT: True | SHA256_MATCH:", sha == mf.get("sha256"), "| SIZE_BYTES:", db_path.stat().st_size)
-        print("MANIFEST_MIGRATIONS:", mf.get("applied_migrations"))
-    except Exception as exc:
-        print("MANIFEST_PRESENT: False |", type(exc).__name__)
+    db_path = Path(api.hf_hub_download(repo_id=repo, repo_type="dataset", filename="data/warehouse/nba.duckdb", revision=info.sha, local_dir=tmp))
+    print("SIZE_BYTES:", db_path.stat().st_size, "SHA256:", hashlib.sha256(db_path.read_bytes()).hexdigest())
     with duckdb.connect(str(db_path), read_only=True) as con:
-        tables = [r[0] for r in con.execute("SHOW TABLES").fetchall()]
-        print("TABLES_COUNT:", len(tables))
-        for t in sorted(tables):
-            cnt = con.execute(f'SELECT COUNT(*) FROM "{t}"').fetchone()[0]
-            print(f"  {t}: {cnt}")
-        if "schema_migrations" in tables:
-            migs = con.execute("SELECT version, applied_at FROM schema_migrations ORDER BY version").fetchall()
-            print("APPLIED_MIGRATIONS_DB:", [(str(v), str(ts)) for v, ts in migs])
+        for (t,) in sorted(con.execute("SHOW TABLES").fetchall()):
+            print(f"  {t}: {con.execute(f'SELECT COUNT(*) FROM \"{t}\"').fetchone()[0]}")
+        if ("schema_migrations",) in con.execute("SHOW TABLES").fetchall():
+            print("MIGRATIONS:", con.execute("SELECT version, applied_at FROM schema_migrations ORDER BY version").fetchall())
 '@ | uv run --no-sync --preview-features build-dependency-hashes python -
 Remove-Item Env:HF_TOKEN, Env:HF_DATASET_REPO
 ```
 
-#### C) Vercel (solo lectura)
+#### C) Vercel (interfaz web)
 
-Desde la web (`https://vercel.com/elgunzas-projects/nba-stats/settings`) o tras `npm i -g vercel && vercel login`:
-```bash
-vercel inspect https://vercel.com/elgunzas-projects/nba-stats/B9MwMxHJvka83knC9qdMW9rxHsAp
-vercel env ls production
-```
-Confirmar: dominio productivo activo, `Root Directory = frontend`, rama conectada (`main`) y que `VITE_API_BASE_URL` apunta al backend correcto.
+Abrir `https://vercel.com/elgunzas-projects/nba-stats/settings`:
+- **General:** confirmar `Root Directory` (`frontend`) y `Production Branch` (`main`).
+- **Domains:** anotar dominio productivo activo.
+- **Environment Variables:** confirmar que `VITE_API_BASE_URL` en `Production` apunta a la URL de Cloud Run (no compartir ningún token/secreto si hubiera otros).
 
 ---
 
@@ -164,11 +144,11 @@ Confirmar: dominio productivo activo, `Root Directory = frontend`, rama conectad
 
 ---
 
-## 3. Estado de ADR-0002 y resultado del ensayo offline
+## 3. Estado de ADR-0002 y script reproducible de ensayo offline
 
 - **Documento:** [ADR-0002](../adr/0002-safe-maintenance-forward-fix-recovery.md)
-- **Estado:** **Propuesto — validado offline (8/8 etapas PASS); listo para aprobación definitiva del propietario.**
-- **Todas las 8 condiciones del propietario incorporadas y verificadas offline** sobre `b57dd7e5a051c5d3d80fc95a586b2a54222f1ffe` con fixtures sintéticos (`25` tablas, `001`–`007`) y `InMemoryFakeHFBackend`:
+- **Script reproducible versionado:** [`scripts/rehearse_adr0002_recovery.py`](../../scripts/rehearse_adr0002_recovery.py) (`uv run --no-sync python scripts/rehearse_adr0002_recovery.py`)
+- **Estado:** **Aceptado temporalmente (condicionado)** por el propietario el 2026-12-03, con la condición explícita de drenar y preservar pendientes **antes** de retirar cualquier revisión escritora y **sin asumir que una URL directa o tag garantice que Cloud Run mantenga viva la instancia anterior**. Validado offline (`9/9` checkpoints / 8 etapas PASS, Ruff limpio) sobre `b57dd7e5a051c5d3d80fc95a586b2a54222f1ffe` con fixtures sintéticos (`25` tablas, `001`–`007`) y `InMemoryFakeHFBackend`:
   - Bloqueo de mutaciones con HTTP `503` antes de drenar + `STORAGE_AUTO_PERSIST_MIGRATIONS=false` con `0` commits remotos incluso frente a esquema pre-007 (`Stage 2A/2B PASS`).
   - Preservación y drenaje durable de pendientes del escritor activo antes de detenerlo (`Stage 1/3 PASS`).
   - Verificación aislada `read_only=True` del último HEAD durable por SHA-256, manifiesto, conteos, referencias y paridad de hashes (`Stage 4 PASS`).
@@ -266,15 +246,14 @@ Confirmar: dominio productivo activo, `Root Directory = frontend`, rama conectad
 
 ---
 
-## 6. Tablero consolidado de decisiones pendientes y bloqueantes para cerrar Fase 0
+## 6. Tablero consolidado de decisiones aprobadas y bloqueantes restantes
 
 | # | Ítem | Estado actual | Bloqueante para producción |
 |---|---|---|---|
-| 1 | **Consultas de solo lectura GCP, HF y Vercel** (sección 1.2) | **Pendiente del propietario** (`gcloud`, `vercel` y credenciales HF ausentes localmente) | **Sí** (necesario para verificar runtime, recursos y volumen real) |
-| 2 | **Aclarar estado real del scheduler** (`keepalive-and-sync.yml` está `active` pero con `0` corridas) | **Pendiente del propietario** | **Sí** (confirmar si corre Cloud Scheduler o si falta activar/probar el cron) |
-| 3 | **Confirmar presupuesto económico y `STORAGE_SYNC_BUDGET_SECONDS=120`** tras medir HF real | **Pendiente del propietario** (sin aumentos autorizados hoy) | **Sí** |
-| 4 | **Aprobación definitiva de [ADR-0002](../adr/0002-safe-maintenance-forward-fix-recovery.md)** (validado offline 8/8) | **Listo para firma del propietario** | **Sí** (define contingencia mientras `DEPLOY-02` siga abierto) |
-| 5 | **`DEPLOY-02` (rollback activo entre dos binarios compatibles)** | **NO-GO / Deuda operativa abierta** | **Sí** *(salvo aceptación formal temporal vía ADR-0002)* |
-| 6 | **Autorización de Artifact Registry** y copia por digest del OCI `b57dd7e` antes del `2027-01-02` | **Pendiente del propietario** (plan económico ~$0–$0,10/mes listo; nada creado) | **Sí** |
-| 7 | **Pruebas físicas PWA** (Android, iOS, Windows — sección 5) | **Pendiente del propietario** | **Sí** |
-| 8 | **Merge a `main` y ventana controlada de despliegue** | **Bloqueado / NO-GO** | **Sí** (solo tras cerrar 1–7) |
+| 1 | **ADR-0002 (mantenimiento seguro + *forward-fix*)** + script [`scripts/rehearse_adr0002_recovery.py`](../../scripts/rehearse_adr0002_recovery.py) | **Aceptado temporalmente (condicionado)** por el propietario (`9/9` checkpoints PASS) | Resuelto como contingencia temporal; **`DEPLOY-02` sigue abierto como deuda operativa** |
+| 2 | **Presupuesto económico base (`minScale=0`, `maxScale=1`, sin aumento de CPU/RAM)** | **Aceptado preliminarmente** (`STORAGE_SYNC_BUDGET_SECONDS=120` a evaluar tras ver recursos reales) | Pendiente confirmar recursos/volumen reales |
+| 3 | **Destino OCI principal: Google Artifact Registry** | **Seleccionado preliminarmente** (condicionado a confirmar proyecto, región, permisos y costos; sin crear ni publicar aún; expira `2027-01-02`) | **Sí** (autorización final tras sección 1.3) |
+| 4 | **Consultas web de solo lectura GCP, HF y Vercel** (sección 1.3) + revisión visual de `keepalive-and-sync.yml` en GitHub Web | **Pendiente del propietario** | **Sí** |
+| 5 | **Pruebas físicas PWA** (Windows + dispositivos — sección 5) | **Pendiente del propietario** | **Sí** |
+| 6 | **`DEPLOY-02` (rollback activo entre dos binarios compatibles)** | **NO-GO / Deuda operativa abierta** | Aceptada temporalmente vía ADR-0002 hasta disponer de 2.º binario compatible |
+| 7 | **Merge a `main` y ventana controlada de despliegue** | **Bloqueado / NO-GO** | **Sí** (solo tras cerrar 3–5 y aprobación explícita) |
