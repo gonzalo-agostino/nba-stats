@@ -357,6 +357,14 @@ export function ChatCopilot({ activeDate }: ChatCopilotProps) {
   const messages = activeSession?.messages ?? [];
 
   useEffect(() => {
+    if (sessions.length === 0) {
+      try {
+        localStorage.removeItem(CHAT_SESSIONS_KEY);
+      } catch {
+        // ignore storage errors
+      }
+      return;
+    }
     persistSessions(sessions);
   }, [sessions]);
 

@@ -55,13 +55,16 @@ jobs:
       - name: Run full pytest suite (security, paper trading, API, agent, parlay)
         run: uv run pytest -v
 
-      - name: Run Ruff on Paper Trading, Integrity & AI Copilot modules
+      - name: Run Ruff on Paper Trading, Integrity, Cache Efficiency & AI Copilot modules
         run: |
           uv run ruff check \
             src/nba_stats/api/paper_trading.py \
             src/nba_stats/api/odds.py \
             src/nba_stats/api/parlay.py \
             src/nba_stats/api/schemas.py \
+            src/nba_stats/api/cache_control.py \
+            src/nba_stats/api/injuries.py \
+            src/nba_stats/api/slate.py \
             src/nba_stats/data/migrations.py \
             src/nba_stats/data/schema.py \
             src/nba_stats/data/cdn_sync.py \
@@ -76,6 +79,7 @@ jobs:
             tests/test_chat.py \
             tests/test_agent.py \
             tests/test_storage_reliability.py \
+            tests/test_cache_efficiency.py \
             scripts/verify_migration.py
 
   frontend:

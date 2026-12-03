@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import threading
 import uuid
 from collections.abc import Callable
 from datetime import date
@@ -382,10 +383,16 @@ class ParlayService:
 
     def __init__(self, duckdb_path: Path) -> None:
         self.duckdb_path = duckdb_path
+        self._schema_lock = threading.Lock()
+        self._schema_ready = False
 
     def _connect_rw(self) -> duckdb.DuckDBPyConnection:
         con = duckdb.connect(str(self.duckdb_path))
-        init_schema(con)
+        if not self._schema_ready:
+            with self._schema_lock:
+                if not self._schema_ready:
+                    init_schema(con)
+                    self._schema_ready = True
         return con
 
     def save_parlay(
@@ -532,6 +539,13 @@ class ParlayService:
         target_date = date.fromisoformat(game_date_str[:10]) if game_date_str else None
 
         with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+            finalized_cache: dict[str, bool] = {}
+
+            def _is_finalized_cached(gid_val: str) -> bool:
+                if gid_val not in finalized_cache:
+                    finalized_cache[gid_val] = is_game_finalized(con, gid_val)
+                return finalized_cache[gid_val]
+
             clauses: list[str] = []
             params: list[Any] = []
             if not force_regrade:
@@ -647,7 +661,7 @@ class ParlayService:
                             if candidate_gid:
                                 lg["game_id"] = candidate_gid
 
-                        if candidate_gid and is_game_finalized(con, candidate_gid):
+                        if candidate_gid and _is_finalized_cached(candidate_gid):
                             lg["status"] = "VOID"
                             lg["actual_value"] = None
                             lg["grading_method"] = GRADING_METHOD_AUTO
@@ -677,7 +691,7 @@ class ParlayService:
                         continue
 
                     resolved_gid = str(log_rows[0][0]).strip() if synthetic_gid else gid
-                    if not is_game_finalized(con, resolved_gid):
+                    if not _is_finalized_cached(resolved_gid):
                         continue
 
                     if synthetic_gid and resolved_gid:

@@ -283,19 +283,27 @@ export function App() {
     }
   }
 
-  // Debounced player autocomplete
+  // Debounced player autocomplete with AbortController to prevent stale overwrites
   useEffect(() => {
     const q = topInput.trim();
     if (q.length < 2) {
       setPlayerMatches([]);
       return;
     }
+    const controller = new AbortController();
     const timer = setTimeout(() => {
-      void searchPlayers(q, 8)
-        .then(setPlayerMatches)
-        .catch(() => setPlayerMatches([]));
+      void searchPlayers(q, 8, controller.signal)
+        .then((res) => {
+          if (!controller.signal.aborted) setPlayerMatches(res);
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setPlayerMatches([]);
+        });
     }, 150);
-    return () => clearTimeout(timer);
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
   }, [topInput]);
 
   // Background auto-refresh: keep data fresh when app stays open or returns from background
@@ -324,18 +332,25 @@ export function App() {
     };
   }, []);
 
-  // Simulate full game (runs immediately on Boxscore tab, or preloads in background after 450ms)
+  // Guard against duplicate simulateGame call when syncing resolved auto-injuries into state
+  const skipNextAutoInjurySimRef = useRef(false);
+
+  // Simulate full game only when Boxscore tab is active (avoids wasted background calls on Props tab)
   useEffect(() => {
+    if (activeTab !== "games") return;
     if (awayTeamId === null || homeTeamId === null || awayTeamId === homeTeamId) return;
+    if (skipNextAutoInjurySimRef.current) {
+      skipNextAutoInjurySimRef.current = false;
+      return;
+    }
+    const controller = new AbortController();
     let cancelled = false;
-    const delayMs = activeTab === "games" ? 0 : 450;
 
-    const timer = window.setTimeout(() => {
-      if (cancelled) return;
-      setLoading(true);
-      setError(null);
+    setLoading(true);
+    setError(null);
 
-      void simulateGame({
+    void simulateGame(
+      {
         away_team_id: awayTeamId,
         home_team_id: homeTeamId,
         game_date: slateDate || undefined,
@@ -345,30 +360,35 @@ export function App() {
         away_b2b: awayB2B,
         home_b2b: homeB2B,
         limit: 10,
-      })
-        .then((res) => {
-          if (!cancelled) {
-            setGameData(res);
-            // Sync resolved auto-injuries into controlled state so user toggles work seamlessly
+      },
+      controller.signal
+    )
+      .then((res) => {
+        if (!cancelled) {
+          setGameData(res);
+          // Sync resolved auto-injuries into controlled state WITHOUT triggering a 2nd identical simulation
+          const needsSync = awayOutIds === null || homeOutIds === null || autoApplyInjuries;
+          if (needsSync) {
+            skipNextAutoInjurySimRef.current = true;
             if (awayOutIds === null) setAwayOutIds(res.away_out_player_ids);
             if (homeOutIds === null) setHomeOutIds(res.home_out_player_ids);
             if (autoApplyInjuries) setAutoApplyInjuries(false);
           }
-        })
-        .catch((err: Error) => {
-          if (!cancelled) setError(err.message);
-        })
-        .finally(() => {
-          if (!cancelled) setLoading(false);
-        });
-    }, delayMs);
+        }
+      })
+      .catch((err: Error) => {
+        if (!cancelled && err.name !== "AbortError") setError(err.message);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
 
     return () => {
       cancelled = true;
-      window.clearTimeout(timer);
+      controller.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [awayTeamId, homeTeamId, slateDate, awayOutIds, homeOutIds, autoApplyInjuries, awayB2B, homeB2B, syncVersion]);
+  }, [activeTab, awayTeamId, homeTeamId, slateDate, awayOutIds, homeOutIds, autoApplyInjuries, awayB2B, homeB2B, syncVersion]);
 
   // Check if selected game already has final boxscore in DuckDB (auto-switch to Post-Partido Audit)
   useEffect(() => {

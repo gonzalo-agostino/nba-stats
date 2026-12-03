@@ -18,3 +18,5 @@ class PredictionGraphState(TypedDict, total=False):
     verification_errors: list[str]
     retry_count: int
     final_response: str
+    deadline_monotonic: float | None
+    deadline_exceeded: bool

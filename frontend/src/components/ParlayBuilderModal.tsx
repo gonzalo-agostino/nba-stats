@@ -96,7 +96,15 @@ export function ParlayBuilderModal({
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [onClose]);
 
+  const buildAbortRef = useRef<AbortController | null>(null);
+  const buildSeqRef = useRef(0);
+
   async function runBuild(customExcluded?: string[]) {
+    buildAbortRef.current?.abort();
+    const controller = new AbortController();
+    buildAbortRef.current = controller;
+    const seq = ++buildSeqRef.current;
+
     setLoading(true);
     setError(null);
     setSavedBanner(null);
@@ -105,35 +113,45 @@ export function ParlayBuilderModal({
     try {
       const effectiveMin = exactLegs !== null ? Math.max(exactLegs, lockedPickIds.length) : Math.max(2, lockedPickIds.length);
       const effectiveMax = exactLegs !== null ? Math.max(exactLegs, lockedPickIds.length) : Math.max(maxLegs, lockedPickIds.length);
-      const resp = await buildParlay({
-        game_date: gameDate,
-        game_id: sgpOnly && gameId ? gameId : null,
-        target_odds: parsedTarget,
-        exact_legs: exactLegs !== null,
-        locked_pick_ids: lockedPickIds,
-        excluded_pick_ids: customExcluded ?? excludedIds,
-        min_legs: effectiveMin,
-        max_legs: effectiveMax,
-        allowed_stats: topRoiOnly ? TOP_ROI_STATS : null,
-        require_ml_agrees: requireMlAgrees,
-        exclude_blowout: excludeBlowout,
-        exclude_dtd: excludeDtd,
-        one_per_player: onePerPlayer,
-        one_per_game: sgpOnly ? false : onePerGame,
-        max_results: 3,
-      });
+      const resp = await buildParlay(
+        {
+          game_date: gameDate,
+          game_id: sgpOnly && gameId ? gameId : null,
+          target_odds: parsedTarget,
+          exact_legs: exactLegs !== null,
+          locked_pick_ids: lockedPickIds,
+          excluded_pick_ids: customExcluded ?? excludedIds,
+          min_legs: effectiveMin,
+          max_legs: effectiveMax,
+          allowed_stats: topRoiOnly ? TOP_ROI_STATS : null,
+          require_ml_agrees: requireMlAgrees,
+          exclude_blowout: excludeBlowout,
+          exclude_dtd: excludeDtd,
+          one_per_player: onePerPlayer,
+          one_per_game: sgpOnly ? false : onePerGame,
+          max_results: 3,
+        },
+        controller.signal
+      );
+      if (seq !== buildSeqRef.current || controller.signal.aborted) return;
       setResult(resp);
       setActiveIdx(0);
     } catch (err) {
+      if (seq !== buildSeqRef.current || controller.signal.aborted) return;
       setError(err instanceof Error ? err.message : "Error armando la combinada.");
     } finally {
-      setLoading(false);
+      if (seq === buildSeqRef.current) {
+        setLoading(false);
+      }
     }
   }
 
   // Auto-build when modal opens or core settings change
   useEffect(() => {
     void runBuild();
+    return () => {
+      buildAbortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     lockedPickIds.join(","),

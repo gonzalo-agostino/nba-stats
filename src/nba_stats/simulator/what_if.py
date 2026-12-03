@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import threading
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -13,6 +16,7 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
+from nba_stats.api.paper_trading import nba_today
 from nba_stats.config import FeaturesConfig, Settings, load_features_config
 from nba_stats.features.pipeline import POS_GROUP_MAP
 from nba_stats.ml.explain import explain_prediction
@@ -80,6 +84,17 @@ class WhatIfSimulator:
             if (self.models_dir / f"{t}_model.joblib").exists()
         }
 
+        # Model & data version fingerprints for safe simulation cache identity (Fase 0.5)
+        self.model_version: str = self._compute_model_version(meta_path)
+        self._data_version_counter: int = 0
+        self._sim_cache_ttl_seconds: float = float(
+            max(30, int(getattr(self.settings, "simulation_cache_ttl_seconds", 600)))
+        )
+        self._sim_cache_max_entries: int = max(
+            16, int(getattr(self.settings, "simulation_cache_max_entries", 256))
+        )
+        self._cache_lock = threading.RLock()
+
         # In-memory caches for sub-100ms What-If toggles (read-only DuckDB warehouse)
         self._team_abbr_cache: dict[int, str] = {}
         self._roster_cache: dict[tuple[int, int], list[tuple[int, str, str, float]]] = {}
@@ -91,17 +106,78 @@ class WhatIfSimulator:
         self._wowy_cache: dict[tuple[int, int, int], tuple[dict[str, float], WowyContext | None]] = {}
         self._base_proj_cache: dict[tuple[int, int | None, bool, int], dict[int, StatProjection]] = {}
         self._dvp_ranks_cache: dict[int, dict[str, dict[str, Any]]] | None = None
+        self._sim_result_cache: dict[tuple[Any, ...], tuple[float, Any]] = {}
+
+    def _compute_model_version(self, meta_path: Path) -> str:
+        parts = [
+            f"meta:{meta_path.stat().st_mtime_ns}:{meta_path.stat().st_size}",
+            f"trained:{self.metadata.get('trained_at') or ''}",
+        ]
+        for fname in ("min_model.joblib", *(f"{t}_model.joblib" for t in self.stage2_targets)):
+            fpath = self.models_dir / fname
+            if fpath.exists():
+                st = fpath.stat()
+                parts.append(f"{fname}:{st.st_mtime_ns}:{st.st_size}")
+        return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
+
+    @property
+    def data_version(self) -> str:
+        db_sig = "missing"
+        if self.duckdb_path.exists():
+            try:
+                st = self.duckdb_path.stat()
+                db_sig = f"{st.st_size}:{st.st_mtime_ns}"
+            except OSError:
+                db_sig = "err"
+        return f"v{self._data_version_counter}:{db_sig}"
+
+    def _sim_cache_get(self, key: tuple[Any, ...]) -> Any | None:
+        now = time.monotonic()
+        with self._cache_lock:
+            entry = self._sim_result_cache.get(key)
+            if entry is None:
+                return None
+            ts, value = entry
+            if (now - ts) >= self._sim_cache_ttl_seconds:
+                self._sim_result_cache.pop(key, None)
+                return None
+            return value
+
+    def _sim_cache_set(self, key: tuple[Any, ...], value: Any) -> None:
+        now = time.monotonic()
+        with self._cache_lock:
+            if len(self._sim_result_cache) >= self._sim_cache_max_entries:
+                oldest_key = min(self._sim_result_cache.items(), key=lambda kv: kv[1][0])[0]
+                self._sim_result_cache.pop(oldest_key, None)
+            self._sim_result_cache[key] = (now, value)
+
+    def cache_info(self) -> dict[str, Any]:
+        with self._cache_lock:
+            return {
+                "model_version": self.model_version,
+                "data_version": self.data_version,
+                "sim_result_entries": len(self._sim_result_cache),
+                "sim_result_max_entries": self._sim_cache_max_entries,
+                "sim_result_ttl_seconds": self._sim_cache_ttl_seconds,
+                "roster_entries": len(self._roster_cache),
+                "player_feats_entries": len(self._player_feats_cache),
+                "wowy_entries": len(self._wowy_cache),
+                "base_proj_entries": len(self._base_proj_cache),
+            }
 
     def clear_caches(self) -> None:
-        """Invalidate all in-memory feature/roster/projection caches (e.g. after data sync)."""
-        self._team_abbr_cache.clear()
-        self._roster_cache.clear()
-        self._player_feats_cache.clear()
-        self._out_profile_cache.clear()
-        self._matchup_cache.clear()
-        self._wowy_cache.clear()
-        self._base_proj_cache.clear()
-        self._dvp_ranks_cache = None
+        """Invalidate all in-memory feature/roster/projection/simulation caches (e.g. after data sync)."""
+        with self._cache_lock:
+            self._data_version_counter += 1
+            self._team_abbr_cache.clear()
+            self._roster_cache.clear()
+            self._player_feats_cache.clear()
+            self._out_profile_cache.clear()
+            self._matchup_cache.clear()
+            self._wowy_cache.clear()
+            self._base_proj_cache.clear()
+            self._dvp_ranks_cache = None
+            self._sim_result_cache.clear()
 
     def _connect(self) -> duckdb.DuckDBPyConnection:
         return duckdb.connect(str(self.duckdb_path))
@@ -788,8 +864,26 @@ class WhatIfSimulator:
 
         return StatProjection(**preds), drivers
 
-    def simulate(self, request: ScenarioRequest) -> SimulationResult:
+    def simulate(self, request: ScenarioRequest, *, game_date: str | None = None) -> SimulationResult:
         """Run Base (rested, healthy teams) vs What-If (B2B / team OUT / opponent OUT) simulation."""
+        eff_date = (game_date or nba_today().isoformat())[:10]
+        sim_key = (
+            "individual",
+            request.player_name.strip().lower(),
+            (request.opponent_team or "").strip().lower(),
+            tuple(sorted(p.strip().lower() for p in request.out_players)),
+            tuple(sorted(p.strip().lower() for p in request.opponent_out_players)),
+            bool(request.is_home),
+            bool(request.is_back_to_back),
+            request.rest_days,
+            eff_date,
+            self.model_version,
+            self.data_version,
+        )
+        cached = self._sim_cache_get(sim_key)
+        if cached is not None:
+            return cached.model_copy(deep=True)
+
         with self._connect() as con:
             player = self.resolve_player(con, request.player_name)
             opp_team_id, opp_abbr = self.resolve_team(con, request.opponent_team)
@@ -873,7 +967,7 @@ class WhatIfSimulator:
         opp_def_ctx.opp_missing_def_stocks = round(opp_overrides["opp_missing_def_stocks"], 2)
         opp_def_ctx.opp_star_out = bool(opp_overrides["opp_star_out"] >= 1.0)
 
-        return SimulationResult(
+        result = SimulationResult(
             player_id=player.player_id,
             player_name=player.full_name,
             team_id=player.team_id,
@@ -896,6 +990,8 @@ class WhatIfSimulator:
             wowy_context=wowy_ctx,
             opponent_defense=opp_def_ctx,
         )
+        self._sim_cache_set(sim_key, result)
+        return result.model_copy(deep=True)
 
     def _fast_top_drivers(
         self,
@@ -1426,10 +1522,34 @@ class WhatIfSimulator:
         is_back_to_back: bool = False,
         is_home: bool = True,
         limit: int = 10,
+        *,
+        include_shap: bool = True,
+        include_base: bool = True,
+        game_date: str | None = None,
     ) -> dict[str, Any]:
-        """Ultra-fast vectorized batch boxscore simulation with in-memory feature caching."""
+        """Ultra-fast vectorized batch boxscore simulation with in-memory feature & result caching."""
         out_id_set = set(out_player_ids or [])
         opp_out_id_set = set(opponent_out_player_ids or [])
+        eff_date = (game_date or nba_today().isoformat())[:10]
+        team_sim_key = (
+            "team",
+            int(team_id),
+            int(opponent_team_id) if opponent_team_id is not None else None,
+            tuple(sorted(out_id_set)),
+            tuple(sorted(opp_out_id_set)),
+            bool(is_home),
+            bool(is_back_to_back),
+            int(limit),
+            bool(include_shap),
+            bool(include_base),
+            eff_date,
+            self.model_version,
+            self.data_version,
+        )
+        cached_team_sim = self._sim_cache_get(team_sim_key)
+        if cached_team_sim is not None:
+            return cached_team_sim
+
         star_usg = float(self.features_config.rotation.star_usg_threshold)
         star_min = float(self.features_config.rotation.star_min_threshold)
 
@@ -1632,10 +1752,14 @@ class WhatIfSimulator:
                 active_meta.append((pid, pname, pgroup, ewma_min, wowy_ctx, player_feats))
                 scenario_rows.append(scenario_row)
 
-            opp_dvp_by_pos = self._get_team_dvp_ranks_cached(con, opponent_team_id)
+            opp_dvp_by_pos = (
+                self._get_team_dvp_ranks_cached(con, opponent_team_id)
+                if (include_base or include_shap)
+                else {}
+            )
 
         # Vectorized batch inference (both Base and Scenario apply the same team minutes budget!)
-        if cached_team_base is None:
+        if include_base and cached_team_base is None:
             new_base_projs, _ = self._predict_batch(
                 all_base_rows,
                 with_pts_shap=False,
@@ -1644,24 +1768,29 @@ class WhatIfSimulator:
             cached_team_base = {
                 pid: proj for pid, proj in zip(all_base_pids, new_base_projs, strict=True)
             }
-            self._base_proj_cache[team_base_key] = cached_team_base
+            with self._cache_lock:
+                self._base_proj_cache[team_base_key] = cached_team_base
 
         scen_projs, scen_drivers = self._predict_batch(
             scenario_rows,
-            with_pts_shap=True,
+            with_pts_shap=include_shap,
             top_k=3,
             apply_team_minutes_budget=True,
         )
 
         active_entries: dict[int, dict[str, Any]] = {}
         for idx, (pid, pname, pgroup, ewma_min, wowy_ctx, pfeats) in enumerate(active_meta):
-            base_proj = cached_team_base[pid]
+            base_proj = cached_team_base[pid] if (include_base and cached_team_base is not None) else None
             scen_proj = scen_projs[idx]
-            deltas = StatProjection(
-                **{
-                    k: round(getattr(scen_proj, k) - getattr(base_proj, k), 2)
-                    for k in ALL_STAT_KEYS
-                }
+            deltas = (
+                StatProjection(
+                    **{
+                        k: round(getattr(scen_proj, k) - getattr(base_proj, k), 2)
+                        for k in ALL_STAT_KEYS
+                    }
+                )
+                if base_proj is not None
+                else None
             )
             usg_val = pfeats.get("usg_pct_avg_10")
             active_entries[pid] = {
@@ -1677,7 +1806,7 @@ class WhatIfSimulator:
                 "base": base_proj,
                 "scenario": scen_proj,
                 "deltas": deltas,
-                "top_drivers": scen_drivers[idx],
+                "top_drivers": scen_drivers[idx] if include_shap else [],
                 "wowy": wowy_ctx,
             }
 
@@ -1687,7 +1816,7 @@ class WhatIfSimulator:
             for pid, _, _, _ in roster_rows
         ]
 
-        return {
+        team_result = {
             "team_id": team_id,
             "team_abbreviation": team_abbr,
             "opponent_team_id": opponent_team_id,
@@ -1698,3 +1827,5 @@ class WhatIfSimulator:
             "opp_dvp_by_pos": opp_dvp_by_pos,
             "rows": result_rows,
         }
+        self._sim_cache_set(team_sim_key, team_result)
+        return team_result

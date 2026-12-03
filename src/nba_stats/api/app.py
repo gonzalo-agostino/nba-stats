@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -21,6 +22,7 @@ logger = logging.getLogger(__name__)
 from nba_stats.agent.chat import run_copilot_chat
 from nba_stats.agent.graph import build_prediction_graph, run_agent_query
 from nba_stats.agent.nodes import AgentNodes
+from nba_stats.api.cache_control import get_usage_telemetry
 from nba_stats.api.injuries import InjuryService, normalize_name
 from nba_stats.api.odds import (
     DEFAULT_MARKETS,
@@ -92,6 +94,46 @@ from nba_stats.simulator.schemas import ScenarioRequest, SimulationResult
 from nba_stats.simulator.what_if import EntityResolutionError, WhatIfSimulator
 
 
+def run_late_night_sync_and_publish(
+    *,
+    run_sync: Any,
+    odds_service: OddsService,
+    parlay_service: ParlayService,
+    hf_sync: HFStorageSync,
+    today: date,
+) -> dict[str, Any]:
+    """Publish completed writes even if a later grading step fails."""
+    sync_res = run_sync() or {}
+    games_ingested = int(sync_res.get("games_ingested", 0))
+    if games_ingested > 0:
+        hf_sync.mark_dirty("auto_scheduler_late_night_ingest", critical=False)
+    has_critical = False
+    publication_attempted = False
+    published = False
+    try:
+        grade_res = odds_service.grade_pending_picks(False, None, False, "scheduler")
+        if int(grade_res.get("graded", 0)) > 0:
+            hf_sync.mark_dirty("auto_scheduler_late_night_picks", critical=True)
+            has_critical = True
+        parlay_res = parlay_service.grade_pending_parlays(False, None, False, "scheduler")
+        if int(parlay_res.get("graded", 0)) > 0 or int(parlay_res.get("legs_graded", 0)) > 0:
+            hf_sync.mark_dirty("auto_scheduler_late_night_parlays", critical=True)
+            has_critical = True
+    finally:
+        if games_ingested > 0 or has_critical or (hf_sync.enabled and hf_sync.manager.has_pending_changes):
+            publication_attempted = hf_sync.enabled
+            durable = hf_sync.push_db(f"Late-night auto-sync & grade ({today})")
+            published = publication_attempted and durable
+    return {
+        "games_ingested": games_ingested,
+        "has_critical": has_critical,
+        "publication_attempted": publication_attempted,
+        "published": published,
+        "grade_res": grade_res,
+        "parlay_res": parlay_res,
+    }
+
+
 def create_app(
     settings: Settings | None = None,
     simulator: WhatIfSimulator | None = None,
@@ -112,29 +154,56 @@ def create_app(
         "simulator": simulator,
         "agent_graph": agent_graph,
         "agent_nodes": agent_nodes,
-        "slate_service": slate_service or SlateService(duckdb_path=cfg.duckdb_path),
-        "injury_service": injury_service or InjuryService(),
+        "slate_service": slate_service
+        or SlateService(
+            duckdb_path=cfg.duckdb_path,
+            ttl_seconds=cfg.slate_cache_ttl_today_seconds,
+            historical_ttl_seconds=cfg.slate_cache_ttl_historical_seconds,
+        ),
+        "injury_service": injury_service
+        or InjuryService(
+            ttl_seconds=cfg.injuries_cache_ttl_seconds,
+            error_backoff_seconds=cfg.injuries_error_backoff_seconds,
+        ),
         "odds_service": odds_service
-        or OddsService(duckdb_path=cfg.duckdb_path, api_key=cfg.the_odds_api_key),
+        or OddsService(
+            duckdb_path=cfg.duckdb_path,
+            api_key=cfg.the_odds_api_key,
+            min_remaining_credits=cfg.odds_budget_min_remaining,
+            budget_hard_stop=cfg.odds_budget_hard_stop_enabled,
+            lines_ttl_today_seconds=cfg.odds_lines_ttl_today_seconds,
+            lines_ttl_upcoming_seconds=cfg.odds_lines_ttl_upcoming_seconds,
+            game_odds_ttl_today_seconds=cfg.game_odds_ttl_today_seconds,
+            game_odds_ttl_upcoming_seconds=cfg.game_odds_ttl_upcoming_seconds,
+            board_cache_ttl_seconds=cfg.board_cache_ttl_seconds,
+        ),
         "parlay_service": ParlayService(duckdb_path=cfg.duckdb_path),
     }
 
+    _init_lock = threading.Lock()
+
     def _get_simulator() -> WhatIfSimulator:
         if state["simulator"] is None:
-            state["simulator"] = WhatIfSimulator(settings=cfg)
+            with _init_lock:
+                if state["simulator"] is None:
+                    state["simulator"] = WhatIfSimulator(settings=cfg)
         return state["simulator"]
 
     def _get_agent_nodes() -> AgentNodes:
         if state["agent_nodes"] is None:
-            state["agent_nodes"] = AgentNodes(simulator=_get_simulator(), settings=cfg)
+            with _init_lock:
+                if state["agent_nodes"] is None:
+                    state["agent_nodes"] = AgentNodes(simulator=_get_simulator(), settings=cfg)
         return state["agent_nodes"]
 
     def _get_graph() -> Any:
         if state["agent_graph"] is None:
-            state["agent_graph"] = build_prediction_graph(
-                simulator=_get_simulator(),
-                settings=cfg,
-            )
+            with _init_lock:
+                if state["agent_graph"] is None:
+                    state["agent_graph"] = build_prediction_graph(
+                        simulator=_get_simulator(),
+                        settings=cfg,
+                    )
         return state["agent_graph"]
 
     def _assert_db_available_for_read() -> None:
@@ -177,8 +246,14 @@ def create_app(
         if res.get("games_ingested", 0) > 0:
             if state["simulator"] is not None:
                 state["simulator"].clear_caches()
-            state["slate_service"]._cache.clear()
-            state["odds_service"]._board_cache.clear()
+            if hasattr(state["slate_service"], "clear_cache"):
+                state["slate_service"].clear_cache()
+            else:
+                state["slate_service"]._cache.clear()
+            if hasattr(state["odds_service"], "clear_board_cache"):
+                state["odds_service"].clear_board_cache()
+            else:
+                state["odds_service"]._board_cache.clear()
         return {
             "season": ing_cfg.active_season,
             "games_ingested": int(res.get("games_ingested", 0)),
@@ -230,83 +305,86 @@ def create_app(
 
                 # 1. Morning auto-sync & auto-grade (after 06:00 ET, once per day)
                 if now_et.hour >= 6 and last_morning_sync_day != today:
-                    latest = _get_latest_game_date()
-                    yesterday_iso = (today - timedelta(days=1)).isoformat()
-                    if latest is None or latest < yesterday_iso:
-                        logger.info("Auto-scheduler: running morning incremental sync & pick grading...")
-                        await asyncio.to_thread(_run_incremental_sync)
-                    grade_res = await asyncio.to_thread(
-                        state["odds_service"].grade_pending_picks,
-                        False,
-                        None,
-                        False,
-                        "scheduler",
-                    )
-                    await asyncio.to_thread(
-                        state["parlay_service"].grade_pending_parlays,
-                        False,
-                        None,
-                        False,
-                        "scheduler",
-                    )
-                    if grade_res.get("graded", 0) > 0:
-                        logger.info("Auto-scheduler: graded %d pending picks.", grade_res["graded"])
-                    hf_sync.mark_dirty("auto_scheduler_morning", critical=True)
-                    await asyncio.to_thread(hf_sync.push_db, f"Auto-sync & grade ({today})")
+                    def _run_morning_job() -> None:
+                        with in_flight.acquire("sync", "Sync in progress"):
+                            latest = _get_latest_game_date()
+                            yesterday_iso = (today - timedelta(days=1)).isoformat()
+                            ingested = 0
+                            if latest is None or latest < yesterday_iso:
+                                logger.info("Auto-scheduler: running morning incremental sync & pick grading...")
+                                sres = _run_incremental_sync()
+                                ingested = int(sres.get("games_ingested", 0))
+                            grade_res = state["odds_service"].grade_pending_picks(
+                                False,
+                                None,
+                                False,
+                                "scheduler",
+                            )
+                            parlay_res = state["parlay_service"].grade_pending_parlays(
+                                False,
+                                None,
+                                False,
+                                "scheduler",
+                            )
+                            has_critical = (
+                                grade_res.get("graded", 0) > 0
+                                or parlay_res.get("graded", 0) > 0
+                                or parlay_res.get("legs_graded", 0) > 0
+                            )
+                            if grade_res.get("graded", 0) > 0:
+                                logger.info("Auto-scheduler: graded %d pending picks.", grade_res["graded"])
+                            if has_critical or ingested > 0:
+                                hf_sync.mark_dirty("auto_scheduler_morning", critical=has_critical)
+                                hf_sync.push_db(f"Auto-sync & grade ({today})")
+
+                    await asyncio.to_thread(_run_morning_job)
                     last_morning_sync_day = today
 
                 # 2. Pre-game auto-snapshot (between 15:00 and 20:00 ET, once per day, 0 duplicate credits)
                 if 15 <= now_et.hour <= 20 and last_snapshot_day != today and cfg.the_odds_api_key:
-                    slate = await asyncio.to_thread(
-                        state["slate_service"].get_today_slate,
-                        today.isoformat(),
-                    )
-                    if slate.get("games"):
-                        logger.info("Auto-scheduler: capturing daily prop lines & tracking picks for %s...", today)
-                        snap = await asyncio.to_thread(
-                            state["odds_service"].snapshot_and_track_picks,
-                            _get_simulator(),
-                            state["slate_service"],
-                            state["injury_service"],
-                            today.isoformat(),
-                            DEFAULT_MARKETS,
-                            False,
-                        )
-                        logger.info(
-                            "Auto-scheduler: %d picks registered (from_cache=%s).",
-                            snap.get("picks_registered", 0),
-                            snap.get("lines_from_cache", False),
-                        )
-                        hf_sync.mark_dirty("auto_scheduler_snapshot", critical=True)
-                        await asyncio.to_thread(hf_sync.push_db, f"Auto-snapshot ({today})")
+                    def _run_snapshot_job() -> None:
+                        with in_flight.acquire("snapshot", "Snapshot in progress"):
+                            slate = state["slate_service"].get_today_slate(today.isoformat())
+                            if slate.get("games"):
+                                logger.info("Auto-scheduler: capturing daily prop lines & tracking picks for %s...", today)
+                                snap = state["odds_service"].snapshot_and_track_picks(
+                                    _get_simulator(),
+                                    state["slate_service"],
+                                    state["injury_service"],
+                                    today.isoformat(),
+                                    DEFAULT_MARKETS,
+                                    False,
+                                )
+                                logger.info(
+                                    "Auto-scheduler: %d picks registered (from_cache=%s).",
+                                    snap.get("picks_registered", 0),
+                                    snap.get("lines_from_cache", False),
+                                )
+                                if int(snap.get("picks_registered", 0)) > 0:
+                                    hf_sync.mark_dirty("auto_scheduler_snapshot", critical=True)
+                                    hf_sync.push_db(f"Auto-snapshot ({today})")
+
+                    await asyncio.to_thread(_run_snapshot_job)
                     last_snapshot_day = today
 
                 # 3. Late-night auto-sync & grade (after 23:00 ET) for finished early games
-                if now_et.hour >= 23 and last_night_sync_day != today and _has_ungraded_recent_picks():
-                    logger.info("Auto-scheduler: running late-night sync & grading for finished games...")
-                    await asyncio.to_thread(_run_incremental_sync)
-                    grade_res = await asyncio.to_thread(
-                        state["odds_service"].grade_pending_picks,
-                        False,
-                        None,
-                        False,
-                        "scheduler",
-                    )
-                    parlay_res = await asyncio.to_thread(
-                        state["parlay_service"].grade_pending_parlays,
-                        False,
-                        None,
-                        False,
-                        "scheduler",
-                    )
-                    if (
-                        grade_res.get("graded", 0) > 0
-                        or parlay_res.get("graded", 0) > 0
-                        or parlay_res.get("legs_graded", 0) > 0
-                    ):
-                        hf_sync.mark_dirty("auto_scheduler_late_night", critical=True)
-                        await asyncio.to_thread(hf_sync.push_db, f"Late-night auto-grade ({today})")
-                    last_night_sync_day = today
+                if now_et.hour >= 23 and last_night_sync_day != today and (
+                    _has_ungraded_recent_picks() or (hf_sync.enabled and hf_sync.manager.has_pending_changes)
+                ):
+                    def _run_late_job(job_date: date) -> dict[str, Any]:
+                        with in_flight.acquire("sync", "Sync in progress"):
+                            logger.info("Auto-scheduler: running late-night sync & grading for finished games...")
+                            return run_late_night_sync_and_publish(
+                                run_sync=_run_incremental_sync,
+                                odds_service=state["odds_service"],
+                                parlay_service=state["parlay_service"],
+                                hf_sync=hf_sync,
+                                today=job_date,
+                            )
+
+                    late_result = await asyncio.to_thread(_run_late_job, today)
+                    if not hf_sync.enabled or not late_result["publication_attempted"] or late_result["published"]:
+                        last_night_sync_day = today
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Auto-scheduler tick error: %s", exc)
 
@@ -535,6 +613,38 @@ def create_app(
         """Return sanitized persistence, recovery, and remote sync diagnostics (private)."""
         return hf_sync.get_status()
 
+    @app.get(
+        "/api/v1/usage/status",
+        dependencies=[require_user_auth],
+    )
+    def usage_status() -> dict[str, Any]:
+        """Return authenticated operational telemetry: Odds API budget, caches, providers, LLM, and storage."""
+        odds_svc: OddsService = state["odds_service"]
+        slate_svc: SlateService = state["slate_service"]
+        inj_svc: InjuryService = state["injury_service"]
+        sim_obj = state["simulator"]
+        telemetry_snap = get_usage_telemetry().snapshot()
+        storage_snap = hf_sync.get_status()
+        return {
+            **telemetry_snap,
+            "odds_budget": odds_svc.budget.snapshot() if hasattr(odds_svc, "budget") else None,
+            "caches": {
+                "slate": slate_svc.cache_info() if hasattr(slate_svc, "cache_info") else {},
+                "injuries": inj_svc.cache_info() if hasattr(inj_svc, "cache_info") else {},
+                "odds_board": odds_svc.cache_info() if hasattr(odds_svc, "cache_info") else {},
+                "simulator": sim_obj.cache_info() if (sim_obj is not None and hasattr(sim_obj, "cache_info")) else None,
+            },
+            "storage_persistence": {
+                "scope": "persistent_and_remote",
+                "state": storage_snap.get("state"),
+                "remote_enabled": storage_snap.get("remote_enabled"),
+                "last_synced_at": storage_snap.get("last_synced_at"),
+                "dirty_generation": storage_snap.get("dirty_generation"),
+                "synced_generation": storage_snap.get("synced_generation"),
+                "has_pending_changes": storage_snap.get("has_pending_changes"),
+            },
+        }
+
     @app.post(
         "/api/v1/storage/sync",
         dependencies=[limit_sync_admin],
@@ -619,7 +729,17 @@ def create_app(
                     detail="Error interno al sincronizar datos de la NBA.",
                 ) from exc
 
-            state["injury_service"].get_injuries(force_refresh=True)
+            prev_inj_fp = (
+                state["injury_service"].cache_info().get("fingerprint")
+                if hasattr(state["injury_service"], "cache_info")
+                else None
+            )
+            new_inj = state["injury_service"].get_injuries(force_refresh=True)
+            if new_inj.get("fingerprint") != prev_inj_fp:
+                if hasattr(state["odds_service"], "clear_board_cache"):
+                    state["odds_service"].clear_board_cache()
+                else:
+                    state["odds_service"]._board_cache.clear()
             grade_summary = state["odds_service"].grade_pending_picks(
                 actor_role=principal.role,
             )
@@ -680,6 +800,8 @@ def create_app(
         _assert_storage_writable()
         svc: OddsService = state["odds_service"]
         markets = FULL_MARKETS if mode.lower() == "full" else SAVER_MARKETS
+        # This process-local lock covers the entire capture and publication.
+        # The internal scheduler uses the same key. Other revisions do not share it.
         with in_flight.acquire("snapshot", "Ya hay una captura de líneas en curso. Esperá a que finalice."):
             try:
                 result = svc.snapshot_and_track_picks(
@@ -1109,6 +1231,7 @@ def create_app(
         refresh: bool = Query(default=False),
     ) -> TodaySlateResponse:
         if refresh:
+            auth_manager.require_user_or_cron(request)
             rate_limiter.check("refresh_feed", get_client_ip(request), max_requests=10, window_seconds=60)
         svc: SlateService = state["slate_service"]
         payload = svc.get_today_slate(game_date=game_date, force_refresh=refresh)
@@ -1323,6 +1446,7 @@ def create_app(
         refresh: bool = Query(default=False),
     ) -> dict[str, Any]:
         if refresh:
+            auth_manager.require_user_or_cron(request)
             rate_limiter.check("refresh_feed", get_client_ip(request), max_requests=10, window_seconds=60)
         svc: InjuryService = state["injury_service"]
         data = svc.get_injuries(force_refresh=refresh)
@@ -1332,6 +1456,9 @@ def create_app(
             "total_out": data["total_out"],
             "total_dtd": data["total_dtd"],
             "fallback": data["fallback"],
+            "stale": data.get("stale", False),
+            "freshness": data.get("freshness", "fresh" if not data.get("fallback") else "unavailable"),
+            "age_seconds": data.get("age_seconds"),
         }
 
     @app.post(
