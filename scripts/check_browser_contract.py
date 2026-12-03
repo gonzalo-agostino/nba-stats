@@ -6,11 +6,13 @@ import subprocess
 import sys
 import tarfile
 import time
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo
 
 ROOT = Path(__file__).resolve().parents[1]
 SCRIPT = Path(__file__).resolve()
@@ -49,6 +51,16 @@ def run_api(source: Path, port: int) -> None:
     from nba_stats.api.schemas import ParlayBuildRequest
     from nba_stats.config import Settings
 
+    tipoff = datetime.now(UTC) + timedelta(hours=2)
+    fixture_date = tipoff.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    slate = MagicMock()
+    slate.get_today_slate.return_value = {
+        "source": "nba_cdn_live", "stale": False, "fallback": False,
+        "freshness": "fresh", "age_seconds": 0,
+        "games": [{"game_id": f"fixture_{pid}", "game_state": "pre",
+                   "game_status": "Scheduled", "commence_time_utc": tipoff.isoformat(),
+                   "schedule_source": "nba_cdn_live"} for pid in (1, 2)],
+    }
     items = [
         {
             "id": f"fixture_{player_id}_pts",
@@ -73,7 +85,7 @@ def run_api(source: Path, port: int) -> None:
     recommendations = build_parlay_recommendations(items, ParlayBuildRequest(target_odds=3.5))
     assert recommendations["parlays"], "The synthetic board must yield a parlay"
     odds = MagicMock()
-    odds.build_prop_board.return_value = {"game_date": "2026-01-01", "items": items}
+    odds.build_prop_board.return_value = {"game_date": fixture_date, "items": items}
     api.run_copilot_chat = MagicMock(return_value={
         "reply": "Respuesta sintética",
         "tools_used": [],
@@ -91,16 +103,26 @@ def run_api(source: Path, port: int) -> None:
         ),
         simulator=MagicMock(),
         odds_service=odds,
+        slate_service=slate,
     )
     uvicorn.run(app, host="127.0.0.1", port=port, lifespan="off")
 
 
 class MatrixHandler(SimpleHTTPRequestHandler):
+    def do_POST(self):
+        if self.path != "/__test_update":
+            self.send_error(404)
+            return
+        with (Path(self.directory) / "sw.js").open("a") as worker:
+            worker.write("\n// Synthetic update for browser regression\n")
+        self.send_response(204)
+        self.end_headers()
+
     def end_headers(self):
         self.send_header("Cache-Control", "no-store")
         self.send_header(
             "Content-Security-Policy",
-            "default-src 'self'; connect-src http://127.0.0.1:4192 http://127.0.0.1:4193",
+            "default-src 'self'; connect-src 'self' http://127.0.0.1:4192 http://127.0.0.1:4193",
         )
         super().end_headers()
 
@@ -125,6 +147,13 @@ def serve_matrix() -> None:
             cwd=ROOT,
             check=True,
         )
+        # Serve a production SW and actual UI components with synthetic API responses.
+        matrix_index = (web / "index.html").read_bytes()
+        import shutil
+        shutil.copytree(ROOT / "frontend/dist", web, dirs_exist_ok=True)
+        (web / "matrix.html").write_bytes(matrix_index)
+        subprocess.run(["node", str(SCRIPT.with_name("browser_ui_harness.mjs")), str(web)], cwd=ROOT, check=True)
+        (web / "index.html").write_text('<!doctype html><html><body><div id="root"></div><script src="/harness.js"></script></body></html>')
         # Whitelist OS settings needed by the interpreter. In particular, omit app settings,
         # credentials and PYTHONPATH inherited from the developer's shell.
         env = {

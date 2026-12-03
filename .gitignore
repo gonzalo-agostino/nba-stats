@@ -33,3 +33,9 @@ frontend/tsconfig.tsbuildinfo
 # Agent & local workspace artifacts
 .agents/
 skills-lock.json
+
+# Reproducible quality gate outputs
+/reports/
+/.coverage*
+/*-audit.json
+/*.log

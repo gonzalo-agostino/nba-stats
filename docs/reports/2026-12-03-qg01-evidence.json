@@ -1,0 +1,366 @@
+{
+  "base": "0c7525cb1019c9d5f15923d87343ac67394fa461",
+  "date": "2026-12-03",
+  "audit_before": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {
+      "cross-spawn": {
+        "name": "cross-spawn",
+        "severity": "critical",
+        "isDirect": false,
+        "via": [
+          {
+            "source": 1250823,
+            "name": "cross-spawn",
+            "dependency": "cross-spawn",
+            "title": "cross-spawn: Command injection on Windows when spawning batch files",
+            "url": "https://github.com/advisories/GHSA-ghv9-86vm-4v8m",
+            "severity": "critical",
+            "cwe": [
+              "CWE-78"
+            ],
+            "cvss": {
+              "score": 0,
+              "vectorString": null
+            },
+            "range": ">=7.0.0 <7.1.0"
+          }
+        ],
+        "effects": [],
+        "range": "7.0.0 - 7.0.6",
+        "nodes": [
+          "node_modules/cross-spawn"
+        ],
+        "fixAvailable": true
+      },
+      "glob": {
+        "name": "glob",
+        "severity": "moderate",
+        "isDirect": false,
+        "via": [
+          {
+            "source": 1250742,
+            "name": "glob",
+            "dependency": "glob",
+            "title": "Glob: AbortSignal cancellation bypass allows post-timeout filesystem traversal",
+            "url": "https://github.com/advisories/GHSA-3g3m-2fjr-6pw4",
+            "severity": "moderate",
+            "cwe": [
+              "CWE-400"
+            ],
+            "cvss": {
+              "score": 0,
+              "vectorString": null
+            },
+            "range": ">=9.0.0 <13.0.7"
+          },
+          "minimatch"
+        ],
+        "effects": [
+          "workbox-build"
+        ],
+        "range": "9.0.0 - 13.0.7",
+        "nodes": [
+          "node_modules/glob"
+        ],
+        "fixAvailable": {
+          "name": "vite-plugin-pwa",
+          "version": "1.1.0",
+          "isSemVerMajor": true
+        }
+      },
+      "minimatch": {
+        "name": "minimatch",
+        "severity": "moderate",
+        "isDirect": false,
+        "via": [
+          {
+            "source": 1244623,
+            "name": "minimatch",
+            "dependency": "minimatch",
+            "title": "minimatch has potential denial of service via globparts amplification",
+            "url": "https://github.com/advisories/GHSA-g3hv-75wg-m249",
+            "severity": "moderate",
+            "cwe": [
+              "CWE-405"
+            ],
+            "cvss": {
+              "score": 0,
+              "vectorString": null
+            },
+            "range": ">=7.0.0 <11.0.1"
+          },
+          {
+            "source": 1251034,
+            "name": "minimatch",
+            "dependency": "minimatch",
+            "title": "minimatch: minimatch.escape() output matches more or less than the literal input",
+            "url": "https://github.com/advisories/GHSA-c859-jr93-m5j4",
+            "severity": "moderate",
+            "cwe": [
+              "CWE-116"
+            ],
+            "cvss": {
+              "score": 5.4,
+              "vectorString": "CVSS:3.1/AV:N/AC:L/PR:L/UI:N/S:U/C:L/I:L/A:N"
+            },
+            "range": ">=7.4.0 <=11.0.7"
+          }
+        ],
+        "effects": [
+          "glob"
+        ],
+        "range": "7.0.0 - 11.0.7",
+        "nodes": [
+          "node_modules/minimatch"
+        ],
+        "fixAvailable": {
+          "name": "vite-plugin-pwa",
+          "version": "1.1.0",
+          "isSemVerMajor": true
+        }
+      },
+      "vite-plugin-pwa": {
+        "name": "vite-plugin-pwa",
+        "severity": "moderate",
+        "isDirect": true,
+        "via": [
+          "workbox-build"
+        ],
+        "effects": [],
+        "range": ">=1.2.0",
+        "nodes": [
+          "node_modules/vite-plugin-pwa"
+        ],
+        "fixAvailable": {
+          "name": "vite-plugin-pwa",
+          "version": "1.1.0",
+          "isSemVerMajor": true
+        }
+      },
+      "workbox-build": {
+        "name": "workbox-build",
+        "severity": "moderate",
+        "isDirect": false,
+        "via": [
+          "glob"
+        ],
+        "effects": [
+          "vite-plugin-pwa"
+        ],
+        "range": ">=7.4.0",
+        "nodes": [
+          "node_modules/workbox-build"
+        ],
+        "fixAvailable": {
+          "name": "vite-plugin-pwa",
+          "version": "1.1.0",
+          "isSemVerMajor": true
+        }
+      }
+    },
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 4,
+        "high": 0,
+        "critical": 1,
+        "total": 5
+      },
+      "dependencies": {
+        "prod": 7,
+        "dev": 436,
+        "optional": 82,
+        "peer": 0,
+        "peerOptional": 0,
+        "total": 442
+      }
+    }
+  },
+  "audit_after": {
+    "auditReportVersion": 2,
+    "vulnerabilities": {},
+    "metadata": {
+      "vulnerabilities": {
+        "info": 0,
+        "low": 0,
+        "moderate": 0,
+        "high": 0,
+        "critical": 0,
+        "total": 0
+      },
+      "dependencies": {
+        "prod": 6,
+        "dev": 426,
+        "optional": 82,
+        "peer": 9,
+        "peerOptional": 0,
+        "total": 432
+      }
+    }
+  },
+  "lock_version_changes": [
+    {
+      "package": "node_modules/@isaacs/cliui",
+      "before": "9.0.0",
+      "after": null
+    },
+    {
+      "package": "node_modules/@isaacs/nonrecursive-glob-match",
+      "before": null,
+      "after": "1.1.0"
+    },
+    {
+      "package": "node_modules/brace-expansion",
+      "before": "5.1.0",
+      "after": "5.1.2"
+    },
+    {
+      "package": "node_modules/cross-spawn",
+      "before": "7.0.6",
+      "after": null
+    },
+    {
+      "package": "node_modules/foreground-child",
+      "before": "3.3.1",
+      "after": null
+    },
+    {
+      "package": "node_modules/glob",
+      "before": "11.1.0",
+      "after": "14.0.6"
+    },
+    {
+      "package": "node_modules/isexe",
+      "before": "2.0.0",
+      "after": null
+    },
+    {
+      "package": "node_modules/jackspeak",
+      "before": "4.2.3",
+      "after": null
+    },
+    {
+      "package": "node_modules/minimatch",
+      "before": "10.2.6",
+      "after": "11.0.10"
+    },
+    {
+      "package": "node_modules/package-json-from-dist",
+      "before": "1.0.1",
+      "after": null
+    },
+    {
+      "package": "node_modules/path-key",
+      "before": "3.1.1",
+      "after": null
+    },
+    {
+      "package": "node_modules/path-scurry",
+      "before": "2.0.2",
+      "after": "3.0.3"
+    },
+    {
+      "package": "node_modules/path-scurry/node_modules/lru-cache",
+      "before": "11.5.3",
+      "after": "11.5.4"
+    },
+    {
+      "package": "node_modules/shebang-command",
+      "before": "2.0.0",
+      "after": null
+    },
+    {
+      "package": "node_modules/shebang-regex",
+      "before": "3.0.0",
+      "after": null
+    },
+    {
+      "package": "node_modules/signal-exit",
+      "before": "4.1.0",
+      "after": null
+    },
+    {
+      "package": "node_modules/which",
+      "before": "2.0.2",
+      "after": null
+    }
+  ],
+  "precache": {
+    "entries": [
+      [
+        "apple-touch-icon.png",
+        "\"b9a240e1c8bf47294a1d0d357ffc5481\""
+      ],
+      [
+        "apple-touch-icon.png",
+        "\"b9a240e1c8bf47294a1d0d357ffc5481\""
+      ],
+      [
+        "assets/index-CWL9FsKp.css",
+        "null"
+      ],
+      [
+        "assets/index-ny76fxAt.js",
+        "null"
+      ],
+      [
+        "favicon.svg",
+        "\"9d31b3ff8bbbcce91f17fda0d74eb270\""
+      ],
+      [
+        "favicon.svg",
+        "\"9d31b3ff8bbbcce91f17fda0d74eb270\""
+      ],
+      [
+        "index.html",
+        "\"860d943bda619f6569fe88b9b4f0d5e1\""
+      ],
+      [
+        "manifest.webmanifest",
+        "\"0f55e2c74a02b17580f0786194c0836d\""
+      ],
+      [
+        "pwa-192x192.png",
+        "\"4d1cf96ee97facc8ae8eb44ca8d42773\""
+      ],
+      [
+        "pwa-192x192.png",
+        "\"4d1cf96ee97facc8ae8eb44ca8d42773\""
+      ],
+      [
+        "pwa-512x512.png",
+        "\"26464d4fee6c8d74a7d5c6e32a436584\""
+      ],
+      [
+        "pwa-512x512.png",
+        "\"26464d4fee6c8d74a7d5c6e32a436584\""
+      ]
+    ],
+    "before_equals_after": true
+  },
+  "chromium": {
+    "eligibility_422": "passed",
+    "retry_idempotency": "passed",
+    "service_worker_control": "passed",
+    "pwa_update_reload": "passed",
+    "page_errors": []
+  },
+  "coverage": {
+    "covered_lines": 7713,
+    "num_statements": 9517,
+    "percent_covered": 78.03515023892443,
+    "percent_covered_display": "78",
+    "missing_lines": 1804,
+    "excluded_lines": 28,
+    "percent_statements_covered": 81.0444467794473,
+    "percent_statements_covered_display": "81",
+    "num_branches": 2830,
+    "num_partial_branches": 564,
+    "covered_branches": 1922,
+    "missing_branches": 908,
+    "percent_branches_covered": 67.91519434628975,
+    "percent_branches_covered_display": "68"
+  }
+}
