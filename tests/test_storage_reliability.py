@@ -17,17 +17,20 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import duckdb
 from fastapi.testclient import TestClient
 
 from nba_stats.api.app import create_app
-from nba_stats.api.paper_trading import record_grading_audit
+from nba_stats.api.odds import OddsService
+from nba_stats.api.paper_trading import nba_today, record_grading_audit
 from nba_stats.api.parlay import ParlayService
 from nba_stats.api.schemas import SaveParlayRequest
 from nba_stats.api.security import create_access_token
 from nba_stats.config import Settings
 from nba_stats.data.hf_sync import HFStorageSync
+from nba_stats.data.odds_history import latest_observation
 from nba_stats.data.schema import init_schema
 from nba_stats.data.storage import (
     MANIFEST_FORMAT_VERSION,
@@ -47,6 +50,102 @@ from nba_stats.data.storage import (
 
 TEST_AUTH_SECRET = "test-storage-reliability-secret-key-at-least-32-chars!"
 TEST_CRON_TOKEN = "test-cron-token-at-least-24-characters!"
+
+
+def test_odds_history_only_survives_failed_publication_and_restart(tmp_path: Path) -> None:
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    today = nba_today()
+    with duckdb.connect(str(seed)) as con:
+        con.execute("""
+            INSERT INTO prop_lines VALUES
+            (?, 'test-event', 'Home', 'Away', 'fanduel', 'Test Player',
+             'test player', 'pts', 20.5, 1.87, 1.96, current_timestamp)
+        """, [today])
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed)
+    cfg = _make_settings(
+        tmp_path / "writer", hf_dataset_repo="test/odds-history",
+        storage_sync_max_retries=0, storage_require_remote_durability=True,
+    )
+    slate = MagicMock()
+    slate.get_today_slate.return_value = {"game_date": today.isoformat(), "games": []}
+    injuries = MagicMock()
+    injuries.get_injuries.return_value = {"by_name": {}}
+    odds = OddsService(cfg.duckdb_path, api_key="test-key")
+    app = create_app(
+        settings=cfg, storage_backend=remote, simulator=MagicMock(),
+        slate_service=slate, injury_service=injuries, odds_service=odds,
+    )
+    manager = app.state.hf_sync.manager
+    assert manager.initialize_on_startup().ok
+    expected_cache = odds.get_lines_for_date(today)
+    remote.fail_commit_queue = [StorageTransientError("publication offline")]
+    events = [{"id": "test-event", "commence_time": f"{today}T23:00:00Z"}]
+    payload = {"bookmakers": [{"key": "fanduel", "markets": [{
+        "key": "player_points",
+        "outcomes": [{"description": "Test Player", "player_id": "test-player",
+                      "name": "Over", "point": 21.5, "price": 1.91}],
+    }]}]}
+    with (
+        patch.object(odds, "_fetch_events", return_value=events),
+        patch.object(odds, "_fetch_event_props", return_value=payload) as fetch,
+        patch.object(odds, "fetch_and_cache_game_odds", return_value=0),
+    ):
+        client = TestClient(app)
+        path = "/api/v1/props/snapshot?force_refresh=true"
+        headers = {"X-Cron-Token": TEST_CRON_TOKEN}
+        query = {
+            "event_id": "test-event", "bookmaker": "fanduel", "market": "player_points", "side": "OVER",
+            "provider_player_id": "test-player", "cutoff": datetime.now(UTC),
+        }
+        with patch("nba_stats.api.odds.publish_availability", side_effect=RuntimeError("interrupted after commit")):
+            assert client.post(path, headers=headers).status_code == 500
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            orphan = con.execute("SELECT capture_id FROM odds_observations").fetchone()[0]
+            assert con.execute("SELECT count(*) FROM odds_capture_availability").fetchone() == (0,)
+            assert latest_observation(con, **(query | {"cutoff": datetime.now(UTC)})) is None
+        assert manager.has_pending_changes
+
+        failed = client.post(path, headers=headers)
+        assert failed.status_code == 503
+        assert fetch.call_count == 2
+        assert odds.get_lines_for_date(today) == expected_cache
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            assert con.execute("SELECT count(*) FROM tracked_picks WHERE game_date = ?", [today]).fetchone() == (0,)
+            captured = con.execute("""
+                SELECT * FROM odds_observations JOIN odds_capture_availability USING (capture_id)
+            """).fetchall()
+            raw = con.execute("SELECT capture_id FROM odds_observations ORDER BY capture_id").fetchall()
+        assert len(raw) == 2
+        assert len(captured) == 1
+        assert captured[0][0] != orphan
+        assert manager.has_pending_changes
+        assert remote.fetch_manifest().record_counts["odds_observations"] == 0
+        # Keep the local file and simulate process termination before shutdown's best-effort flush.
+        restarted = StorageManager(cfg, backend=remote, sleep_fn=lambda _: None)
+        assert restarted.initialize_on_startup().ok
+        assert restarted.has_pending_changes
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            assert con.execute("""
+                SELECT * FROM odds_observations JOIN odds_capture_availability USING (capture_id)
+            """).fetchall() == captured
+        remote.drop_response_after_commit = True
+        assert restarted.sync_to_remote("Retry captured odds").durable
+        assert fetch.call_count == 2
+        assert remote.fetch_manifest().record_counts["odds_observations"] == 2
+        assert remote.fetch_manifest().record_counts["odds_capture_availability"] == 1
+
+    restored = StorageManager(cfg, backend=remote)
+    assert restored.initialize_on_startup().ok
+    assert not restored.has_pending_changes
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        assert con.execute("""
+            SELECT * FROM odds_observations JOIN odds_capture_availability USING (capture_id)
+        """).fetchall() == captured
+        assert con.execute("SELECT capture_id FROM odds_observations ORDER BY capture_id").fetchall() == raw
+        assert latest_observation(con, **query) is None
+        assert latest_observation(con, **(query | {"cutoff": datetime.now(UTC)}))["capture_id"] == captured[0][0]
 
 
 # ---------------------------------------------------------------------------

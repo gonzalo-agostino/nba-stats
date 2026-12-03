@@ -15,6 +15,8 @@ from datetime import UTC, datetime
 
 import duckdb
 
+from nba_stats.data.odds_history import create_odds_history
+
 logger = logging.getLogger(__name__)
 
 
@@ -117,6 +119,11 @@ MIGRATIONS: tuple[tuple[str, str, Callable[[duckdb.DuckDBPyConnection], None]], 
         "002_storage_reliability_metadata",
         "Create idempotency_keys table for safe retries of critical writes (Fase 0.4).",
         _migration_002_storage_reliability_metadata,
+    ),
+    (
+        "003_odds_observations",
+        "Create append-only player prop odds history.",
+        create_odds_history,
     ),
 )
 
