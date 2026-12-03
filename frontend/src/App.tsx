@@ -477,8 +477,10 @@ export function App() {
         out_players: ownOuts,
         opponent_out_players: oppOuts,
         is_back_to_back: teamData.is_back_to_back,
-        rest_days: teamData.is_back_to_back ? 0 : 1,
+        rest_days: teamData.is_back_to_back ? 0 : null,
         is_home: teamData.is_home,
+        game_date: gameData.game_date ?? (slateDate || null),
+        use_team_context: true,
       });
       setAiByPlayer((prev) => ({ ...prev, [row.player_id]: resp }));
     } catch (err) {

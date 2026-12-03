@@ -185,7 +185,9 @@ DDL_STATEMENTS: tuple[str, ...] = (
         actual_value DOUBLE,
         profit_units DOUBLE,
         created_at TIMESTAMP NOT NULL,
-        graded_at TIMESTAMP
+        graded_at TIMESTAMP,
+        grading_method VARCHAR,
+        odds_source VARCHAR DEFAULT 'UNKNOWN'
     )
     """,
     """
@@ -223,10 +225,33 @@ DDL_STATEMENTS: tuple[str, ...] = (
         graded_at TIMESTAMP
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS grading_audit_log (
+        audit_id VARCHAR PRIMARY KEY,
+        entity_type VARCHAR NOT NULL,
+        entity_id VARCHAR NOT NULL,
+        sub_entity_id VARCHAR,
+        action VARCHAR NOT NULL,
+        actor_role VARCHAR NOT NULL,
+        prev_status VARCHAR,
+        new_status VARCHAR,
+        prev_actual_value DOUBLE,
+        new_actual_value DOUBLE,
+        prev_profit_units DOUBLE,
+        new_profit_units DOUBLE,
+        prev_grading_method VARCHAR,
+        new_grading_method VARCHAR,
+        note VARCHAR,
+        created_at TIMESTAMP NOT NULL
+    )
+    """,
 )
 
 
 def init_schema(con: duckdb.DuckDBPyConnection) -> None:
-    """Create all warehouse tables if they do not exist."""
+    """Create all warehouse tables if they do not exist and apply pending migrations."""
+    from nba_stats.data.migrations import run_migrations
+
     for ddl in DDL_STATEMENTS:
         con.execute(ddl)
+    run_migrations(con)

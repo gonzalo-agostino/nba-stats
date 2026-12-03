@@ -211,8 +211,14 @@ export function ParlayBuilderModal({
     setError(null);
     setSavedBanner(null);
     try {
+      const fallbackNbaDate = new Intl.DateTimeFormat("en-CA", {
+        timeZone: "America/New_York",
+        year: "numeric",
+        month: "2-digit",
+        day: "2-digit",
+      }).format(new Date());
       await saveTrackedParlay({
-        game_date: result?.game_date || gameDate || new Date().toISOString().slice(0, 10),
+        game_date: result?.game_date || gameDate || fallbackNbaDate,
         label: `${activeParlay.strategy} (${activeParlay.num_legs} patas)`,
         target_odds: activeParlay.target_odds,
         combined_odds: activeParlay.combined_odds,

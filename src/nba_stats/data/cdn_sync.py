@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import UTC, date, datetime
+from datetime import date
 from pathlib import Path
 from typing import Any
 
@@ -13,6 +14,7 @@ import duckdb
 from nba_api.live.nba.endpoints import boxscore as live_boxscore
 from nba_api.live.nba.endpoints import scoreboard as live_scoreboard
 
+from nba_stats.api.paper_trading import event_nba_date, nba_today
 from nba_stats.data.schema import init_schema
 
 logger = logging.getLogger(__name__)
@@ -103,13 +105,35 @@ def sync_finished_games_from_cdn(
             """
         ).fetchall()
         has_synthetic_pending_on_missing_date = False
-        today_utc = datetime.now(UTC).date()
+        today_nba = nba_today()
         for gid_raw, gdate_val in pending_rows:
             g = str(gid_raw or "").strip()
             if g and g.isdigit():
                 candidate_ids.add(g)
-            elif gdate_val is not None and gdate_val <= today_utc:
+            elif gdate_val is not None and gdate_val <= today_nba:
                 has_synthetic_pending_on_missing_date = True
+
+        # Also include numeric game_ids from parlays that still have PENDING legs
+        parlay_rows = con.execute(
+            """
+            SELECT legs_json, game_date
+            FROM tracked_parlays
+            WHERE status = 'PENDING' OR (legs_won + legs_lost + legs_void) < legs_total
+            """
+        ).fetchall()
+        for legs_raw, p_gdate in parlay_rows:
+            try:
+                legs = json.loads(legs_raw)
+            except (TypeError, ValueError):
+                continue
+            for lg in legs:
+                if lg.get("status") not in (None, "PENDING"):
+                    continue
+                g = str(lg.get("game_id") or "").strip()
+                if g and g.isdigit():
+                    candidate_ids.add(g)
+                elif p_gdate is not None and p_gdate <= today_nba:
+                    has_synthetic_pending_on_missing_date = True
 
         # 2. Include finished games currently on the NBA live scoreboard
         live_final_ids = _discover_live_final_game_ids()
@@ -171,10 +195,17 @@ def sync_finished_games_from_cdn(
 
         for g in fetched_games:
             gid = str(g.get("gameId") or "").strip()
-            et_str = str(g.get("gameEt") or g.get("gameTimeUTC") or "")[:10]
-            try:
-                gdate = date.fromisoformat(et_str)
-            except ValueError:
+            game_et = str(g.get("gameEt") or "").strip()
+            game_utc = str(g.get("gameTimeUTC") or "").strip()
+            gdate: date | None = None
+            if game_et:
+                try:
+                    gdate = date.fromisoformat(game_et[:10])
+                except ValueError:
+                    gdate = None
+            if gdate is None and game_utc:
+                gdate = event_nba_date(game_utc)
+            if gdate is None:
                 continue
 
             if max_date is None or gdate > max_date:

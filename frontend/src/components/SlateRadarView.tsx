@@ -44,9 +44,17 @@ type RadarSort = "value" | "edge" | "total";
 const TOP_ROI_STATS = new Set(["pts", "ast", "ra", "pr", "reb"]);
 
 function shiftIsoDate(isoDate: string, deltaDays: number): string {
-  const base = isoDate ? new Date(`${isoDate}T12:00:00`) : new Date();
-  base.setDate(base.getDate() + deltaDays);
-  return base.toISOString().slice(0, 10);
+  const ref =
+    isoDate ||
+    new Intl.DateTimeFormat("en-CA", {
+      timeZone: "America/New_York",
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+    }).format(new Date());
+  const [y, m, d] = ref.slice(0, 10).split("-").map(Number);
+  const shifted = new Date(Date.UTC(y, m - 1, d + deltaDays));
+  return shifted.toISOString().slice(0, 10);
 }
 
 function statLabel(stat: string): string {

@@ -121,6 +121,17 @@ class Settings(BaseSettings):
     langsmith_api_key: str | None = None
     langsmith_project: str = "nba-stats"
 
+    # Copilot execution & consumption limits (Fase 0.3)
+    chat_max_llm_calls: int = 6
+    chat_max_tool_steps: int = 3
+    chat_max_tool_calls: int = 6
+    chat_max_history_messages: int = 12
+    chat_max_history_chars: int = 12_000
+    chat_max_reply_chars: int = 3_500
+    chat_max_output_tokens: int = 1200
+    chat_llm_timeout_seconds: float = 25.0
+    chat_max_verification_retries: int = 1
+
     # The Odds API (automated NBA player prop lines & Win Rate tracking)
     the_odds_api_key: str | None = None
     auto_sync_enabled: bool = True

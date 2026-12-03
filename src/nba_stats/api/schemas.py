@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+from datetime import date as _date
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from nba_stats.simulator.schemas import (
     OpponentDefenseContext,
@@ -42,7 +43,12 @@ class RosterPlayerItem(BaseModel):
 
 
 class AskRequest(BaseModel):
-    query: str = Field(..., min_length=3, description="Consulta en lenguaje natural sobre un escenario NBA.")
+    query: str = Field(
+        ...,
+        min_length=3,
+        max_length=1000,
+        description="Consulta en lenguaje natural sobre un escenario NBA.",
+    )
 
 
 class AskResponse(BaseModel):
@@ -72,6 +78,7 @@ class PlayerMarketLine(BaseModel):
     over_odds: float | None = None
     under_odds: float | None = None
     odds_decimal: float
+    odds_source: str = "BOOKMAKER"
     side: str
     base_projected: float
     projected: float
@@ -174,6 +181,7 @@ class GameEdgeOpportunity(BaseModel):
     line: float
     side: str
     odds_decimal: float
+    odds_source: str = "BOOKMAKER"
     base_projected: float
     projected: float
     base_edge: float
@@ -279,6 +287,8 @@ class SlateGameItem(BaseModel):
     home_team_id: int
     home_abbr: str
     game_status: str
+    commence_time_utc: str | None = None
+    game_state: str | None = None
     away_b2b: bool = False
     home_b2b: bool = False
 
@@ -290,10 +300,50 @@ class TodaySlateResponse(BaseModel):
     cached: bool = False
 
 
+class ExplainRequest(ScenarioRequest):
+    """Structured request for /api/v1/explain (backward-compatible superset of ScenarioRequest)."""
+
+    game_date: str | None = Field(
+        default=None,
+        description="Fecha opcional YYYY-MM-DD de la jornada explicada.",
+    )
+    use_team_context: bool = Field(
+        default=False,
+        description="Si es True, alinea la proyección con simulate_team() (presupuesto de 240 min del equipo).",
+    )
+    selected_stat: str | None = Field(
+        default=None,
+        max_length=16,
+        description="Stat enfocada en el tablero (opcional, ej. 'pts', 'pra').",
+    )
+    selected_line: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=200.0,
+        description="Línea de mercado seleccionada en el tablero (opcional).",
+    )
+    selected_side: Literal["OVER", "UNDER"] | None = Field(
+        default=None,
+        description="Dirección recomendada en el tablero (opcional).",
+    )
+
+    @field_validator("game_date")
+    @classmethod
+    def _validate_game_date(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        cleaned = v.strip()
+        if len(cleaned) != 10:
+            raise ValueError("Formato de fecha inválido. Usá YYYY-MM-DD.")
+        _date.fromisoformat(cleaned)
+        return cleaned
+
+
 class ExplainResponse(BaseModel):
     ml_result: SimulationResult
     analysis: str
     verification_passed: bool = False
+    projection_source: str = "individual"
 
 
 class PlayerGameLogItem(BaseModel):
@@ -366,6 +416,8 @@ class ParlayBuildRequest(BaseModel):
 
 class SaveParlayLegInput(BaseModel):
     pick_id: str
+    game_id: str | None = None
+    game_date: str | None = None
     player_id: int
     player_name: str
     team_abbreviation: str
@@ -374,6 +426,7 @@ class SaveParlayLegInput(BaseModel):
     side: str
     line: float
     odds_decimal: float
+    odds_source: str | None = None
     ml_projection: float | None = None
     ml_edge: float | None = None
     l10_pct: float | None = None
@@ -405,11 +458,24 @@ class ChatRequest(BaseModel):
     messages: list[ChatMessageItem] = Field(min_length=1, max_length=24)
     active_date: str | None = None
 
+    @field_validator("active_date")
+    @classmethod
+    def _validate_active_date(cls, v: str | None) -> str | None:
+        if v is None or not v.strip():
+            return None
+        cleaned = v.strip()
+        if len(cleaned) != 10:
+            raise ValueError("Formato de active_date inválido. Usá YYYY-MM-DD.")
+        _date.fromisoformat(cleaned)
+        return cleaned
+
 
 class ChatResponse(BaseModel):
     reply: str
     tools_used: list[str] = Field(default_factory=list)
     cards: list[dict[str, Any]] = Field(default_factory=list)
+    verification_passed: bool | None = None
+    fallback_used: bool = False
 
 
 class LoginRequest(BaseModel):
