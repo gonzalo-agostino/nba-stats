@@ -15,7 +15,7 @@
 | `feat/injury-history` | `5f2d576` *(implementación `5087842` + docs/CI `2d0ec23` + registro CI `5f2d576`)* | Publicada (`origin/feat/injury-history`) | Fase 0.6b (Etapa B) — historial Point-in-Time de lesiones NBA + gobernanza/documentación |
 | `feat/prediction-history` | `384a5eb` *(base `2d0ec23`)* | Publicada (`origin/feat/prediction-history`) | Fase 0.6c (Etapa C) — historial Point-in-Time de predicciones y vínculos de mercado (`005_prediction_history`), CI verde |
 | `docs/restore-master-roadmap` | `c216990` *(base `5f2d576`)* | Publicada (`origin/docs/restore-master-roadmap`) | Restauración del roadmap maestro (25 implementaciones) y auditoría histórica sin alterar código |
-| `feat/paper-trading-temporal-integrity` | *(en desarrollo)* | Rama de trabajo local (base `384a5eb` + merge `c216990`) | Reconciliación documental + cierre DATA-04 (Etapa C) + Etapa D (integridad temporal de Paper Trading) |
+| `feat/paper-trading-temporal-integrity` | `b809861` (merge docs) → `96643e0` (DATA-04) → `43330a9` (Etapa D) | En publicación (`origin/feat/paper-trading-temporal-integrity`) | Reconciliación documental + cierre `DATA-04` (`006_odds_line_provenance`) + Etapa D (`007_paper_trading_temporal_integrity`, política prepartido centralizada y auditoría de exclusiones) |
 
 ## 2. Pull Requests activos en GitHub (comprobado vía API pública)
 
@@ -27,6 +27,8 @@
   - URL sugerida (contra `feat/injury-history`): `https://github.com/gonzalo-agostino/nba-stats/compare/feat/injury-history...feat/prediction-history?expand=1`
 - **PR de `docs/restore-master-roadmap`:** Pendiente de apertura como Draft PR (`gh` CLI no autenticado localmente):
   - URL sugerida (contra `feat/injury-history`): `https://github.com/gonzalo-agostino/nba-stats/compare/feat/injury-history...docs/restore-master-roadmap?expand=1`
+- **PR de `feat/paper-trading-temporal-integrity` (Cierre Etapa C + Etapa D):** Pendiente de apertura como Draft PR (`gh` CLI no autenticado localmente):
+  - URL sugerida (contra `feat/prediction-history`): `https://github.com/gonzalo-agostino/nba-stats/compare/feat/prediction-history...feat/paper-trading-temporal-integrity?expand=1`
 
 ## 3. Estado de CI (comprobado)
 
@@ -44,12 +46,13 @@
 - `feat/injury-history` (`5087842`/`2d0ec23`): `uv run pytest -v` **199 passed**, Ruff y build PWA en verde.
 - `feat/prediction-history` (`384a5eb`): `uv run pytest -q` **207 passed**, Ruff y `git diff --check` en verde. Informe técnico: [`docs/reports/2026-12-03-fase-0.6c-prediction-history.md`](reports/2026-12-03-fase-0.6c-prediction-history.md).
 - `docs/restore-master-roadmap` (`c216990`): diff exclusivamente documental (4 archivos: `docs/ROADMAP.md`, `docs/AUDIT.md`, `AGENTS.md`, `docs/HANDOFF.md`); `git diff --check` verificado.
+- `feat/paper-trading-temporal-integrity` (`b809861` / `96643e0` / `43330a9`): `uv run pytest -v` **214 passed** (Python 3.12.16, Windows, `APP_ENV=test`, sin HF ni APIs pagas), `uv run ruff check` en alcance CI ampliado (**All checks passed**), `npx.cmd tsc --noEmit` + `npm.cmd run build` (PWA OK en 3.07 s), `git diff --check` OK. Informe técnico: [`docs/reports/2026-12-03-fase-0.6d-paper-trading-temporal-integrity.md`](reports/2026-12-03-fase-0.6d-paper-trading-temporal-integrity.md).
 
 ## 5. Próxima tarea recomendada
 
-1. Corregir hallazgo confirmado `DATA-04` para el cierre de **Etapa C — Prediction History** en `feat/paper-trading-temporal-integrity`.
-2. Implementar **Etapa D — Integridad temporal de Paper Trading** (política centralizada, validación servidor de picks y combinadas, auditoría de exclusiones y suite de regresiones).
-3. Validar suite completa, actualizar documentación y publicar `feat/paper-trading-temporal-integrity` con CI verde.
+1. Revisar y aprobar el cierre de **Etapa C (`DATA-04`)** y **Etapa D (Integridad temporal de Paper Trading)** en `feat/paper-trading-temporal-integrity`.
+2. Abrir Draft PR contra `feat/prediction-history` (ver URL en sección 2).
+3. Solo tras aprobación explícita, iniciar **Etapa E — Quality Gates (Fase 0.7)**. Sin merge a `main` ni despliegue sin aprobación.
 
 ## 6. Bloqueantes y observaciones operativas
 
