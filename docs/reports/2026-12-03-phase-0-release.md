@@ -50,3 +50,17 @@ Rollback autorizado futuro: mantener el esquema 001..007 y el ?ltimo snapshot du
 ## Resultado local comprobado
 
 Windows, Python 3.12.16, uv 0.13.12. `uv sync --locked --python 3.12` exitoso; suite 214 tests aprobados. Release: un test de roundtrip aprobado y un test anti-truncamiento 007 fallido (durable=True). Ruff scripts/release aprobado. Frontend build (incluye TypeScript) aprobado. Docker no instalado: digest de candidato y compatibilidad OCI pendientes del workflow. No confundir los digests verificados de bases con el digest del candidato. No se ejerci? rollback real.
+
+## Evidencia remota verificada del candidato 5ef8c1f
+
+SHA del c?digo ensayado: 5ef8c1fbe8d4593dad32fc0d1f244f182dbab1de. Draft PR: https://github.com/gonzalo-agostino/nba-stats/pull/6 (base aprobada feat/paper-trading-temporal-integrity).
+
+CI verde: https://github.com/gonzalo-agostino/nba-stats/actions/runs/47144929142 . Construcci?n y validaci?n OCI: https://github.com/gonzalo-agostino/nba-stats/actions/runs/47144929661 . Build, inventarios, imports, UID/permisos y arranque sin credenciales/red externa aprobados. La suite dentro de la imagen termin? exit=0; el gate adicional termin? exit=1, reproduciendo el bloqueante 007. Workflow global rojo correctamente. La instalaci?n dev se hizo antes de cortar la red, sin credenciales reales; las pruebas se ejecutaron con --network none.
+
+Plataforma linux/amd64. Manifest OCI exportado por ambos outputs de una ?nica construcci?n: sha256:36658e3f6985c00754942a0a0c955d0938a18ef327dfb5c1e890b14e01ae0191. Config del contenedor productivo: sha256:6ec848afa1aa8148498c3ea91c1d5cf4f7e8698d2e9184ee4f7ef170c93b8410. No confundir con la imagen temporal que agrega herramientas dev.
+
+Artefacto recuperable (275342066 bytes ZIP): https://github.com/gonzalo-agostino/nba-stats/actions/runs/47144929661/artifacts/15747635004 . ZIP SHA256: cc80861e36556b1bcf2110bca066b9cf43246afdf287192044543c335bae32b4. Expira 2027-01-02. Incluye candidate.oci.tar, checksum del tar, build.json, image.json, inventarios productivos, startup/health y JUnit/logs de ambas suites. La suma ZIP es distinta de la suma del tar y del digest OCI. Las versiones efectivas instaladas est?n en python-packages.json y system-packages.txt del artefacto.
+
+Consulta GitHub REST releases: lista vac?a; git ls-remote refs de rollback/tags: vac?o. La ausencia de release/rama recuperable est? comprobada; el digest anterior sin nombre de registro sigue sin poder localizarse globalmente.
+
+Esta actualizaci?n documental no cambia el candidato ensayado. El candidato definitivo con Quality Gates integrados a?n debe construirse y repetirse. Se mantienen NO-GO y los l?mites del fixture integral indicados arriba.
