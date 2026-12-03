@@ -171,7 +171,11 @@ def test_build_route_serializes_unavailable_metrics_as_json_null() -> None:
         simulator=MagicMock(),
         odds_service=odds,
     )
-    response = TestClient(app).post("/api/v1/props/build-parlay", json={"target_odds": 3.5})
+    response = TestClient(app).post(
+        "/api/v1/props/build-parlay",
+        headers={"X-NBA-Client-Contract": "2"},
+        json={"target_odds": 3.5},
+    )
 
     assert response.status_code == 200
     parlay, = response.json()["parlays"]

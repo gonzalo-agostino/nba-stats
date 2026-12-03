@@ -1,0 +1,171 @@
+"""Serve the DEPLOY-01 browser matrix. See browser-contract.md for instructions."""
+
+import os
+import socket
+import subprocess
+import sys
+import tarfile
+import time
+from functools import partial
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest.mock import MagicMock
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = Path(__file__).resolve()
+BASELINE = "893237e0a214164ce290a49d7b66f965b85a9d9b"
+ORIGIN = "http://127.0.0.1:4191"
+
+
+def run_api(source: Path, port: int) -> None:
+    # Uvicorn and Windows' asyncio socket pair need loopback only.
+    connect = socket.socket.connect
+    connect_ex = socket.socket.connect_ex
+    lookup = socket.getaddrinfo
+
+    def local_only(original):
+        def checked(sock, address):
+            if address[0] not in {"127.0.0.1", "::1"}:
+                raise RuntimeError("Browser matrix forbids external connections")
+            return original(sock, address)
+
+        return checked
+
+    def local_lookup(host, *args, **kwargs):
+        if host not in {None, "127.0.0.1", "::1", "localhost"}:
+            raise RuntimeError("Browser matrix forbids external DNS")
+        return lookup(host, *args, **kwargs)
+
+    socket.socket.connect = local_only(connect)
+    socket.socket.connect_ex = local_only(connect_ex)
+    socket.getaddrinfo = local_lookup
+    sys.path.insert(0, str(source / "src"))
+
+    import uvicorn
+
+    from nba_stats.api import app as api
+    from nba_stats.api.parlay import build_parlay_recommendations
+    from nba_stats.api.schemas import ParlayBuildRequest
+    from nba_stats.config import Settings
+
+    items = [
+        {
+            "id": f"fixture_{player_id}_pts",
+            "game_id": f"fixture_{player_id}",
+            "player_id": player_id,
+            "player_name": f"Jugador sintético {player_id}",
+            "team_abbreviation": "AAA",
+            "opponent_abbreviation": "BBB",
+            "stat": "pts",
+            "recommended_side": "OVER",
+            "line": 10.5,
+            "odds_decimal": 1.9,
+            "bookmaker": "fixture",
+            "ml_projection": 12.0,
+            "ml_edge": 1.5,
+            "ml_agrees": True,
+            "conviction_score": 80,
+            "l10": {"hits": 6, "total": 10, "pct": 60.0},
+        }
+        for player_id in (1, 2)
+    ]
+    recommendations = build_parlay_recommendations(items, ParlayBuildRequest(target_odds=3.5))
+    assert recommendations["parlays"], "The synthetic board must yield a parlay"
+    odds = MagicMock()
+    odds.build_prop_board.return_value = {"game_date": "2026-01-01", "items": items}
+    api.run_copilot_chat = MagicMock(return_value={
+        "reply": "Respuesta sintética",
+        "tools_used": [],
+        "cards": [{"type": "parlay", **recommendations}],
+    })
+    app = api.create_app(
+        settings=Settings(
+            _env_file=None,
+            project_root=Path.cwd(),
+            app_env="test",
+            auth_bypass_local=True,
+            cors_origins=ORIGIN,
+            hf_dataset_repo=None,
+            the_odds_api_key=None,
+        ),
+        simulator=MagicMock(),
+        odds_service=odds,
+    )
+    uvicorn.run(app, host="127.0.0.1", port=port, lifespan="off")
+
+
+class MatrixHandler(SimpleHTTPRequestHandler):
+    def end_headers(self):
+        self.send_header("Cache-Control", "no-store")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; connect-src http://127.0.0.1:4192 http://127.0.0.1:4193",
+        )
+        super().end_headers()
+
+
+def serve_matrix() -> None:
+    with TemporaryDirectory(prefix="nba-browser-contract-") as temp:
+        work = Path(temp)
+        old = work / "old"
+        old.mkdir()
+        archive = work / "old.tar"
+        subprocess.run(
+            ["git", "archive", "-o", str(archive), BASELINE, "src", "frontend/src/lib"],
+            cwd=ROOT,
+            check=True,
+        )
+        with tarfile.open(archive) as source:
+            source.extractall(old, filter="data")
+        web = work / "web"
+        web.mkdir()
+        subprocess.run(
+            ["node", str(SCRIPT.with_name("browser_contract.mjs")), str(old), str(web)],
+            cwd=ROOT,
+            check=True,
+        )
+        # Whitelist OS settings needed by the interpreter. In particular, omit app settings,
+        # credentials and PYTHONPATH inherited from the developer's shell.
+        env = {
+            key: value for key, value in os.environ.items()
+            if key.upper() in {"PATH", "SYSTEMROOT", "WINDIR", "TEMP", "TMP", "HOME",
+                               "USERPROFILE", "LOCALAPPDATA"}
+        }
+        server = partial(MatrixHandler, directory=web)
+        children = []
+        with ThreadingHTTPServer(("127.0.0.1", 4191), server) as http:
+            try:
+                for revision, port in ((old, 4192), (ROOT, 4193)):
+                    children.append(subprocess.Popen(
+                        [sys.executable, str(SCRIPT), str(revision), str(port)],
+                        cwd=work,
+                        env=env,
+                    ))
+                for port in (4192, 4193):
+                    for _ in range(100):
+                        try:
+                            with socket.create_connection(("127.0.0.1", port), timeout=0.1):
+                                break
+                        except OSError:
+                            if any(child.poll() is not None for child in children):
+                                raise RuntimeError("A matrix backend exited during startup")
+                            time.sleep(0.1)
+                    else:
+                        raise RuntimeError(f"Backend on port {port} did not start")
+                print(f"Open {ORIGIN}/ in a browser. Ctrl+C stops the matrix.", flush=True)
+                http.serve_forever()
+            except KeyboardInterrupt:
+                pass
+            finally:
+                for child in children:
+                    child.terminate()
+                for child in children:
+                    child.wait()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3:
+        run_api(Path(sys.argv[1]), int(sys.argv[2]))
+    else:
+        serve_matrix()

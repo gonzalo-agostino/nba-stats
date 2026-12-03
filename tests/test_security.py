@@ -438,7 +438,7 @@ def test_safe_error_handling_hides_internal_details_and_paths(
     r_chat = client.post(
         "/api/v1/chat",
         json={"messages": [{"role": "user", "content": "Hola"}]},
-        headers=user_headers,
+        headers={**user_headers, "X-NBA-Client-Contract": "2"},
     )
     assert r_chat.status_code == 500
     assert "SECRET_GCP_999" not in r_chat.text

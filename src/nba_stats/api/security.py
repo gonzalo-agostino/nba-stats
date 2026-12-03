@@ -30,6 +30,7 @@ from typing import Literal
 
 from fastapi import HTTPException, Request, status
 
+from nba_stats.api.client_contract import CLIENT_CONTRACT_HEADER
 from nba_stats.config import Settings
 
 logger = logging.getLogger(__name__)
@@ -42,7 +43,9 @@ LOCAL_DEV_ORIGINS = (
     "http://127.0.0.1:4173",
 )
 ALLOWED_CORS_METHODS = ["GET", "POST", "PATCH", "DELETE", "OPTIONS"]
-ALLOWED_CORS_HEADERS = ["Authorization", "Content-Type", "X-Cron-Token", "Idempotency-Key"]
+ALLOWED_CORS_HEADERS = [
+    "Authorization", "Content-Type", "X-Cron-Token", "Idempotency-Key", CLIENT_CONTRACT_HEADER
+]
 
 MIN_TOKEN_SECRET_LENGTH = 32
 MIN_CRON_TOKEN_LENGTH = 24

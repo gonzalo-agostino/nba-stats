@@ -427,6 +427,8 @@ function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal | null): Pr
   });
 }
 
+const PARLAY_CONTRACT_PATHS = new Set(["/api/v1/props/build-parlay", "/api/v1/chat"]);
+
 async function executeRequestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
   const isIdempotentRead =
@@ -456,7 +458,9 @@ async function executeRequestJson<T>(url: string, init?: RequestInit): Promise<T
         headers.Authorization = `Bearer ${token}`;
       }
 
-      const res = await fetch(`${API_BASE}${url}`, {
+      // The previous API ignores this parameter and already allows the existing request headers.
+      const apiPath = PARLAY_CONTRACT_PATHS.has(url) ? `${url}?client_contract=2` : url;
+      const res = await fetch(`${API_BASE}${apiPath}`, {
         ...init,
         cache: token || url.startsWith("/api/v1/auth/") ? "no-store" : init?.cache,
         headers,
