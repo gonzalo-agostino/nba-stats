@@ -121,7 +121,7 @@ class Settings(BaseSettings):
     langsmith_api_key: str | None = None
     langsmith_project: str = "nba-stats"
 
-    # Copilot execution & consumption limits (Fase 0.3)
+    # Copilot execution & consumption limits (Fase 0.3 + Fase 0.5)
     chat_max_llm_calls: int = 6
     chat_max_tool_steps: int = 3
     chat_max_tool_calls: int = 6
@@ -130,11 +130,28 @@ class Settings(BaseSettings):
     chat_max_reply_chars: int = 3_500
     chat_max_output_tokens: int = 1200
     chat_llm_timeout_seconds: float = 25.0
+    chat_global_deadline_seconds: float = 45.0
+    agent_global_deadline_seconds: float = 35.0
     chat_max_verification_retries: int = 1
 
     # The Odds API (automated NBA player prop lines & Win Rate tracking)
     the_odds_api_key: str | None = None
     auto_sync_enabled: bool = True
+
+    # Cache TTLs, freshness & credit budget controls (Fase 0.5)
+    odds_budget_min_remaining: int = 25
+    odds_budget_hard_stop_enabled: bool = True
+    odds_lines_ttl_today_seconds: int = 3600
+    odds_lines_ttl_upcoming_seconds: int = 10_800
+    game_odds_ttl_today_seconds: int = 1800
+    game_odds_ttl_upcoming_seconds: int = 7200
+    slate_cache_ttl_today_seconds: int = 300
+    slate_cache_ttl_historical_seconds: int = 86_400
+    injuries_cache_ttl_seconds: int = 600
+    injuries_error_backoff_seconds: int = 60
+    board_cache_ttl_seconds: int = 900
+    simulation_cache_ttl_seconds: int = 600
+    simulation_cache_max_entries: int = 256
 
     # Cloud deployment (Vercel frontend + Cloud Run backend + HF Dataset persistence)
     cors_origins: str = ""

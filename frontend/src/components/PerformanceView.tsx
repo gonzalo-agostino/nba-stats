@@ -6,6 +6,7 @@ import {
   fetchPropsPerformance,
   fetchStorageStatus,
   fetchTrackedParlays,
+  fetchUsageStatus,
   gradeTrackedPicks,
   manualGradeParlayLeg,
   manualGradePick,
@@ -15,9 +16,10 @@ import {
   type PerformanceSummaryResponse,
   type PropsSnapshotResponse,
   type StorageStatusResponse,
+  type UsageStatusResponse,
 } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
-import { cn, formatSigned } from "@/lib/utils";
+import { cn, formatParlayLegOddsSource, formatSigned } from "@/lib/utils";
 
 const PERF_CACHE_KEY = "nba_perf_summary_v1";
 
@@ -81,7 +83,13 @@ export function PerformanceView({
   const [manualActualInput, setManualActualInput] = useState<string>("");
   const [manualSavingKey, setManualSavingKey] = useState<string | null>(null);
   const [storageStatus, setStorageStatus] = useState<StorageStatusResponse | null>(null);
+  const [usageStatus, setUsageStatus] = useState<UsageStatusResponse | null>(null);
+  const [usageOpen, setUsageOpen] = useState(false);
+  const [usageLoading, setUsageLoading] = useState(false);
   const intentKeysRef = useRef<Map<string, string>>(new Map());
+  const perfAbortRef = useRef<AbortController | null>(null);
+  const perfSeqRef = useRef(0);
+  const lastSyncVersionRef = useRef(syncVersion);
 
   function getOrCreateIntentKey(intentSig: string, prefix: string): string {
     const existing = intentKeysRef.current.get(intentSig);
@@ -91,8 +99,26 @@ export function PerformanceView({
     return created;
   }
 
+  async function loadUsageDiagnostics() {
+    if (!canAccessPrivate || usageLoading) return;
+    setUsageLoading(true);
+    try {
+      const u = await fetchUsageStatus();
+      setUsageStatus(u);
+    } catch {
+      // Non-critical diagnostic panel
+    } finally {
+      setUsageLoading(false);
+    }
+  }
+
   async function loadPerformance(dateOverride?: string, silent = false) {
     if (!canAccessPrivate) return;
+    perfAbortRef.current?.abort();
+    const controller = new AbortController();
+    perfAbortRef.current = controller;
+    const seq = ++perfSeqRef.current;
+
     if (!silent) {
       setLoading(true);
       setError(null);
@@ -100,10 +126,11 @@ export function PerformanceView({
     const effDate = dateOverride ?? selectedDate;
     try {
       const [res, parlays, st] = await Promise.all([
-        fetchPropsPerformance(2000, effDate === "ALL" ? undefined : effDate),
-        fetchTrackedParlays(200),
-        fetchStorageStatus().catch(() => null),
+        fetchPropsPerformance(2000, effDate === "ALL" ? undefined : effDate, controller.signal),
+        fetchTrackedParlays(200, controller.signal),
+        fetchStorageStatus(controller.signal).catch(() => null),
       ]);
+      if (seq !== perfSeqRef.current || controller.signal.aborted) return;
       setData(res);
       setParlayData(parlays);
       if (st) setStorageStatus(st);
@@ -111,11 +138,12 @@ export function PerformanceView({
         writeCachedPerf(res, parlays);
       }
     } catch (err) {
+      if (seq !== perfSeqRef.current || controller.signal.aborted) return;
       if (!silent) {
         setError(err instanceof Error ? err.message : "Error cargando historial de Win Rate.");
       }
     } finally {
-      if (!silent) {
+      if (seq === perfSeqRef.current && !silent) {
         setLoading(false);
       }
     }
@@ -231,22 +259,35 @@ export function PerformanceView({
 
   useEffect(() => {
     if (!canAccessPrivate) {
+      perfAbortRef.current?.abort();
+      perfSeqRef.current += 1;
+      intentKeysRef.current.clear();
       setData(null);
       setParlayData(null);
+      setStorageStatus(null);
+      setUsageStatus(null);
+      setUsageOpen(false);
       setLoading(false);
       setBanner(null);
       setError(null);
       return;
     }
     setVisibleCount(100);
+    lastSyncVersionRef.current = syncVersion;
     const hasWarm = Boolean(data && selectedDate === "ALL");
     void loadPerformance(selectedDate, hasWarm);
+    return () => {
+      perfAbortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [selectedDate, canAccessPrivate]);
 
   useEffect(() => {
-    if (syncVersion > 0 && canAccessPrivate) {
-      void loadPerformance(selectedDate, true);
+    if (syncVersion !== lastSyncVersionRef.current) {
+      lastSyncVersionRef.current = syncVersion;
+      if (syncVersion > 0 && canAccessPrivate) {
+        void loadPerformance(selectedDate, true);
+      }
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncVersion, canAccessPrivate]);
@@ -416,6 +457,19 @@ export function PerformanceView({
                   : "Nube sincronizada"}
               </span>
             ) : null}
+            <button
+              type="button"
+              onClick={() => {
+                const next = !usageOpen;
+                setUsageOpen(next);
+                if (next && !usageStatus) {
+                  void loadUsageDiagnostics();
+                }
+              }}
+              className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+            >
+              {usageOpen ? "Ocultar diagnóstico" : "Diagnóstico API"}
+            </button>
           </div>
           <p className="text-xs text-[var(--text-muted)]">
             Registra picks con Edge y los califica contra los boxscores oficiales de la NBA.
@@ -474,6 +528,101 @@ export function PerformanceView({
           </div>
         </div>
       </div>
+
+      {/* Discreet on-demand API Usage & Cache Diagnostics (0 polling, real values only) */}
+      {usageOpen ? (
+        <div className="ui-card space-y-2.5 p-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="font-semibold text-[var(--text-primary)]">
+                Consumo y frescura de APIs
+              </span>
+              <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] text-[var(--text-muted)]">
+                En memoria del proceso
+              </span>
+            </div>
+            <button
+              type="button"
+              disabled={usageLoading}
+              onClick={() => void loadUsageDiagnostics()}
+              className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+            >
+              <RefreshCw className={cn("h-3 w-3", usageLoading && "animate-spin")} />
+              <span>Actualizar</span>
+            </button>
+          </div>
+
+          {usageStatus ? (
+            <div className="grid gap-2 sm:grid-cols-3">
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5 space-y-1">
+                <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+                  The Odds API (Presupuesto)
+                </div>
+                <div className="text-[11px] text-[var(--text-secondary)]">
+                  Estado:{" "}
+                  <strong className="uppercase">
+                    {usageStatus.odds_budget?.status ?? "unknown"}
+                  </strong>
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] num">
+                  Restantes:{" "}
+                  {usageStatus.odds_budget?.requests_remaining !== null &&
+                  usageStatus.odds_budget?.requests_remaining !== undefined
+                    ? usageStatus.odds_budget.requests_remaining
+                    : "sin datos"}
+                  {" · "}Umbral: {usageStatus.odds_budget?.min_remaining_threshold ?? 25}
+                </div>
+                {usageStatus.odds_budget?.rejected_count ? (
+                  <div className="text-[11px] text-amber-400">
+                    Bloqueadas por presupuesto: {usageStatus.odds_budget.rejected_count}
+                  </div>
+                ) : null}
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5 space-y-1">
+                <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+                  Cachés y proveedores
+                </div>
+                {Object.keys(usageStatus.providers).length > 0 ? (
+                  <div className="space-y-0.5 text-[11px] text-[var(--text-muted)] num">
+                    {Object.entries(usageStatus.providers).map(([name, st]) => (
+                      <div key={name} className="flex justify-between gap-2">
+                        <span className="truncate">{name}</span>
+                        <span>
+                          req {st.requests} · hit {st.cache_hits} · dedup {st.deduplicated}
+                          {st.stale_served > 0 ? ` · stale ${st.stale_served}` : ""}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <div className="text-[11px] text-[var(--text-muted)]">Sin tráfico registrado aún.</div>
+                )}
+              </div>
+
+              <div className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-2.5 space-y-1">
+                <div className="text-[11px] font-semibold text-[var(--text-primary)]">
+                  Copiloto IA (Vertex AI)
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] num">
+                  Llamadas: {usageStatus.llm.calls} · Tools: {usageStatus.llm.tool_calls} · Fallbacks:{" "}
+                  {usageStatus.llm.fallbacks}
+                </div>
+                <div className="text-[11px] text-[var(--text-muted)] num">
+                  Tokens:{" "}
+                  {usageStatus.llm.total_tokens !== null
+                    ? `${usageStatus.llm.total_tokens} (in ${usageStatus.llm.input_tokens ?? 0} / out ${usageStatus.llm.output_tokens ?? 0})`
+                    : "no reportados aún"}
+                </div>
+              </div>
+            </div>
+          ) : (
+            <div className="text-[11px] text-[var(--text-muted)]">
+              {usageLoading ? "Cargando diagnóstico..." : "No se pudo cargar el diagnóstico."}
+            </div>
+          )}
+        </div>
+      ) : null}
 
       {banner ? (
         <div className="rounded-md border border-emerald-500/30 bg-emerald-500/10 px-3.5 py-2 text-xs text-emerald-600 dark:text-emerald-400">
@@ -672,7 +821,7 @@ export function PerformanceView({
 
                     <div className="flex items-center gap-2.5 num text-xs">
                       <span className="font-bold text-amber-500">
-                        x{parlay.effective_odds.toFixed(2)}
+                        Cuota teórica simulada x{parlay.effective_odds.toFixed(2)}
                       </span>
                       <span className="text-[11px] text-[var(--text-muted)]">
                         {parlay.legs_won}/{parlay.legs_total} patas ✓
@@ -730,7 +879,7 @@ export function PerformanceView({
                                   {lg.stat === "fg3m" ? "3PM" : lg.stat.toUpperCase()}
                                 </span>{" "}
                                 <span className="text-[var(--text-muted)]">
-                                  @{lg.odds_decimal.toFixed(2)}
+                                  @{lg.odds_decimal.toFixed(2)} ({formatParlayLegOddsSource(lg.odds_source)})
                                 </span>
                               </div>
                             </div>

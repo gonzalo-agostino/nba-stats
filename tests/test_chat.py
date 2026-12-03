@@ -363,6 +363,51 @@ def _run_chat(
     )
 
 
+def test_parlay_chat_uses_tool_prices_without_generating_probability_or_ev() -> None:
+    odds, _, _, _ = _make_mock_services()
+    board = odds.build_prop_board.return_value
+    pts = {**board["items"][0], "id": "murray-pts", "game_id": "G1", "player_id": 201}
+    pra = {**pts, "id": "murray-pra", "stat": "pra", "odds_source": "ESTIMATED_FALLBACK"}
+    board["items"] = [pts, pra]
+    llm = _ScriptedLLM([
+        _FakeAIMessage(tool_calls=[{"id": "parlay", "name": "recommend_parlay", "args": {"target_odds": 3.65}}]),
+        _FakeAIMessage(content="Esta combinada tiene 65% de probabilidad y un EV del 23%."),
+    ])
+
+    result = _run_chat(
+        [{"role": "user", "content": "Armame una combinada y decime cuál es su probabilidad."}],
+        llm,
+        odds=odds,
+    )
+
+    assert llm.calls == 1
+    assert "cuota teórica x3.65" in result["reply"]
+    assert "cuota estimada" in result["reply"]
+    assert "La probabilidad conjunta y el EV no están disponibles." in result["reply"]
+    assert "65%" not in result["reply"]
+    assert "23%" not in result["reply"]
+    card, = result["cards"]
+    assert card["parlays"][0]["estimated_prob_pct"] is None
+    assert card["parlays"][0]["ev_pct"] is None
+
+
+@pytest.mark.parametrize(("claim", "unsupported"), [
+    ("La combinada tiene 65% de probabilidad. EV: +23%.", ("65%", "23%")),
+    ("**Probabilidad conjunta:** 0.65. **EV:** +0.23u.", ("0.65", "0.23u")),
+])
+def test_parlay_probability_invented_without_calling_tool_fails_verification(
+    claim: str, unsupported: tuple[str, str],
+) -> None:
+    llm = _ScriptedLLM([_FakeAIMessage(content=claim)])
+    result = _run_chat(
+        [{"role": "user", "content": "¿Qué probabilidad y EV tiene la combinada?"}],
+        llm,
+    )
+
+    assert result["fallback_used"] is True
+    assert all(value not in result["reply"] for value in unsupported)
+
+
 # --- Tests 1-6: Simulation tool, full_name, outs, nonexistent, ambiguous ---
 
 

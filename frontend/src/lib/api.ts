@@ -3,6 +3,7 @@ import {
   getStoredAuthToken,
   notifyAuthRequired,
   saveAuthSession,
+  subscribeAuthChange,
 } from "@/lib/auth";
 
 export interface TeamItem {
@@ -365,7 +366,68 @@ const API_BASE = (import.meta.env.VITE_API_BASE_URL ?? "").replace(/\/+$/, "");
 
 const RETRYABLE_HTTP_STATUS = new Set([502, 503, 504]);
 
-async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+// Process-local in-flight GET deduplication (eliminates StrictMode/mount/concurrent duplicate GETs)
+const inflightGets = new Map<string, Promise<unknown>>();
+let authSessionEpoch = 0;
+
+export function clearInMemoryApiCache(): void {
+  inflightGets.clear();
+}
+
+subscribeAuthChange(() => {
+  authSessionEpoch += 1;
+  clearInMemoryApiCache();
+});
+
+function isAbortError(err: unknown): boolean {
+  return (
+    (typeof DOMException !== "undefined" && err instanceof DOMException && err.name === "AbortError") ||
+    (err instanceof Error && err.name === "AbortError")
+  );
+}
+
+function abortableSleep(ms: number, signal?: AbortSignal | null): Promise<void> {
+  if (!signal) {
+    return new Promise((r) => setTimeout(r, ms));
+  }
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Aborted", "AbortError"));
+    };
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function raceWithSignal<T>(promise: Promise<T>, signal?: AbortSignal | null): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+async function executeRequestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const method = (init?.method ?? "GET").toUpperCase();
   const isIdempotentRead =
     method === "GET" ||
@@ -374,11 +436,18 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   // Never auto-retry non-idempotent POST/PATCH/DELETE calls (avoids duplicate writes or credit burn)
   const maxAttempts = isIdempotentRead ? 4 : 1;
   const isLoginRequest = url === "/api/v1/auth/login";
+  const signal = init?.signal ?? null;
+  const requestEpoch = authSessionEpoch;
+  const token = isLoginRequest ? null : getStoredAuthToken();
+  const sessionIsCurrent = () =>
+    authSessionEpoch === requestEpoch && getStoredAuthToken() === token;
   let lastErr: unknown;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    if (signal?.aborted || (method === "GET" && !sessionIsCurrent())) {
+      throw new DOMException("Aborted", "AbortError");
+    }
     try {
-      const token = isLoginRequest ? null : getStoredAuthToken();
       const headers: Record<string, string> = {
         "Content-Type": "application/json",
         ...((init?.headers as Record<string, string> | undefined) ?? {}),
@@ -392,9 +461,12 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         cache: token || url.startsWith("/api/v1/auth/") ? "no-store" : init?.cache,
         headers,
       });
+      if (method === "GET" && !sessionIsCurrent()) {
+        throw new DOMException("Aborted", "AbortError");
+      }
       if (!res.ok) {
         if (isIdempotentRead && RETRYABLE_HTTP_STATUS.has(res.status) && attempt < maxAttempts) {
-          await new Promise((r) => setTimeout(r, attempt * 1800));
+          await abortableSleep(attempt * 1800, signal);
           continue;
         }
         let detail = `HTTP ${res.status}`;
@@ -421,30 +493,68 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
         } catch {
           // ignore non-json error body
         }
-        if (res.status === 401 && !isLoginRequest) {
+        // Guard against late 401 from an old/previous session wiping out a newly established session
+        const sessionUnchanged = sessionIsCurrent();
+        if (res.status === 401 && !isLoginRequest && sessionUnchanged) {
           clearAuthSession();
           notifyAuthRequired(
             detail || "Sesión expirada o no autenticada. Iniciá sesión para continuar."
           );
-        } else if (res.status === 403 && !isLoginRequest && !getStoredAuthToken()) {
+        } else if (
+          res.status === 403 &&
+          !isLoginRequest &&
+          sessionUnchanged &&
+          !getStoredAuthToken()
+        ) {
           notifyAuthRequired(detail || "No tenés permisos para realizar esta acción.");
         }
         throw new Error(detail);
       }
-      return (await res.json()) as T;
+      const data = (await res.json()) as T;
+      if (method === "GET" && !sessionIsCurrent()) {
+        throw new DOMException("Aborted", "AbortError");
+      }
+      return data;
     } catch (err) {
+      if (isAbortError(err)) {
+        throw err;
+      }
       lastErr = err;
       const msg = err instanceof Error ? err.message : "";
       const isNetworkErr =
         err instanceof TypeError || /load failed|failed to fetch|network/i.test(msg);
       if (isIdempotentRead && attempt < maxAttempts && isNetworkErr) {
-        await new Promise((r) => setTimeout(r, attempt * 1800));
+        await abortableSleep(attempt * 1800, signal);
         continue;
       }
       throw err;
     }
   }
   throw lastErr instanceof Error ? lastErr : new Error("Error de conexión con el servidor.");
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? "GET").toUpperCase();
+  if (method !== "GET") {
+    return executeRequestJson<T>(url, init);
+  }
+
+  const token = getStoredAuthToken();
+  const dedupKey = `e${authSessionEpoch}:${token ? "auth" : "pub"}:${url}`;
+  const existing = inflightGets.get(dedupKey) as Promise<T> | undefined;
+  if (existing) {
+    return raceWithSignal(existing, init?.signal);
+  }
+
+  // Run the shared GET without binding it to a single caller's AbortSignal so other waiters survive
+  const sharedInit: RequestInit | undefined = init ? { ...init, signal: undefined } : undefined;
+  const sharedPromise = executeRequestJson<T>(url, sharedInit).finally(() => {
+    if (inflightGets.get(dedupKey) === sharedPromise) {
+      inflightGets.delete(dedupKey);
+    }
+  });
+  inflightGets.set(dedupKey, sharedPromise);
+  return raceWithSignal(sharedPromise, init?.signal);
 }
 
 export interface AuthStatusResponse {
@@ -517,9 +627,13 @@ export function fetchTeams(): Promise<TeamItem[]> {
   return requestJson<TeamItem[]>("/api/v1/teams");
 }
 
-export function searchPlayers(q: string, limit = 10): Promise<PlayerSearchItem[]> {
+export function searchPlayers(
+  q: string,
+  limit = 10,
+  signal?: AbortSignal
+): Promise<PlayerSearchItem[]> {
   const params = new URLSearchParams({ q, limit: String(limit) });
-  return requestJson<PlayerSearchItem[]>(`/api/v1/players?${params.toString()}`);
+  return requestJson<PlayerSearchItem[]>(`/api/v1/players?${params.toString()}`, { signal });
 }
 
 export function fetchTeamRoster(teamId: number): Promise<RosterPlayerItem[]> {
@@ -547,10 +661,14 @@ export function simulateTeam(payload: TeamSimulationRequest): Promise<TeamSimula
   });
 }
 
-export function simulateGame(payload: GameSimulationRequest): Promise<GameSimulationResponse> {
+export function simulateGame(
+  payload: GameSimulationRequest,
+  signal?: AbortSignal
+): Promise<GameSimulationResponse> {
   return requestJson<GameSimulationResponse>("/api/v1/simulate-game", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
@@ -739,11 +857,14 @@ export interface PropsSnapshotResponse {
 
 export function fetchPropsPerformance(
   limit = 1500,
-  gameDate?: string
+  gameDate?: string,
+  signal?: AbortSignal
 ): Promise<PerformanceSummaryResponse> {
   const sp = new URLSearchParams({ limit: String(limit) });
   if (gameDate) sp.set("game_date", gameDate);
-  return requestJson<PerformanceSummaryResponse>(`/api/v1/props/performance?${sp.toString()}`);
+  return requestJson<PerformanceSummaryResponse>(`/api/v1/props/performance?${sp.toString()}`, {
+    signal,
+  });
 }
 
 export function snapshotDailyProps(
@@ -826,8 +947,69 @@ export function createIdempotencyKey(prefix: string): string {
   return `${prefix}_${rand}`.slice(0, 120);
 }
 
-export function fetchStorageStatus(): Promise<StorageStatusResponse> {
-  return requestJson<StorageStatusResponse>("/api/v1/storage/status");
+export function fetchStorageStatus(signal?: AbortSignal): Promise<StorageStatusResponse> {
+  return requestJson<StorageStatusResponse>("/api/v1/storage/status", { signal });
+}
+
+export interface UsageStatusResponse {
+  metrics_scope: string;
+  started_at: string;
+  odds_budget?: {
+    status: "ok" | "low" | "exhausted" | "unknown";
+    requests_remaining: number | null;
+    requests_used: number | null;
+    last_request_cost: number | null;
+    updated_at: string | null;
+    min_remaining_threshold: number;
+    hard_stop_enabled: boolean;
+    rejected_count: number;
+    rate_limited_count: number;
+  } | null;
+  providers: Record<
+    string,
+    {
+      requests: number;
+      cache_hits: number;
+      cache_misses: number;
+      deduplicated: number;
+      errors: number;
+      timeouts: number;
+      stale_served: number;
+      rate_limited: number;
+      avg_latency_ms: number | null;
+      last_updated_at: string | null;
+      last_error: string | null;
+    }
+  >;
+  llm: {
+    calls: number;
+    tool_calls: number;
+    retries: number;
+    fallbacks: number;
+    timeouts: number;
+    errors: number;
+    avg_duration_ms: number | null;
+    calls_with_token_metadata: number;
+    input_tokens: number | null;
+    output_tokens: number | null;
+    total_tokens: number | null;
+    models_used: Record<string, number>;
+    last_call_at: string | null;
+  };
+  caches: Record<string, unknown>;
+  storage_persistence: {
+    scope: string;
+    state: string | null;
+    remote_enabled: boolean | null;
+    last_synced_at: string | null;
+    dirty_generation: number | null;
+    synced_generation: number | null;
+    has_pending_changes: boolean | null;
+  };
+}
+
+export function fetchUsageStatus(signal?: AbortSignal): Promise<UsageStatusResponse> {
+  return requestJson<UsageStatusResponse>("/api/v1/usage/status", { signal });
 }
 
 export function triggerStorageSync(): Promise<{
@@ -967,12 +1149,28 @@ export interface PropBoardGameMeta {
   home_dtd?: string[];
 }
 
+export interface PropBoardMeta {
+  cache_hit?: boolean;
+  lines_freshness?: string;
+  lines_fetched_at?: string | null;
+  lines_age_seconds?: number | null;
+  lines_stale?: boolean;
+  injuries_freshness?: string;
+  injuries_stale?: boolean;
+  injuries_age_seconds?: number | null;
+  injuries_updated_at?: string | null;
+  slate_freshness?: string;
+  slate_source?: string | null;
+  budget_status?: string;
+}
+
 export interface PropBoardResponse {
   game_date: string;
   games: PropBoardGameMeta[];
   total_props: number;
   requests_remaining: number | null;
   items: PropBoardItem[];
+  meta?: PropBoardMeta;
 }
 
 export interface PlayerChartResponse {
@@ -989,19 +1187,22 @@ export interface PlayerChartResponse {
   games: PropGamePoint[];
 }
 
-export function fetchPropBoard(gameDate?: string): Promise<PropBoardResponse> {
+export function fetchPropBoard(gameDate?: string, signal?: AbortSignal): Promise<PropBoardResponse> {
   const qs = gameDate ? `?game_date=${encodeURIComponent(gameDate)}` : "";
-  return requestJson<PropBoardResponse>(`/api/v1/props/board${qs}`);
+  return requestJson<PropBoardResponse>(`/api/v1/props/board${qs}`, { signal });
 }
 
-export function fetchPlayerChart(params: {
-  playerId: number;
-  stat: string;
-  line: number;
-  side: "OVER" | "UNDER";
-  withoutPlayerId?: number | null;
-  limit?: number;
-}): Promise<PlayerChartResponse> {
+export function fetchPlayerChart(
+  params: {
+    playerId: number;
+    stat: string;
+    line: number;
+    side: "OVER" | "UNDER";
+    withoutPlayerId?: number | null;
+    limit?: number;
+  },
+  signal?: AbortSignal
+): Promise<PlayerChartResponse> {
   const sp = new URLSearchParams({
     player_id: String(params.playerId),
     stat: params.stat,
@@ -1012,11 +1213,19 @@ export function fetchPlayerChart(params: {
   if (params.withoutPlayerId) {
     sp.set("without_player_id", String(params.withoutPlayerId));
   }
-  return requestJson<PlayerChartResponse>(`/api/v1/props/player-chart?${sp.toString()}`);
+  return requestJson<PlayerChartResponse>(`/api/v1/props/player-chart?${sp.toString()}`, {
+    signal,
+  });
 }
 
-export function fetchPlayerProfile(playerId: number, limit = 15): Promise<PlayerProfileResponse> {
-  return requestJson<PlayerProfileResponse>(`/api/v1/players/${playerId}/profile?limit=${limit}`);
+export function fetchPlayerProfile(
+  playerId: number,
+  limit = 15,
+  signal?: AbortSignal
+): Promise<PlayerProfileResponse> {
+  return requestJson<PlayerProfileResponse>(`/api/v1/players/${playerId}/profile?limit=${limit}`, {
+    signal,
+  });
 }
 
 export interface ParlayLeg {
@@ -1044,7 +1253,6 @@ export interface ParlayLeg {
   l10_hits?: number;
   l10_total?: number;
   conviction_score: number | null;
-  est_prob?: number;
   locked: boolean;
   status?: "PENDING" | "WIN" | "LOSS" | "PUSH" | "VOID" | string;
   actual_value?: number | null;
@@ -1059,9 +1267,9 @@ export interface ParlaySuggestion {
   combined_odds: number;
   target_odds: number;
   odds_diff: number;
-  estimated_prob_pct: number;
-  implied_prob_pct: number;
-  ev_pct: number;
+  combined_odds_type?: "THEORETICAL_MULTIPLIED";
+  odds_source?: string | null;
+  probability_status?: "UNAVAILABLE";
   avg_conviction: number;
   warnings: string[];
 }
@@ -1100,7 +1308,6 @@ export interface TrackedParlayItem {
   target_odds: number | null;
   combined_odds: number;
   odds_source?: "THEORETICAL" | "ESTIMATED_FALLBACK" | "UNKNOWN" | string;
-  estimated_prob: number | null;
   stake_units: number;
   legs: ParlayLeg[];
   status: "PENDING" | "WIN" | "LOSS" | "VOID" | string;
@@ -1134,10 +1341,14 @@ export interface ParlayHistoryResponse {
   parlays: TrackedParlayItem[];
 }
 
-export function buildParlay(req: ParlayBuildRequest): Promise<ParlayBuildResponse> {
+export function buildParlay(
+  req: ParlayBuildRequest,
+  signal?: AbortSignal
+): Promise<ParlayBuildResponse> {
   return requestJson<ParlayBuildResponse>("/api/v1/props/build-parlay", {
     method: "POST",
     body: JSON.stringify(req),
+    signal,
   });
 }
 
@@ -1147,7 +1358,6 @@ export function saveTrackedParlay(
     label: string;
     target_odds?: number | null;
     combined_odds: number;
-    estimated_prob?: number | null;
     stake_units?: number;
     legs: ParlayLeg[];
   },
@@ -1160,8 +1370,11 @@ export function saveTrackedParlay(
   });
 }
 
-export function fetchTrackedParlays(limit = 100): Promise<ParlayHistoryResponse> {
-  return requestJson<ParlayHistoryResponse>(`/api/v1/props/parlays?limit=${limit}`);
+export function fetchTrackedParlays(
+  limit = 100,
+  signal?: AbortSignal
+): Promise<ParlayHistoryResponse> {
+  return requestJson<ParlayHistoryResponse>(`/api/v1/props/parlays?limit=${limit}`, { signal });
 }
 
 export function deleteTrackedParlay(

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import time
 from typing import TYPE_CHECKING, Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
 from nba_stats.agent.state import PredictionGraphState
 from nba_stats.agent.verifier import verify_analysis_numbers
+from nba_stats.api.cache_control import extract_llm_token_usage, get_usage_telemetry
 from nba_stats.config import Settings
 from nba_stats.simulator.schemas import ScenarioRequest, SimulationResult
 from nba_stats.simulator.what_if import EntityResolutionError, WhatIfSimulator
@@ -204,17 +207,60 @@ class AgentNodes:
             self._analyst_llm = build_vertex_llm(self.settings, temperature=0.1)
         return self._analyst_llm
 
+    def _remaining_agent_timeout(self, state: PredictionGraphState) -> float:
+        per_call = max(0.5, float(self.settings.chat_llm_timeout_seconds))
+        deadline = state.get("deadline_monotonic")
+        if deadline is None:
+            return min(per_call, max(0.5, float(self.settings.agent_global_deadline_seconds)))
+        rem = float(deadline) - time.monotonic()
+        if rem <= 0.05:
+            raise TimeoutError("Agent global deadline exceeded")
+        return min(per_call, rem)
+
     def parse_query(self, state: PredictionGraphState) -> dict[str, Any]:
-        structured = self.parser_llm.with_structured_output(ScenarioRequest)
-        scenario = structured.invoke(
-            [
-                SystemMessage(content=PARSER_SYSTEM_PROMPT),
-                HumanMessage(content=state["user_query"]),
-            ]
-        )
-        return {"parsed_scenario": scenario, "retry_count": 0, "verification_errors": []}
+        t0 = time.monotonic()
+        model_name = str(getattr(self.parser_llm, "model_name", None) or self.settings.vertex_model_name)
+        try:
+            timeout_s = self._remaining_agent_timeout(state)
+            structured = self.parser_llm.with_structured_output(ScenarioRequest)
+            scenario = self._invoke_llm_bounded(
+                structured.invoke,
+                [
+                    SystemMessage(content=PARSER_SYSTEM_PROMPT),
+                    HumanMessage(content=state["user_query"]),
+                ],
+                timeout_seconds=timeout_s,
+            )
+            return {
+                "parsed_scenario": scenario,
+                "retry_count": 0,
+                "verification_errors": [],
+                "deadline_exceeded": False,
+            }
+        except TimeoutError:
+            get_usage_telemetry().record_llm_turn(
+                model=model_name,
+                calls=1,
+                timed_out=True,
+                fallback_used=True,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+            )
+            return {
+                "parsed_scenario": None,
+                "resolved_ok": False,
+                "deadline_exceeded": True,
+                "clarification_message": "La consulta superó el tiempo límite del servicio de IA. Intentá nuevamente.",
+                "retry_count": 0,
+                "verification_errors": [],
+            }
 
     def resolve_entities(self, state: PredictionGraphState) -> dict[str, Any]:
+        if state.get("deadline_exceeded"):
+            return {
+                "resolved_ok": False,
+                "clarification_message": state.get("clarification_message")
+                or "La consulta superó el tiempo límite del servicio de IA. Intentá nuevamente.",
+            }
         scenario = state.get("parsed_scenario")
         if scenario is None:
             return {
@@ -289,6 +335,17 @@ class AgentNodes:
 
         return json.dumps(compact, ensure_ascii=False)
 
+    def _invoke_llm_bounded(self, fn: Any, *args: Any, timeout_seconds: float) -> Any:
+        executor = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+        future = executor.submit(fn, *args)
+        try:
+            return future.result(timeout=max(0.5, float(timeout_seconds)))
+        except concurrent.futures.TimeoutError as exc:
+            future.cancel()
+            raise TimeoutError(f"Agent LLM call timed out after {timeout_seconds:.1f}s") from exc
+        finally:
+            executor.shutdown(wait=False, cancel_futures=True)
+
     def explain_simulation_direct(
         self,
         result: SimulationResult,
@@ -298,7 +355,26 @@ class AgentNodes:
         payload_json = self._compact_ml_payload(result, extra_context=extra_context)
         errors: list[str] = []
         draft = ""
-        for _attempt in range(2):
+        t_start = time.monotonic()
+        global_deadline = t_start + max(1.0, float(self.settings.agent_global_deadline_seconds))
+        per_call_timeout = max(0.5, float(self.settings.chat_llm_timeout_seconds))
+        calls = 0
+        retries = 0
+        timed_out = False
+        had_error = False
+        calls_with_tokens = 0
+        in_tok = 0
+        out_tok = 0
+        tot_tok = 0
+        model_name = str(getattr(self.analyst_llm, "model_name", None) or self.settings.vertex_model_name)
+
+        for attempt in range(2):
+            rem = global_deadline - time.monotonic()
+            if rem <= 0.1:
+                timed_out = True
+                break
+            if attempt > 0:
+                retries += 1
             retry_hint = ""
             if errors:
                 retry_hint = (
@@ -311,12 +387,29 @@ class AgentNodes:
                 f"Salida exacta del modelo ML (JSON):\n{payload_json}"
                 f"{retry_hint}"
             )
-            resp = self.analyst_llm.invoke(
-                [
-                    SystemMessage(content=ANALYST_SYSTEM_PROMPT),
-                    HumanMessage(content=prompt),
-                ]
-            )
+            try:
+                resp = self._invoke_llm_bounded(
+                    self.analyst_llm.invoke,
+                    [
+                        SystemMessage(content=ANALYST_SYSTEM_PROMPT),
+                        HumanMessage(content=prompt),
+                    ],
+                    timeout_seconds=min(per_call_timeout, rem),
+                )
+                calls += 1
+                u = extract_llm_token_usage(resp)
+                if u is not None:
+                    calls_with_tokens += 1
+                    in_tok += u["input_tokens"]
+                    out_tok += u["output_tokens"]
+                    tot_tok += u["total_tokens"]
+            except TimeoutError:
+                timed_out = True
+                break
+            except Exception:  # noqa: BLE001
+                had_error = True
+                break
+
             draft = extract_text_content(resp.content)
             passed, errors = verify_analysis_numbers(
                 draft,
@@ -324,7 +417,34 @@ class AgentNodes:
                 extra_context=extra_context,
             )
             if passed:
+                get_usage_telemetry().record_llm_turn(
+                    model=model_name,
+                    calls=calls,
+                    retries=retries,
+                    fallback_used=False,
+                    timed_out=False,
+                    error=False,
+                    duration_ms=(time.monotonic() - t_start) * 1000.0,
+                    input_tokens=in_tok if calls_with_tokens > 0 else None,
+                    output_tokens=out_tok if calls_with_tokens > 0 else None,
+                    total_tokens=tot_tok if calls_with_tokens > 0 else None,
+                    calls_with_token_metadata=calls_with_tokens,
+                )
                 return draft, True
+
+        get_usage_telemetry().record_llm_turn(
+            model=model_name,
+            calls=calls,
+            retries=retries,
+            fallback_used=True,
+            timed_out=timed_out,
+            error=had_error,
+            duration_ms=(time.monotonic() - t_start) * 1000.0,
+            input_tokens=in_tok if calls_with_tokens > 0 else None,
+            output_tokens=out_tok if calls_with_tokens > 0 else None,
+            total_tokens=tot_tok if calls_with_tokens > 0 else None,
+            calls_with_token_metadata=calls_with_tokens,
+        )
         return format_deterministic_fallback(result), False
 
     def explain_projection(self, state: PredictionGraphState) -> dict[str, Any]:
@@ -342,14 +462,41 @@ class AgentNodes:
             f"Salida exacta del modelo ML (JSON):\n{self._compact_ml_payload(result)}"
             f"{retry_hint}"
         )
-        resp = self.analyst_llm.invoke(
-            [
-                SystemMessage(content=ANALYST_SYSTEM_PROMPT),
-                HumanMessage(content=prompt),
-            ]
-        )
-        text = extract_text_content(resp.content)
-        return {"draft_analysis": text}
+        t0 = time.monotonic()
+        model_name = str(getattr(self.analyst_llm, "model_name", None) or self.settings.vertex_model_name)
+        try:
+            timeout_s = self._remaining_agent_timeout(state)
+            resp = self._invoke_llm_bounded(
+                self.analyst_llm.invoke,
+                [
+                    SystemMessage(content=ANALYST_SYSTEM_PROMPT),
+                    HumanMessage(content=prompt),
+                ],
+                timeout_seconds=timeout_s,
+            )
+            u = extract_llm_token_usage(resp)
+            get_usage_telemetry().record_llm_turn(
+                model=model_name,
+                calls=1,
+                retries=1 if errors else 0,
+                fallback_used=False,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+                input_tokens=u["input_tokens"] if u else None,
+                output_tokens=u["output_tokens"] if u else None,
+                total_tokens=u["total_tokens"] if u else None,
+                calls_with_token_metadata=1 if u else 0,
+            )
+            text = extract_text_content(resp.content)
+            return {"draft_analysis": text, "deadline_exceeded": False}
+        except TimeoutError:
+            get_usage_telemetry().record_llm_turn(
+                model=model_name,
+                calls=1,
+                timed_out=True,
+                fallback_used=True,
+                duration_ms=(time.monotonic() - t0) * 1000.0,
+            )
+            return {"draft_analysis": "", "deadline_exceeded": True}
 
     def verify_output(self, state: PredictionGraphState) -> dict[str, Any]:
         result = state["ml_result"]

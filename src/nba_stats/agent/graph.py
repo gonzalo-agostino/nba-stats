@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from typing import Any
 
 from langgraph.graph import END, START, StateGraph
@@ -20,6 +21,11 @@ def _route_after_resolve(state: PredictionGraphState) -> str:
 def _route_after_verify(state: PredictionGraphState) -> str:
     if state.get("verification_passed"):
         return "format_final_output"
+    if state.get("deadline_exceeded"):
+        return "fallback_deterministic"
+    deadline = state.get("deadline_monotonic")
+    if deadline is not None and (float(deadline) - time.monotonic()) <= 0.1:
+        return "fallback_deterministic"
     if int(state.get("retry_count", 0)) < 2:
         return "explain_projection"
     return "fallback_deterministic"
@@ -84,7 +90,11 @@ def run_agent_query(
     settings: Settings | None = None,
     graph: Any | None = None,
 ) -> PredictionGraphState:
-    """Invoke the compiled LangGraph agent with LangSmith tracing metadata."""
+    """Invoke the agent with a shared budget for parser and analyst LLM calls.
+
+    Entity resolution and ML simulation run synchronously. The budget limits
+    further LLM wait time after those steps, rather than interrupting them.
+    """
     cfg = settings or Settings()
     if cfg.langsmith_tracing and cfg.langsmith_api_key:
         os.environ.setdefault("LANGSMITH_TRACING", "true")
@@ -92,8 +102,13 @@ def run_agent_query(
         os.environ.setdefault("LANGSMITH_PROJECT", cfg.langsmith_project)
 
     compiled = graph or build_prediction_graph(settings=cfg)
+    deadline_monotonic = time.monotonic() + max(0.5, float(cfg.agent_global_deadline_seconds))
     return compiled.invoke(
-        {"user_query": query},
+        {
+            "user_query": query,
+            "deadline_monotonic": deadline_monotonic,
+            "deadline_exceeded": False,
+        },
         config={
             "run_name": "nba-stats-agent",
             "tags": ["nba-stats", cfg.vertex_model_name],

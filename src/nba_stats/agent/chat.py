@@ -6,6 +6,7 @@ import concurrent.futures
 import json
 import logging
 import re
+import time
 import unicodedata
 from datetime import date as _date
 from typing import Any
@@ -20,6 +21,7 @@ from nba_stats.agent.chat_verifier import (
     verify_chat_reply,
 )
 from nba_stats.agent.nodes import build_vertex_llm, extract_text_content
+from nba_stats.api.cache_control import extract_llm_token_usage, get_usage_telemetry
 from nba_stats.api.injuries import InjuryService
 from nba_stats.api.odds import OddsService
 from nba_stats.api.parlay import ParlayService, build_parlay_recommendations
@@ -99,7 +101,7 @@ REGLAS DE FIDELIDAD NUMÉRICA Y HONESTIDAD ESTADÍSTICA:
   * Predicción puntual ML (ej. proyección de PTS/REB/AST).
   * Frecuencia histórica (Hit Rate L5/L10/L20).
   * Score heurístico (Conviction Score): NUNCA lo presentes como probabilidad calibrada.
-  * Probabilidad estimada heurística de combinadas: NUNCA la presentes como probabilidad calibrada.
+  * La probabilidad conjunta y el EV de combinadas no están disponibles. No los estimes ni calcules.
   * Cuota observada de bookmaker vs cuota estimada vs cuota teórica multiplicada de combinadas (NUNCA presentes cuotas multiplicadas como cuotas oficiales SGP de una casa de apuestas).
   * ROI vs Yield vs Win Rate en Paper Trading (no los mezcles ni presentes ROI pasado como garantía de rendimiento futuro).
 - Si el usuario menciona bajas de jugadores que pertenecen a OTRO equipo distinto al del jugador objetivo o al rival, igual corré la simulación con las bajas válidas y aclará de forma amable en qué equipo juega cada jugador mencionado.
@@ -602,7 +604,7 @@ def run_copilot_chat(
                 "ok": True,
                 "game_date": board.get("game_date"),
                 "combined_odds_type": "theoretical_multiplied",
-                "estimated_prob_type": "heuristic_estimate_not_calibrated",
+                "parlay_probability_status": "unavailable",
                 **res,
             }
             return _record_tool("recommend_parlay", payload)
@@ -721,7 +723,19 @@ def run_copilot_chat(
     max_hist_chars = max(500, int(settings.chat_max_history_chars))
     max_reply_chars = max(300, int(settings.chat_max_reply_chars))
     timeout_sec = max(0.5, float(settings.chat_llm_timeout_seconds))
+    global_deadline_sec = max(0.5, float(settings.chat_global_deadline_seconds))
     max_verify_retries = max(0, min(1, int(settings.chat_max_verification_retries)))
+
+    turn_start = time.monotonic()
+    deadline = turn_start + global_deadline_sec
+
+    def _remaining_timeout() -> float:
+        rem = deadline - time.monotonic()
+        if rem <= 0.05:
+            raise TimeoutError(
+                f"La consulta superó el deadline global del Copiloto ({global_deadline_sec:.1f}s)."
+            )
+        return min(timeout_sec, rem)
 
     active_llm = llm if llm is not None else build_vertex_llm(settings=settings, temperature=0.15)
     if llm is None:
@@ -752,8 +766,53 @@ def run_copilot_chat(
 
     llm_calls_used = 0
     tool_calls_used = 0
+    verify_retries_used = 0
+    calls_with_tokens = 0
+    sum_input_tokens = 0
+    sum_output_tokens = 0
+    sum_total_tokens = 0
     reply_text = ""
     llm_error_reason: str | None = None
+    timed_out = False
+    had_error = False
+
+    def _accumulate_usage(msg: Any) -> None:
+        nonlocal calls_with_tokens, sum_input_tokens, sum_output_tokens, sum_total_tokens
+        u = extract_llm_token_usage(msg)
+        if u is not None:
+            calls_with_tokens += 1
+            sum_input_tokens += u["input_tokens"]
+            sum_output_tokens += u["output_tokens"]
+            sum_total_tokens += u["total_tokens"]
+
+    def _finalize_telemetry(*, fallback_used: bool) -> dict[str, Any]:
+        duration_ms = round((time.monotonic() - turn_start) * 1000.0, 1)
+        model_name = str(getattr(active_llm, "model_name", None) or settings.vertex_model_name)
+        get_usage_telemetry().record_llm_turn(
+            model=model_name,
+            calls=llm_calls_used,
+            tool_calls=tool_calls_used,
+            retries=verify_retries_used,
+            fallback_used=fallback_used,
+            timed_out=timed_out,
+            error=had_error,
+            duration_ms=duration_ms,
+            input_tokens=sum_input_tokens if calls_with_tokens > 0 else None,
+            output_tokens=sum_output_tokens if calls_with_tokens > 0 else None,
+            total_tokens=sum_total_tokens if calls_with_tokens > 0 else None,
+            calls_with_token_metadata=calls_with_tokens,
+        )
+        return {
+            "model": model_name,
+            "llm_calls": llm_calls_used,
+            "tool_calls": tool_calls_used,
+            "retries": verify_retries_used,
+            "duration_ms": duration_ms,
+            "timed_out": timed_out,
+            "input_tokens": sum_input_tokens if calls_with_tokens > 0 else None,
+            "output_tokens": sum_output_tokens if calls_with_tokens > 0 else None,
+            "total_tokens": sum_total_tokens if calls_with_tokens > 0 else None,
+        }
 
     try:
         for _step in range(max_tool_steps):
@@ -762,9 +821,10 @@ def run_copilot_chat(
             response = _invoke_with_timeout(
                 llm_with_tools.invoke,
                 lc_messages,
-                timeout_seconds=timeout_sec,
+                timeout_seconds=_remaining_timeout(),
             )
             llm_calls_used += 1
+            _accumulate_usage(response)
             lc_messages.append(response)
             tool_calls = getattr(response, "tool_calls", None) or []
             if not tool_calls:
@@ -772,6 +832,8 @@ def run_copilot_chat(
                 break
 
             for tc in tool_calls:
+                # Enforce global deadline before each tool invocation
+                _remaining_timeout()
                 t_name = str(tc.get("name") or "")
                 t_args = tc.get("args") or {}
                 t_id = str(tc.get("id") or f"call_{tool_calls_used}")
@@ -797,7 +859,15 @@ def run_copilot_chat(
                     )
                 else:
                     try:
-                        out_str = str(tool_fn.invoke(t_args))
+                        out_str = str(
+                            _invoke_with_timeout(
+                                tool_fn.invoke,
+                                t_args,
+                                timeout_seconds=_remaining_timeout(),
+                            )
+                        )
+                    except TimeoutError:
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         logger.warning("Chat tool %s failed validation/execution: %s", t_name, exc)
                         out_str = _record_tool(
@@ -805,19 +875,24 @@ def run_copilot_chat(
                             {"ok": False, "error": f"No se pudo ejecutar la herramienta {t_name} con esos argumentos."},
                         )
                 lc_messages.append(ToolMessage(content=out_str, tool_call_id=t_id))
+            if any(record["tool"] == "recommend_parlay" for record in tool_records):
+                break
         else:
             if llm_calls_used < max_llm_calls:
                 final_resp = _invoke_with_timeout(
                     active_llm.invoke,
                     lc_messages,
-                    timeout_seconds=timeout_sec,
+                    timeout_seconds=_remaining_timeout(),
                 )
                 llm_calls_used += 1
+                _accumulate_usage(final_resp)
                 reply_text = extract_text_content(final_resp.content)
     except TimeoutError as exc:
-        logger.warning("Copilot chat LLM timed out: %s", exc)
+        timed_out = True
+        logger.warning("Copilot chat timed out / global deadline exceeded: %s", exc)
         llm_error_reason = "El modelo de lenguaje excedió el tiempo de espera; se muestra un resumen determinístico de los datos recuperados."
     except Exception:
+        had_error = True
         logger.exception("Copilot chat LLM error")
         llm_error_reason = "Ocurrió un error temporal con el modelo de lenguaje; se muestra un resumen determinístico de los datos recuperados."
 
@@ -832,37 +907,53 @@ def run_copilot_chat(
                 "No pude completar la consulta porque el servicio de IA tardó demasiado o falló temporalmente. "
                 "Intentá nuevamente en unos segundos."
             )
+        usage_summary = _finalize_telemetry(fallback_used=True)
         return {
             "reply": _redact_secrets(fallback_text, settings)[:max_reply_chars],
             "tools_used": list(dict.fromkeys(tools_used)),
             "cards": cards,
             "verification_passed": False,
             "fallback_used": True,
+            "usage": usage_summary,
         }
 
     # Deterministic numerical & statistical honesty verification + at most 1 correction retry
-    passed, errors = verify_chat_reply(reply_text, evidence)
+    if any(record["tool"] == "recommend_parlay" for record in tool_records):
+        # Recommendations are rendered from tool data. Free text can invent a
+        # probability or EV even when the numerical verifier sees no digits.
+        reply_text = render_deterministic_chat_fallback(evidence)
+        passed, errors = True, []
+    else:
+        passed, errors = verify_chat_reply(reply_text, evidence)
     fallback_used = False
 
     if not passed and max_verify_retries >= 1 and llm_calls_used < max_llm_calls:
-        correction_prompt = (
-            "ATENCIÓN — tu respuesta anterior no pasó la verificación numérica o de honestidad estadística. "
-            "Corregila estrictamente usando SOLO los datos exactos devueltos por las herramientas en este turno:\n- "
-            + "\n- ".join(errors[:8])
-        )
-        lc_messages.append(HumanMessage(content=correction_prompt))
         try:
+            retry_timeout = _remaining_timeout()
+            correction_prompt = (
+                "ATENCIÓN — tu respuesta anterior no pasó la verificación numérica o de honestidad estadística. "
+                "Corregila estrictamente usando SOLO los datos exactos devueltos por las herramientas en este turno:\n- "
+                + "\n- ".join(errors[:8])
+            )
+            lc_messages.append(HumanMessage(content=correction_prompt))
+            verify_retries_used += 1
             retry_resp = _invoke_with_timeout(
                 active_llm.invoke,
                 lc_messages,
-                timeout_seconds=timeout_sec,
+                timeout_seconds=retry_timeout,
             )
             llm_calls_used += 1
+            _accumulate_usage(retry_resp)
             retry_text = extract_text_content(retry_resp.content)
             passed, errors = verify_chat_reply(retry_text, evidence)
             if passed:
                 reply_text = retry_text
+        except TimeoutError as exc:
+            timed_out = True
+            logger.warning("Copilot verification retry hit global deadline: %s", exc)
+            passed = False
         except Exception as exc:  # noqa: BLE001
+            had_error = True
             logger.warning("Copilot verification retry failed: %s", exc)
             passed = False
 
@@ -877,10 +968,12 @@ def run_copilot_chat(
     if len(final_reply) > max_reply_chars:
         final_reply = final_reply[: max_reply_chars - 1].rstrip() + "…"
 
+    usage_summary = _finalize_telemetry(fallback_used=fallback_used)
     return {
         "reply": final_reply or "No pude generar una respuesta verificable en este momento.",
         "tools_used": list(dict.fromkeys(tools_used)),
         "cards": cards,
         "verification_passed": passed,
         "fallback_used": fallback_used,
+        "usage": usage_summary,
     }

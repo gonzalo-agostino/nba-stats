@@ -174,14 +174,23 @@ export function PropsBoardView({
   const [aiError, setAiError] = useState<string | null>(null);
 
   const lastLoadedDateRef = useRef<string | null>(null);
+  const boardAbortRef = useRef<AbortController | null>(null);
+  const boardSeqRef = useRef(0);
+  const explainSeqRef = useRef(0);
 
   async function loadBoard(targetDate?: string, silent = false) {
+    boardAbortRef.current?.abort();
+    const controller = new AbortController();
+    boardAbortRef.current = controller;
+    const seq = ++boardSeqRef.current;
+
     if (!silent) {
       setLoading(true);
       setError(null);
     }
     try {
-      const res = await fetchPropBoard(targetDate);
+      const res = await fetchPropBoard(targetDate, controller.signal);
+      if (seq !== boardSeqRef.current || controller.signal.aborted) return;
       lastLoadedDateRef.current = res.game_date;
       setBoard(res);
       onBoardLoaded?.(res);
@@ -194,11 +203,12 @@ export function PropsBoardView({
         setSelectedId(null);
       }
     } catch (err) {
+      if (seq !== boardSeqRef.current || controller.signal.aborted) return;
       if (!silent) {
         setError(err instanceof Error ? err.message : "Error cargando tablero de props.");
       }
     } finally {
-      if (!silent) {
+      if (seq === boardSeqRef.current && !silent) {
         setLoading(false);
       }
     }
@@ -246,9 +256,12 @@ export function PropsBoardView({
     if (activeDate && lastLoadedDateRef.current === activeDate) {
       return;
     }
-    // If we already have cached data for the same date, revalidate silently in background (0ms perceived load)
+    // Avoid firing an un-dated fetch that immediately races with App.tsx resolving slateDate
     const hasWarm = Boolean(board && (!activeDate || board.game_date === activeDate));
     void loadBoard(activeDate, hasWarm);
+    return () => {
+      boardAbortRef.current?.abort();
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeDate]);
 
@@ -354,12 +367,14 @@ export function PropsBoardView({
 
   // Reset interactive overrides when selecting a different prop
   useEffect(() => {
+    explainSeqRef.current += 1;
     setCustomLine(null);
     setCustomSide(null);
     setWithoutPlayerId(null);
     setCustomChart(null);
     setAiResp(null);
     setAiError(null);
+    setAiLoading(false);
   }, [selected?.id]);
 
   // Recalculate chart from backend whenever customLine, customSide, or withoutPlayerId changes
@@ -371,16 +386,20 @@ export function PropsBoardView({
       setCustomChart(null);
       return;
     }
+    const controller = new AbortController();
     let cancelled = false;
     setChartLoading(true);
-    void fetchPlayerChart({
-      playerId: selected.player_id,
-      stat: selected.stat,
-      line: customLine ?? selected.line,
-      side: customSide ?? selected.recommended_side,
-      withoutPlayerId,
-      limit: 20,
-    })
+    void fetchPlayerChart(
+      {
+        playerId: selected.player_id,
+        stat: selected.stat,
+        line: customLine ?? selected.line,
+        side: customSide ?? selected.recommended_side,
+        withoutPlayerId,
+        limit: 20,
+      },
+      controller.signal
+    )
       .then((res) => {
         if (!cancelled) setCustomChart(res);
       })
@@ -392,11 +411,13 @@ export function PropsBoardView({
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
-  }, [selected, customLine, customSide, withoutPlayerId]);
+  }, [selected?.id, customLine, customSide, withoutPlayerId]);
 
   async function handleExplain(item: PropBoardItem) {
     if (aiLoading) return;
+    const seq = ++explainSeqRef.current;
     setAiLoading(true);
     setAiError(null);
     try {
@@ -414,11 +435,15 @@ export function PropsBoardView({
         selected_line: effectiveLine,
         selected_side: effectiveSide,
       });
+      if (seq !== explainSeqRef.current) return;
       setAiResp(resp);
     } catch (err) {
+      if (seq !== explainSeqRef.current) return;
       setAiError(err instanceof Error ? err.message : "Error explicando con IA.");
     } finally {
-      setAiLoading(false);
+      if (seq === explainSeqRef.current) {
+        setAiLoading(false);
+      }
     }
   }
 

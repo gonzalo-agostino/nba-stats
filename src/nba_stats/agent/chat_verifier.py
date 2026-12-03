@@ -218,8 +218,6 @@ def extract_tool_evidence(tool_records: list[dict[str, Any]]) -> ChatToolEvidenc
             gdate = str(payload.get("game_date") or "") or None
             for p in payload.get("parlays") or []:
                 ev.add_fact(entity="parlay", metric="odds", value=p.get("combined_odds"), scenario="theoretical_parlay", source=tool_name, unit="decimal_odds", game_date=gdate)
-                ev.add_fact(entity="parlay", metric="estimated_prob", value=p.get("estimated_prob_pct"), scenario="heuristic_parlay", source=tool_name, unit="pct", game_date=gdate)
-                ev.add_fact(entity="parlay", metric="ev_pct", value=p.get("ev_pct"), scenario="heuristic_parlay", source=tool_name, unit="pct", game_date=gdate)
                 for leg in p.get("legs") or []:
                     ent = ev.register_entity(str(leg.get("player_name") or ""))
                     stat = str(leg.get("stat") or "").lower()
@@ -301,6 +299,15 @@ _UNITS_PATTERN = re.compile(
 )
 _RATE_DENOM_RE = re.compile(r"\b(?:por|per|/)\s*$", flags=re.IGNORECASE)
 
+_UNSUPPORTED_PROBABILITY_PATTERN = re.compile(
+    r"\b(?:probabilidad conjunta|ev(?:\s+estimado)?|valor esperado)"
+    r"\s*(?:de|es(?: de)?|:|=)?\s*[+-]?\d"
+    r"|\bprobabilidad(?:\s+(?:estimada|de acierto))?"
+    r"\s*(?:de|es(?: de)?|:|=)?\s*\d+(?:[.,]\d+)?\s*(?:%|por ciento)"
+    r"|\b\d+(?:[.,]\d+)?\s*(?:%|por ciento)\s+de\s+(?:probabilidad|ev)\b",
+    flags=re.IGNORECASE,
+)
+
 # Statistical honesty patterns (Section 14)
 _HONESTY_RULES: list[tuple[re.Pattern[str], str]] = [
     (
@@ -374,6 +381,9 @@ def verify_chat_reply(
     for pattern, err_msg in _HONESTY_RULES:
         if pattern.search(text):
             errors.append(err_msg)
+
+    if _UNSUPPORTED_PROBABILITY_PATTERN.search(re.sub(r"[*_`]", "", text)):
+        errors.append("Probabilidades y EV: usá las métricas observadas por separado sin estimar estos valores.")
 
     # 2. Split into lines / sentences to preserve entity context
     clauses = [c.strip() for c in re.split(r"\n+|(?<=[.!?])\s+", text) if c.strip()]
@@ -552,13 +562,19 @@ def render_deterministic_chat_fallback(
                 sections.append("**Combinadas:** no se encontraron combinaciones válidas con esos criterios.")
             else:
                 p0 = parlays[0]
+                leg_sources = {
+                    "BOOKMAKER": "cuota observada",
+                    "ESTIMATED_FALLBACK": "cuota estimada",
+                }
                 legs_txt = ", ".join(
-                    f"{lg['player_name']} {lg['side']} {lg['line']} {str(lg['stat']).upper()} (@{float(lg['odds_decimal']):.2f})"
+                    f"{lg['player_name']} {lg['side']} {lg['line']} {str(lg['stat']).upper()} "
+                    f"(@{float(lg['odds_decimal']):.2f}, {leg_sources.get(lg.get('odds_source'), 'origen desconocido')})"
                     for lg in (p0.get("legs") or [])
                 )
                 sections.append(
-                    f"**Combinada sugerida (cuota teórica multiplicada x{float(p0['combined_odds']):.2f}, "
-                    f"no es cuota oficial SGP):** {legs_txt}."
+                    f"**Combinada sugerida · cuota teórica x{float(p0['combined_odds']):.2f}.** {legs_txt}. "
+                    "La cuota resulta de multiplicar los precios individuales. "
+                    "La probabilidad conjunta y el EV no están disponibles."
                 )
 
         elif tool == "get_today_slate_and_injuries":

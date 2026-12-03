@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import inspect
 import logging
 import threading
 import time
@@ -13,7 +15,19 @@ from typing import Any
 import duckdb
 import requests
 
-from nba_stats.api.injuries import ESPN_TO_NBA_ABBR, InjuryService, normalize_name
+from nba_stats.api.cache_control import (
+    OddsCreditBudget,
+    OddsQuotaRequest,
+    SingleFlightGroup,
+    get_usage_telemetry,
+    sanitize_secret_text,
+)
+from nba_stats.api.injuries import (
+    ESPN_TO_NBA_ABBR,
+    InjuryService,
+    compute_injuries_fingerprint,
+    normalize_name,
+)
 from nba_stats.api.paper_trading import (
     EPSILON,
     GRADING_METHOD_AUTO,
@@ -28,6 +42,7 @@ from nba_stats.api.paper_trading import (
     is_dnp,
     is_game_finalized,
     is_synthetic_game_id,
+    nba_today,
     record_grading_audit,
     resolve_odds_with_source,
     settle_pick_outcome,
@@ -83,6 +98,8 @@ FULL_MARKETS: tuple[str, ...] = (
 )
 
 DEFAULT_MARKETS: tuple[str, ...] = SAVER_MARKETS
+ODDS_EVENTS_TTL_SECONDS = 300
+ODDS_NO_OFFER_RETRY_SECONDS = 300
 
 PREFERRED_BOOKMAKERS: tuple[str, ...] = (
     "fanduel",
@@ -117,14 +134,60 @@ class OddsService:
         self,
         duckdb_path: Path,
         api_key: str | None = None,
+        *,
+        min_remaining_credits: int = 25,
+        budget_hard_stop: bool = True,
+        lines_ttl_today_seconds: int = 3600,
+        lines_ttl_upcoming_seconds: int = 10_800,
+        game_odds_ttl_today_seconds: int = 1800,
+        game_odds_ttl_upcoming_seconds: int = 7200,
+        board_cache_ttl_seconds: int = 900,
     ) -> None:
         self.duckdb_path = duckdb_path
         self.api_key = (api_key or "").strip() or None
         self.requests_remaining: int | None = None
         self.requests_used: int | None = None
+        self.last_request_cost: int | None = None
+        self.lines_ttl_today_seconds = max(60, int(lines_ttl_today_seconds))
+        self.lines_ttl_upcoming_seconds = max(60, int(lines_ttl_upcoming_seconds))
+        self.game_odds_ttl_today_seconds = max(60, int(game_odds_ttl_today_seconds))
+        self.game_odds_ttl_upcoming_seconds = max(60, int(game_odds_ttl_upcoming_seconds))
+        self.board_cache_ttl_seconds = max(60, int(board_cache_ttl_seconds))
+        self.budget = OddsCreditBudget(
+            min_remaining=min_remaining_credits,
+            hard_stop_enabled=budget_hard_stop,
+        )
         self._board_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._board_cache_lock = threading.RLock()
+        self._lines_flight = SingleFlightGroup(wait_timeout_seconds=45.0)
+        self._game_odds_flight = SingleFlightGroup(wait_timeout_seconds=25.0)
+        self._board_flight = SingleFlightGroup(wait_timeout_seconds=60.0)
+        self._last_lines_meta: dict[date, dict[str, Any]] = {}
+        self._events_cache: tuple[float, list[dict[str, Any]]] | None = None
+        self._no_offer_until: dict[tuple[date, str, str], float] = {}
+        self._lines_cache_lock = threading.Lock()
+        self._thread_local = threading.local()
         self._schema_lock = threading.Lock()
         self._schema_ready = False
+
+    def _sanitize_error(self, exc: BaseException) -> str:
+        return sanitize_secret_text(str(exc), self.api_key)
+
+    def clear_board_cache(self) -> None:
+        with self._board_cache_lock:
+            self._board_cache.clear()
+
+    def cache_info(self) -> dict[str, Any]:
+        with self._board_cache_lock:
+            board_entries = len(self._board_cache)
+        return {
+            "board_cache_entries": board_entries,
+            "board_cache_ttl_seconds": self.board_cache_ttl_seconds,
+            "lines_ttl_today_seconds": self.lines_ttl_today_seconds,
+            "lines_ttl_upcoming_seconds": self.lines_ttl_upcoming_seconds,
+            "game_odds_ttl_today_seconds": self.game_odds_ttl_today_seconds,
+            "game_odds_ttl_upcoming_seconds": self.game_odds_ttl_upcoming_seconds,
+        }
 
     def _connect_rw(self) -> duckdb.DuckDBPyConnection:
         con = duckdb.connect(str(self.duckdb_path))
@@ -135,33 +198,94 @@ class OddsService:
                     self._schema_ready = True
         return con
 
-    def _update_quota_headers(self, resp: requests.Response) -> None:
-        rem = resp.headers.get("x-requests-remaining")
-        used = resp.headers.get("x-requests-used")
-        if rem is not None:
-            try:
-                self.requests_remaining = int(float(rem))
-            except ValueError:
-                pass
-        if used is not None:
-            try:
-                self.requests_used = int(float(used))
-            except ValueError:
-                pass
+    def _update_quota_headers(
+        self,
+        resp: requests.Response,
+        *,
+        operation: str = "odds_api",
+        request: OddsQuotaRequest,
+    ) -> None:
+        updated = self.budget.update_from_headers(
+            resp.headers,
+            operation=operation,
+            request=request,
+        )
+        self._update_quota_summary(updated)
+
+    def _update_quota_summary(self, updated: dict[str, int | None]) -> None:
+        if updated["requests_remaining"] is not None:
+            self.requests_remaining = updated["requests_remaining"]
+        if updated["requests_used"] is not None:
+            self.requests_used = updated["requests_used"]
+        if updated["last_request_cost"] is not None:
+            self.last_request_cost = updated["last_request_cost"]
 
     def _fetch_events(self) -> list[dict[str, Any]]:
         """List upcoming NBA events from The Odds API (costs 0 credits)."""
         if not self.api_key:
             raise ValueError("Falta configurar THE_ODDS_API_KEY en el archivo .env.")
-        resp = requests.get(
-            f"{ODDS_API_BASE}/events",
-            params={"apiKey": self.api_key},
-            timeout=12,
-        )
-        self._update_quota_headers(resp)
-        resp.raise_for_status()
-        data = resp.json()
-        return data if isinstance(data, list) else []
+        telemetry = get_usage_telemetry()
+        t0 = time.perf_counter()
+        quota_request = self.budget.begin_request()
+        try:
+            resp = requests.get(
+                f"{ODDS_API_BASE}/events",
+                params={"apiKey": self.api_key},
+                timeout=12,
+            )
+            self._update_quota_headers(resp, operation="list_events", request=quota_request)
+            resp.raise_for_status()
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=True,
+            )
+            data = resp.json()
+            return data if isinstance(data, list) else []
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            is_429 = status == 429
+            safe_msg = self._sanitize_error(exc)
+            if is_429:
+                self.budget.record_rate_limited("list_events")
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=False,
+                rate_limited=is_429,
+                error=safe_msg,
+            )
+            raise requests.HTTPError(safe_msg, response=exc.response) from None
+        except requests.Timeout as exc:
+            safe_msg = self._sanitize_error(exc)
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=False,
+                timed_out=True,
+                error=safe_msg,
+            )
+            raise requests.Timeout(safe_msg) from None
+        except requests.RequestException as exc:
+            safe_msg = self._sanitize_error(exc)
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=False,
+                timed_out=False,
+                error=safe_msg,
+            )
+            raise requests.RequestException(safe_msg) from None
+        except Exception as exc:  # noqa: BLE001
+            safe_msg = self._sanitize_error(exc)
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=False,
+                timed_out=False,
+                error=safe_msg,
+            )
+            raise RuntimeError(safe_msg) from None
 
     def _fetch_event_props(
         self,
@@ -171,19 +295,72 @@ class OddsService:
         """Fetch player prop lines for a single NBA event (US books, decimal odds)."""
         if not self.api_key:
             raise ValueError("Falta configurar THE_ODDS_API_KEY en el archivo .env.")
-        resp = requests.get(
-            f"{ODDS_API_BASE}/events/{event_id}/odds",
-            params={
-                "apiKey": self.api_key,
-                "regions": "us",
-                "markets": ",".join(markets),
-                "oddsFormat": "decimal",
-            },
-            timeout=15,
-        )
-        self._update_quota_headers(resp)
-        resp.raise_for_status()
-        return resp.json()
+        telemetry = get_usage_telemetry()
+        t0 = time.perf_counter()
+        self._thread_local.last_response_headers = None
+        try:
+            resp = requests.get(
+                f"{ODDS_API_BASE}/events/{event_id}/odds",
+                params={
+                    "apiKey": self.api_key,
+                    "regions": "us",
+                    "markets": ",".join(markets),
+                    "oddsFormat": "decimal",
+                },
+                timeout=15,
+            )
+            self._thread_local.last_response_headers = resp.headers
+            resp.raise_for_status()
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=True,
+            )
+            return resp.json()
+        except requests.HTTPError as exc:
+            status = exc.response.status_code if exc.response is not None else None
+            is_429 = status == 429
+            safe_msg = self._sanitize_error(exc)
+            if is_429:
+                self.budget.record_rate_limited(f"event_props:{event_id}")
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=False,
+                rate_limited=is_429,
+                error=safe_msg,
+            )
+            raise requests.HTTPError(safe_msg, response=exc.response) from None
+        except requests.Timeout as exc:
+            safe_msg = self._sanitize_error(exc)
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=False,
+                timed_out=True,
+                error=safe_msg,
+            )
+            raise requests.Timeout(safe_msg) from None
+        except requests.RequestException as exc:
+            safe_msg = self._sanitize_error(exc)
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=False,
+                timed_out=False,
+                error=safe_msg,
+            )
+            raise requests.RequestException(safe_msg) from None
+        except Exception as exc:  # noqa: BLE001
+            safe_msg = self._sanitize_error(exc)
+            telemetry.record_request(
+                "the_odds_api",
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                ok=False,
+                timed_out=False,
+                error=safe_msg,
+            )
+            raise RuntimeError(safe_msg) from None
 
     def _fetch_espn_game_odds(self, target_date: date) -> list[tuple[Any, ...]]:
         """Fetch 100% FREE NBA game spreads & totals from ESPN public scoreboard JSON (0 credits)."""
@@ -247,40 +424,117 @@ class OddsService:
                 )
         return rows
 
+    def _game_odds_ttl_for_date(self, target_date: date) -> int | None:
+        today = nba_today()
+        if target_date < today:
+            return None  # Historical dates: never auto-refresh
+        if target_date == today:
+            return self.game_odds_ttl_today_seconds
+        return self.game_odds_ttl_upcoming_seconds
+
+    def _lines_ttl_for_date(self, target_date: date) -> int | None:
+        today = nba_today()
+        if target_date < today:
+            return None  # Historical dates: never auto-refresh paid lines
+        if target_date == today:
+            return self.lines_ttl_today_seconds
+        return self.lines_ttl_upcoming_seconds
+
+    def _cache_shared_espn_game_odds(self, target_date: date, rows: list[tuple[Any, ...]]) -> int:
+        if not rows:
+            return 0
+        with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+            con.executemany(
+                """
+                INSERT OR REPLACE INTO game_odds (
+                    game_date, event_id, home_team, away_team, bookmaker,
+                    spread_home, spread_away, total_points, fetched_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                rows,
+            )
+        return len(rows)
+
     def fetch_and_cache_game_odds(
         self,
         target_date: date,
         force_refresh: bool = False,
     ) -> int:
-        """Fetch and cache FREE Vegas spreads & totals from ESPN in DuckDB game_odds (0 credits)."""
+        """Fetch and cache FREE Vegas spreads & totals from ESPN in DuckDB game_odds (0 credits).
+
+        Uses single-flight coalescing, differentiated TTL, and stale-if-error preservation.
+        """
+        telemetry = get_usage_telemetry()
+        ttl = self._game_odds_ttl_for_date(target_date)
         with self._connect_rw() as con:
-            existing = int(
-                con.execute(
-                    "SELECT COUNT(*) FROM game_odds WHERE game_date = ?",
-                    [target_date],
-                ).fetchall()[0][0]
-            )
-            if existing > 0 and not force_refresh:
+            row = con.execute(
+                "SELECT COUNT(*), MAX(fetched_at) FROM game_odds WHERE game_date = ?",
+                [target_date],
+            ).fetchone()
+            existing = int(row[0]) if row else 0
+            last_fetched = row[1] if row else None
+
+        if existing > 0 and not force_refresh:
+            if ttl is None:
+                telemetry.record_cache_hit("espn_scoreboard")
+                return existing
+            if isinstance(last_fetched, datetime):
+                age_s = max(0.0, (utc_now_naive() - last_fetched).total_seconds())
+                if age_s < ttl:
+                    telemetry.record_cache_hit("espn_scoreboard")
+                    return existing
+            else:
+                telemetry.record_cache_hit("espn_scoreboard")
                 return existing
 
-        try:
-            rows = self._fetch_espn_game_odds(target_date)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Failed fetching free ESPN game spreads/totals: %s", exc)
-            return 0
+        if ttl is None and not force_refresh:
+            return existing
 
-        if rows:
-            with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
-                con.executemany(
-                    """
-                    INSERT OR REPLACE INTO game_odds (
-                        game_date, event_id, home_team, away_team, bookmaker,
-                        spread_home, spread_away, total_points, fetched_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows,
+        flight_key = f"game_odds:{target_date.isoformat()}:{'force' if force_refresh else 'normal'}"
+
+        def _do_fetch() -> int:
+            t0 = time.perf_counter()
+            try:
+                rows = self._fetch_espn_game_odds(target_date)
+                telemetry.record_request(
+                    "espn_scoreboard",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=True,
                 )
-        return len(rows)
+            except Exception as exc:  # noqa: BLE001
+                telemetry.record_request(
+                    "espn_scoreboard",
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    ok=False,
+                    timed_out=isinstance(exc, requests.Timeout),
+                    error=str(exc),
+                )
+                logger.warning("Failed fetching free ESPN game spreads/totals: %s", exc)
+                if existing > 0:
+                    telemetry.record_stale_served("espn_scoreboard")
+                return existing
+
+            if rows:
+                with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+                    con.executemany(
+                        """
+                        INSERT OR REPLACE INTO game_odds (
+                            game_date, event_id, home_team, away_team, bookmaker,
+                            spread_home, spread_away, total_points, fetched_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        rows,
+                    )
+                return len(rows)
+            # Empty response never invalidates existing cached spreads/totals
+            return existing
+
+        count, _dedup = self._game_odds_flight.do(
+            flight_key,
+            _do_fetch,
+            on_dedup=lambda: telemetry.record_deduplicated("espn_scoreboard"),
+        )
+        return count
 
     def get_game_odds_for_date(self, target_date: date) -> dict[str, dict[str, Any]]:
         """Return cached spreads & totals indexed by event_id AND 'AWAY@HOME' abbreviation key."""
@@ -312,6 +566,78 @@ class OddsService:
         """Convert UTC ISO commence_time to US Eastern NBA schedule date via zoneinfo (EST/EDT)."""
         return event_nba_date(commence_time_iso)
 
+    def get_lines_freshness(self, target_date: date) -> dict[str, Any]:
+        """Inspect DuckDB prop_lines freshness metadata for target_date."""
+        with self._connect_rw() as con:
+            row = con.execute(
+                "SELECT COUNT(*), MAX(fetched_at) FROM prop_lines WHERE game_date = ?",
+                [target_date],
+            ).fetchone()
+        cnt = int(row[0]) if row else 0
+        last_fetched = row[1] if row else None
+        age_seconds: float | None = None
+        fetched_at_iso: str | None = None
+        if isinstance(last_fetched, datetime):
+            age_seconds = round(max(0.0, (utc_now_naive() - last_fetched).total_seconds()), 1)
+            fetched_at_iso = last_fetched.replace(tzinfo=UTC).isoformat()
+
+        ttl = self._lines_ttl_for_date(target_date)
+        last_meta = self._last_lines_meta.get(target_date) or {}
+        if cnt == 0:
+            freshness = "unavailable"
+            stale = True
+        elif last_meta.get("partial"):
+            freshness = "partial"
+            stale = bool(ttl is not None and age_seconds is not None and age_seconds >= ttl)
+        elif ttl is not None and age_seconds is not None and age_seconds >= ttl:
+            freshness = "stale"
+            stale = True
+        else:
+            freshness = "fresh"
+            stale = False
+
+        return {
+            "count": cnt,
+            "fetched_at": fetched_at_iso,
+            "age_seconds": age_seconds,
+            "ttl_seconds": ttl,
+            "freshness": freshness,
+            "stale": stale,
+            "partial": bool(last_meta.get("partial", False)),
+            "budget_blocked": bool(last_meta.get("budget_blocked", False)),
+            "rate_limited": bool(last_meta.get("rate_limited", False)),
+        }
+
+    def _inspect_cached_market_coverage(
+        self, target_date: date,
+    ) -> tuple[int, dict[tuple[str, str], datetime]]:
+        """Return the row count and latest complete quote per event and stat."""
+        with self._connect_rw() as con:
+            rows = con.execute(
+                """
+                SELECT event_id, stat, COUNT(*),
+                       MAX(fetched_at) FILTER (WHERE over_odds IS NOT NULL AND under_odds IS NOT NULL)
+                FROM prop_lines WHERE game_date = ? GROUP BY event_id, stat
+                """,
+                [target_date],
+            ).fetchall()
+        return sum(row[2] for row in rows), {
+            (row[0], row[1]): row[3] for row in rows if row[3] is not None
+        }
+
+    def _list_prop_events(self, force_refresh: bool) -> list[dict[str, Any]]:
+        def fetch() -> list[dict[str, Any]]:
+            if not force_refresh and self._events_cache is not None:
+                expires_at, cached = self._events_cache
+                if time.monotonic() < expires_at:
+                    return cached
+            events = self._fetch_events()
+            self._events_cache = (time.monotonic() + ODDS_EVENTS_TTL_SECONDS, events)
+            return events
+
+        events, _ = self._lines_flight.do(f"events:{force_refresh}", fetch)
+        return events
+
     def fetch_and_cache_lines(
         self,
         target_date: date,
@@ -320,119 +646,375 @@ class OddsService:
     ) -> tuple[int, bool]:
         """Fetch prop lines for target_date from The Odds API and persist in DuckDB prop_lines.
 
+        Guarantees (Fase 0.5):
+        - Single-flight coalescing avoids duplicate paid calls under concurrency.
+        - Per-market coverage & differentiated TTL (e.g. upgrading saver -> full fetches missing markets).
+        - Conservative OddsCreditBudget guard with unreconciled-spend tracking on missing headers/timeouts.
+        - HTTP 429 aborts the event loop immediately without retry storms.
+        - Outcomes grouped per (player, threshold) so quotes never cross thresholds.
+        - Partial/empty 200 responses preserve existing valid quotes and their original observation timestamps.
+        - All error logs/telemetry/exceptions are sanitized so API keys are never exposed.
+
         Returns (num_lines_available, used_cache).
         """
-        with self._connect_rw() as con:
-            existing_cnt = int(
-                con.execute(
-                    "SELECT COUNT(*) FROM prop_lines WHERE game_date = ?",
-                    [target_date],
-                ).fetchall()[0][0]
-            )
-            if existing_cnt > 0 and not force_refresh:
-                return existing_cnt, True
+        telemetry = get_usage_telemetry()
+        ttl = self._lines_ttl_for_date(target_date)
+        flight_key = f"lines:{target_date.isoformat()}:{','.join(sorted(markets))}:{force_refresh}"
 
-        events = self._fetch_events()
-        matching_events = [
-            ev
-            for ev in events
-            if self._event_local_date(str(ev.get("commence_time") or "")) == target_date
-        ]
+        def _do_fetch() -> tuple[int, bool]:
+            cur_cnt, coverage = self._inspect_cached_market_coverage(target_date)
+            if not force_refresh and (ttl is None or (cur_cnt > 0 and not self.api_key)):
+                telemetry.record_cache_hit("the_odds_api")
+                return cur_cnt, True
 
-        now_ts = utc_now_naive()
-        rows_to_insert: list[tuple[Any, ...]] = []
-
-        for ev in matching_events:
-            event_id = str(ev.get("id") or "")
-            home_team = str(ev.get("home_team") or "")
-            away_team = str(ev.get("away_team") or "")
-            if not event_id:
-                continue
             try:
-                odds_payload = self._fetch_event_props(event_id, markets=markets)
+                events = self._list_prop_events(force_refresh)
             except requests.RequestException as exc:
-                logger.warning("Failed fetching props for event %s: %s", event_id, exc)
-                continue
+                safe_err = self._sanitize_error(exc)
+                logger.warning("Failed listing events from The Odds API: %s", safe_err)
+                if cur_cnt > 0:
+                    telemetry.record_stale_served("the_odds_api")
+                    self._last_lines_meta[target_date] = {
+                        "partial": False,
+                        "budget_blocked": False,
+                        "rate_limited": bool(
+                            isinstance(exc, requests.HTTPError)
+                            and exc.response is not None
+                            and exc.response.status_code == 429
+                        ),
+                    }
+                    return cur_cnt, True
+                raise
 
-            bookmakers = odds_payload.get("bookmakers") or []
-            # Pick best available bookmaker per (player, stat)
-            bookmakers_sorted = sorted(
-                bookmakers,
-                key=lambda b: (
-                    PREFERRED_BOOKMAKERS.index(str(b.get("key") or "").lower())
-                    if str(b.get("key") or "").lower() in PREFERRED_BOOKMAKERS
-                    else 99
-                ),
-            )
-
-            seen_player_stat: set[tuple[str, str]] = set()
-            for bm in bookmakers_sorted:
-                bm_key = str(bm.get("key") or "unknown").lower()
-                for market in bm.get("markets") or []:
-                    m_key = str(market.get("key") or "")
-                    stat = MARKET_TO_STAT.get(m_key)
-                    if not stat:
+            now_ts = utc_now_naive()
+            now_mono = time.monotonic()
+            with self._lines_cache_lock:
+                self._no_offer_until = {
+                    key: expires for key, expires in self._no_offer_until.items() if expires > now_mono
+                }
+                no_offer = set(self._no_offer_until)
+            event_requests: list[tuple[dict[str, Any], tuple[str, ...]]] = []
+            missing_event_markets: set[tuple[str, str]] = set()
+            for ev in events:
+                event_id = str(ev.get("id") or "")
+                if not event_id or self._event_local_date(str(ev.get("commence_time") or "")) != target_date:
+                    continue
+                needed: list[str] = []
+                for market in markets:
+                    stat = MARKET_TO_STAT.get(market)
+                    if stat is None:
                         continue
-                    # Group Over/Under outcomes by player description
-                    by_player: dict[str, dict[str, Any]] = {}
-                    for out in market.get("outcomes") or []:
-                        p_name = str(out.get("description") or "").strip()
-                        side = str(out.get("name") or "").strip().lower()
-                        point = out.get("point")
-                        price = out.get("price")
-                        if not p_name or point is None or price is None:
-                            continue
-                        p_norm = normalize_name(p_name)
-                        entry = by_player.setdefault(
-                            p_norm,
-                            {
-                                "player_name": p_name,
-                                "line": float(point),
-                                "over_odds": None,
-                                "under_odds": None,
-                            },
-                        )
-                        if side == "over":
-                            entry["over_odds"] = float(price)
-                            entry["line"] = float(point)
-                        elif side == "under":
-                            entry["under_odds"] = float(price)
+                    if not force_refresh and (target_date, event_id, market) in no_offer:
+                        missing_event_markets.add((event_id, market))
+                        continue
+                    observed_at = coverage.get((event_id, stat))
+                    if force_refresh or observed_at is None or (
+                        ttl is not None and (now_ts - observed_at).total_seconds() >= ttl
+                    ):
+                        needed.append(market)
+                if needed:
+                    event_requests.append((ev, tuple(needed)))
+            if not force_refresh and not event_requests:
+                telemetry.record_cache_hit("the_odds_api")
+                return cur_cnt, True
 
-                    for p_norm, entry in by_player.items():
-                        if (p_norm, stat) in seen_player_stat:
-                            continue
-                        seen_player_stat.add((p_norm, stat))
-                        rows_to_insert.append(
-                            (
-                                target_date,
-                                event_id,
-                                home_team,
-                                away_team,
-                                bm_key,
-                                entry["player_name"],
-                                p_norm,
-                                stat,
-                                entry["line"],
-                                entry["over_odds"],
-                                entry["under_odds"],
-                                now_ts,
-                            )
-                        )
+            telemetry.record_cache_miss("the_odds_api")
+            candidate_rows: list[tuple[Any, ...]] = []
+            events_expected = len(event_requests)
+            events_fetched = 0
+            events_failed = 0
+            budget_blocked = False
+            rate_limited = False
+            had_incomplete_selection = False
 
-        if rows_to_insert:
-            with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
-                con.executemany(
-                    """
-                    INSERT OR REPLACE INTO prop_lines (
-                        game_date, event_id, home_team, away_team, bookmaker,
-                        player_name, player_name_norm, stat, line, over_odds, under_odds, fetched_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    rows_to_insert,
+            for ev, fetch_markets in event_requests:
+                event_id = str(ev["id"])
+                home_team = str(ev.get("home_team") or "")
+                away_team = str(ev.get("away_team") or "")
+                estimated_cost_per_event = len(fetch_markets)
+                allowed, reject_reason = self.budget.try_reserve(
+                    estimated_cost_per_event,
+                    operation=f"event_props:{event_id}",
                 )
-            self._board_cache.clear()
+                if not allowed:
+                    logger.warning(
+                        "Stopping Odds API prop fetch for %s (%s): %s",
+                        target_date,
+                        event_id,
+                        reject_reason,
+                    )
+                    budget_blocked = True
+                    break
 
-        return len(rows_to_insert), False
+                self._thread_local.last_response_headers = None
+                quota_request = self.budget.begin_request()
+                try:
+                    odds_payload = self._fetch_event_props(event_id, markets=fetch_markets)
+                    events_fetched += 1
+                except requests.HTTPError as exc:
+                    events_failed += 1
+                    status_code = exc.response.status_code if exc.response is not None else None
+                    logger.warning(
+                        "HTTP %s fetching props for event %s: %s",
+                        status_code,
+                        event_id,
+                        self._sanitize_error(exc),
+                    )
+                    if status_code == 429:
+                        rate_limited = True
+                        break
+                    continue
+                except requests.RequestException as exc:
+                    events_failed += 1
+                    logger.warning(
+                        "Failed fetching props for event %s: %s",
+                        event_id,
+                        self._sanitize_error(exc),
+                    )
+                    continue
+                finally:
+                    updated = self.budget.reconcile_reservation(
+                        estimated_cost_per_event,
+                        headers=getattr(self._thread_local, "last_response_headers", None),
+                        consumed_uncertain=True,
+                        operation=f"event_props:{event_id}",
+                        request=quota_request,
+                    )
+                    self._update_quota_summary(updated)
+
+                bookmakers = odds_payload.get("bookmakers")
+                if not isinstance(bookmakers, list):
+                    events_failed += 1
+                    continue
+                observed_at = utc_now_naive()
+
+                bookmakers_sorted = sorted(
+                    bookmakers,
+                    key=lambda b: (
+                        PREFERRED_BOOKMAKERS.index(str(b.get("key") or "").lower())
+                        if str(b.get("key") or "").lower() in PREFERRED_BOOKMAKERS
+                        else 99
+                    ),
+                )
+
+                complete_markets: set[str] = set()
+                seen_player_stat: set[tuple[str, str]] = set()
+                for bm in bookmakers_sorted:
+                    bm_key = str(bm.get("key") or "unknown").lower()
+                    for market in bm.get("markets") or []:
+                        m_key = str(market.get("key") or "")
+                        stat = MARKET_TO_STAT.get(m_key)
+                        if not stat or m_key not in fetch_markets:
+                            continue
+
+                        # Group strictly by (player_norm, exact_threshold) so quotes never mix thresholds
+                        by_player_line: dict[tuple[str, float], dict[str, Any]] = {}
+                        for out in market.get("outcomes") or []:
+                            p_name = str(out.get("description") or "").strip()
+                            side = str(out.get("name") or "").strip().lower()
+                            point = out.get("point")
+                            price = out.get("price")
+                            if not p_name or point is None or price is None:
+                                continue
+                            p_norm = normalize_name(p_name)
+                            line_val = round(float(point), 4)
+                            entry = by_player_line.setdefault(
+                                (p_norm, line_val),
+                                {
+                                    "player_name": p_name,
+                                    "line": line_val,
+                                    "over_odds": None,
+                                    "under_odds": None,
+                                },
+                            )
+                            if side == "over":
+                                entry["over_odds"] = float(price)
+                            elif side == "under":
+                                entry["under_odds"] = float(price)
+
+                        # Pick best threshold per player: prefer complete (both sides), else deterministic
+                        candidates_by_player: dict[str, list[dict[str, Any]]] = {}
+                        for (p_norm, _lv), entry in by_player_line.items():
+                            candidates_by_player.setdefault(p_norm, []).append(entry)
+
+                        for p_norm, cands in candidates_by_player.items():
+                            if (p_norm, stat) in seen_player_stat:
+                                continue
+                            cands.sort(
+                                key=lambda e: (
+                                    1 if (e["over_odds"] is not None and e["under_odds"] is not None) else 0,
+                                    -abs(
+                                        (e["over_odds"] or 1.91) - (e["under_odds"] or 1.91)
+                                    ),
+                                    -e["line"],
+                                ),
+                                reverse=True,
+                            )
+                            best = cands[0]
+                            if best["over_odds"] is None or best["under_odds"] is None:
+                                had_incomplete_selection = True
+                            else:
+                                complete_markets.add(m_key)
+                            seen_player_stat.add((p_norm, stat))
+                            candidate_rows.append(
+                                (
+                                    target_date,
+                                    event_id,
+                                    home_team,
+                                    away_team,
+                                    bm_key,
+                                    best["player_name"],
+                                    p_norm,
+                                    stat,
+                                    best["line"],
+                                    best["over_odds"],
+                                    best["under_odds"],
+                                    observed_at,
+                                )
+                            )
+                # An absent offer can reappear. Back off only the affected pair
+                # and preserve the previous quote and its observation timestamp.
+                with self._lines_cache_lock:
+                    for market in fetch_markets:
+                        key = (target_date, event_id, market)
+                        if market in complete_markets:
+                            self._no_offer_until.pop(key, None)
+                        else:
+                            missing_event_markets.add((event_id, market))
+                            self._no_offer_until[key] = time.monotonic() + ODDS_NO_OFFER_RETRY_SECONDS
+
+            # Merge candidate rows against existing DuckDB rows preserving valid quotes & observation times
+            rows_to_upsert: list[tuple[Any, ...]] = []
+            if candidate_rows:
+                with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+                    existing_rows = con.execute(
+                        """
+                        SELECT event_id, bookmaker, player_name_norm, stat, line, over_odds, under_odds, fetched_at
+                        FROM prop_lines
+                        WHERE game_date = ?
+                        """,
+                        [target_date],
+                    ).fetchall()
+                    existing_by_pk: dict[tuple[str, str, str, str], dict[str, Any]] = {
+                        (str(r[0]), str(r[1]), str(r[2]), str(r[3])): {
+                            "line": float(r[4]),
+                            "over_odds": float(r[5]) if r[5] is not None else None,
+                            "under_odds": float(r[6]) if r[6] is not None else None,
+                            "fetched_at": r[7],
+                        }
+                        for r in existing_rows
+                    }
+
+                    for row in candidate_rows:
+                        (
+                            gdate,
+                            ev_id,
+                            h_team,
+                            a_team,
+                            bm_k,
+                            p_name,
+                            p_norm,
+                            st,
+                            new_line,
+                            new_over,
+                            new_under,
+                            obs_ts,
+                        ) = row
+                        pk = (ev_id, bm_k, p_norm, st)
+                        old = existing_by_pk.get(pk)
+                        new_complete = (new_over is not None) and (new_under is not None)
+
+                        if old is None:
+                            rows_to_upsert.append(row)
+                            continue
+
+                        same_threshold = abs(float(new_line) - float(old["line"])) < 1e-6
+                        old_complete = (old["over_odds"] is not None) and (old["under_odds"] is not None)
+
+                        if old["fetched_at"] > obs_ts:
+                            continue
+                        if new_complete:
+                            rows_to_upsert.append(row)
+                        elif same_threshold:
+                            preserved_old_side = (
+                                (new_over is None and old["over_odds"] is not None)
+                                or (new_under is None and old["under_odds"] is not None)
+                            )
+                            merged_over = new_over if new_over is not None else old["over_odds"]
+                            merged_under = new_under if new_under is not None else old["under_odds"]
+                            # Never advance observation timestamp when preserving an older quote
+                            eff_ts = old["fetched_at"] if preserved_old_side else obs_ts
+                            had_incomplete_selection = True
+                            rows_to_upsert.append(
+                                (
+                                    gdate,
+                                    ev_id,
+                                    h_team,
+                                    a_team,
+                                    bm_k,
+                                    p_name,
+                                    p_norm,
+                                    st,
+                                    new_line,
+                                    merged_over,
+                                    merged_under,
+                                    eff_ts,
+                                )
+                            )
+                        else:
+                            # Different threshold & incomplete payload: never copy odds across thresholds!
+                            had_incomplete_selection = True
+                            if old_complete:
+                                # Preserve complete existing row at its valid threshold & observation time
+                                continue
+                            rows_to_upsert.append(row)
+
+                    if rows_to_upsert:
+                        con.executemany(
+                            """
+                            INSERT OR REPLACE INTO prop_lines (
+                                game_date, event_id, home_team, away_team, bookmaker,
+                                player_name, player_name_norm, stat, line, over_odds, under_odds, fetched_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            rows_to_upsert,
+                        )
+
+            is_partial = bool(
+                events_failed > 0
+                or budget_blocked
+                or rate_limited
+                or had_incomplete_selection
+                or missing_event_markets
+                or (events_expected > 0 and events_fetched < events_expected)
+            )
+            self._last_lines_meta[target_date] = {
+                "partial": is_partial,
+                "events_expected": events_expected,
+                "events_fetched": events_fetched,
+                "events_failed": events_failed,
+                "budget_blocked": budget_blocked,
+                "rate_limited": rate_limited,
+                "missing_markets": sorted({market for _, market in missing_event_markets}),
+                "missing_event_markets": sorted(missing_event_markets),
+            }
+
+            if rows_to_upsert:
+                self.clear_board_cache()
+                return len(rows_to_upsert), False
+
+            # Empty or fully degraded fetch: preserve existing valid cached lines!
+            if cur_cnt > 0:
+                telemetry.record_stale_served("the_odds_api")
+                return cur_cnt, True
+            return 0, False
+
+        result, _dedup = self._lines_flight.do(
+            flight_key,
+            _do_fetch,
+            on_dedup=lambda: telemetry.record_deduplicated("the_odds_api"),
+        )
+        return result
 
     def get_lines_for_date(self, target_date: date) -> list[dict[str, Any]]:
         """Return latest deduplicated cached prop lines per (player, stat) for a given date."""
@@ -475,6 +1057,58 @@ class OddsService:
             }
             for r in rows
         ]
+
+    @staticmethod
+    def _simulate_team_fast(
+        simulator: WhatIfSimulator,
+        *,
+        team_id: int,
+        opponent_team_id: int,
+        out_player_ids: list[int],
+        opponent_out_player_ids: list[int],
+        is_back_to_back: bool,
+        is_home: bool,
+        limit: int = 10,
+        game_date_str: str | None = None,
+    ) -> dict[str, Any]:
+        """Invoke simulate_team skipping unused TreeSHAP/base projections when supported."""
+        kwargs: dict[str, Any] = {
+            "team_id": team_id,
+            "opponent_team_id": opponent_team_id,
+            "out_player_ids": out_player_ids,
+            "opponent_out_player_ids": opponent_out_player_ids,
+            "is_back_to_back": is_back_to_back,
+            "is_home": is_home,
+            "limit": limit,
+        }
+        try:
+            sig = inspect.signature(simulator.simulate_team)
+            has_varkw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+            )
+            if has_varkw or "include_shap" in sig.parameters:
+                kwargs["include_shap"] = False
+            if has_varkw or "include_base" in sig.parameters:
+                kwargs["include_base"] = False
+            if (has_varkw or "game_date" in sig.parameters) and game_date_str:
+                kwargs["game_date"] = game_date_str
+        except (TypeError, ValueError):
+            pass
+        return simulator.simulate_team(**kwargs)
+
+    @staticmethod
+    def _team_has_matched_lines(
+        simulator: WhatIfSimulator,
+        team_id: int,
+        lines_by_player: dict[str, list[dict[str, Any]]],
+        limit: int = 10,
+    ) -> bool:
+        if not hasattr(simulator, "get_team_roster"):
+            return True
+        roster = simulator.get_team_roster(team_id=team_id, limit=limit)
+        if not roster:
+            return True
+        return any(normalize_name(str(pname)) in lines_by_player for _pid, pname, _pos, _emin in roster)
 
     def _resolve_out_player_ids(
         self,
@@ -568,6 +1202,13 @@ class OddsService:
             away_id = int(g["away_team_id"])
             home_id = int(g["home_team_id"])
 
+            # Skip full ML simulations for games with zero matched prop lines
+            if not (
+                self._team_has_matched_lines(simulator, away_id, lines_by_player, limit=10)
+                or self._team_has_matched_lines(simulator, home_id, lines_by_player, limit=10)
+            ):
+                continue
+
             # Auto-detect official ESPN OUT players for both teams via fast cached roster lookup
             away_outs = self._resolve_out_player_ids(
                 simulator=simulator,
@@ -588,7 +1229,8 @@ class OddsService:
                 limit=10,
             )
 
-            away_payload = simulator.simulate_team(
+            away_payload = self._simulate_team_fast(
+                simulator,
                 team_id=away_id,
                 opponent_team_id=home_id,
                 out_player_ids=away_outs,
@@ -596,8 +1238,10 @@ class OddsService:
                 is_back_to_back=bool(g.get("away_b2b", False)),
                 is_home=False,
                 limit=10,
+                game_date_str=ref_date.isoformat(),
             )
-            home_payload = simulator.simulate_team(
+            home_payload = self._simulate_team_fast(
+                simulator,
                 team_id=home_id,
                 opponent_team_id=away_id,
                 out_player_ids=home_outs,
@@ -605,6 +1249,7 @@ class OddsService:
                 is_back_to_back=bool(g.get("home_b2b", False)),
                 is_home=True,
                 limit=10,
+                game_date_str=ref_date.isoformat(),
             )
 
             for payload in (away_payload, home_payload):
@@ -732,6 +1377,7 @@ class OddsService:
                     con.execute("ROLLBACK")
                     raise
 
+        lines_meta = self._last_lines_meta.get(ref_date) or {}
         return {
             "game_date": ref_date.isoformat(),
             "games_analyzed": eligible_games,
@@ -740,6 +1386,9 @@ class OddsService:
             "skipped_games_reasons": skipped_games_reasons,
             "lines_available": lines_count,
             "lines_from_cache": from_cache,
+            "lines_partial": bool(lines_meta.get("partial", False)),
+            "budget_blocked": bool(lines_meta.get("budget_blocked", False)),
+            "budget_status": self.budget.status_label(),
             "matched_players": matched_players,
             "picks_registered": picks_inserted,
             "picks_skipped_existing": picks_skipped_existing,
@@ -780,6 +1429,13 @@ class OddsService:
         target_date = date.fromisoformat(game_date_str[:10]) if game_date_str else None
 
         with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+            finalized_cache: dict[str, bool] = {}
+
+            def _is_finalized_cached(gid_val: str) -> bool:
+                if gid_val not in finalized_cache:
+                    finalized_cache[gid_val] = is_game_finalized(con, gid_val)
+                return finalized_cache[gid_val]
+
             clauses: list[str] = []
             params: list[Any] = []
             if not force_regrade:
@@ -894,7 +1550,7 @@ class OddsService:
                         if candidate_gid:
                             resolved_void_gid = candidate_gid
 
-                    if candidate_gid and is_game_finalized(con, candidate_gid):
+                    if candidate_gid and _is_finalized_cached(candidate_gid):
                         final_gid = resolved_void_gid or (gid or None)
                         affected_pick_ids.append(str(pick_id))
                         if not dry_run:
@@ -977,7 +1633,7 @@ class OddsService:
 
                 resolved_gid = str(log_rows[0][0]).strip() if synthetic_gid else gid
                 # Never settle from a partial/in-progress boxscore
-                if not is_game_finalized(con, resolved_gid):
+                if not _is_finalized_cached(resolved_gid):
                     continue
 
                 m_min, pts, reb, ast, stl, blk, tov, fg3m = [
@@ -1593,6 +2249,35 @@ class OddsService:
             without_player_id=without_player_id,
         )
 
+    @staticmethod
+    def _flip_chart_to_under(over_chart: dict[str, Any]) -> dict[str, Any]:
+        """Derive UNDER chart from precomputed OVER chart in O(N) without re-extracting stats."""
+        def _flip_hr(hr: dict[str, Any]) -> dict[str, Any]:
+            under_hits = int(hr["under_hits"])
+            decided = int(hr["decided"])
+            pct_ex_push = round((under_hits / decided) * 100.0, 1) if decided > 0 else None
+            return {
+                **hr,
+                "hits": under_hits,
+                "pct": hr["under_pct"],
+                "pct_excluding_push": pct_ex_push,
+            }
+
+        return {
+            **over_chart,
+            "side": "UNDER",
+            "l5": _flip_hr(over_chart["l5"]),
+            "l10": _flip_hr(over_chart["l10"]),
+            "l15": _flip_hr(over_chart["l15"]),
+            "l20": _flip_hr(over_chart["l20"]),
+            "home": _flip_hr(over_chart["home"]),
+            "away": _flip_hr(over_chart["away"]),
+            "games": [
+                {**g, "hit": (not g["push"]) and (not g["hit"])}
+                for g in over_chart["games"]
+            ],
+        }
+
     def build_prop_board(
         self,
         simulator: WhatIfSimulator,
@@ -1600,311 +2285,418 @@ class OddsService:
         injury_service: InjuryService,
         game_date_str: str | None = None,
     ) -> dict[str, Any]:
-        """Build the visual Outlier-style Prop Board using cached lines, game logs, Spread/Total, and ML."""
-        cache_key = (game_date_str or "today").strip()[:10]
-        cached = self._board_cache.get(cache_key)
-        if cached is not None and (time.monotonic() - cached[0]) < 1800.0:
-            return cached[1]
+        """Build the visual Outlier-style Prop Board using cached lines, game logs, Spread/Total, and ML.
 
+        Optimizations (Fase 0.5):
+        - Single-flight coalescing prevents duplicate concurrent board builds.
+        - Complete cache key includes resolved game_date, injury fingerprint, lines fingerprint,
+          model_version, and data_version (never serves stale board after injury/line/model change).
+        - Reuses ESPN game spreads/totals captured by SlateService (0 extra ESPN HTTP calls).
+        - Skips ML simulations for games with zero matched prop lines.
+        - Invokes simulate_team in fast board mode (skips unused TreeSHAP & base projections).
+        - Eliminates duplicate _build_chart_from_rows work for UNDER recommendations.
+        - Never consumes The Odds API credits.
+        """
+        telemetry = get_usage_telemetry()
         slate = slate_service.get_today_slate(game_date=game_date_str)
         ref_date = date.fromisoformat(str(slate["game_date"])[:10])
         games = slate.get("games") or []
-        lines = self.get_lines_for_date(ref_date)
-
-        game_odds_by_event = self.get_game_odds_for_date(ref_date)
-
-        # Auto-fetch FREE ESPN spreads & totals if not cached yet (0 credits!)
-        if not game_odds_by_event and games:
-            self.fetch_and_cache_game_odds(target_date=ref_date, force_refresh=False)
-            game_odds_by_event = self.get_game_odds_for_date(ref_date)
-
         inj_data = injury_service.get_injuries()
         by_name: dict[str, dict[str, str]] = inj_data.get("by_name") or {}
         by_team: dict[str, list[dict[str, str]]] = inj_data.get("by_team") or {}
+        inj_fp = str(inj_data.get("fingerprint") or compute_injuries_fingerprint(by_name))
 
-        def _team_injuries(abbr: str) -> tuple[list[str], list[str]]:
-            recs = by_team.get(abbr.upper()) or []
-            outs = [str(r["player_name"]) for r in recs if r.get("status") == "OUT"]
-            dtds = [str(r["player_name"]) for r in recs if r.get("status") == "DTD"]
-            return outs, dtds
+        lines_fresh = self.get_lines_freshness(ref_date)
+        lines_fp = f"{lines_fresh['count']}:{lines_fresh['fetched_at'] or 'none'}:{lines_fresh['freshness']}"
+        model_ver = str(getattr(simulator, "model_version", "v0"))
+        data_ver = str(getattr(simulator, "data_version", "v0"))
+        slate_fp = hashlib.sha256(
+            "|".join(f"{g.get('game_id')}:{g.get('game_status')}" for g in games).encode("utf-8")
+        ).hexdigest()[:12]
+        cache_key = f"{ref_date.isoformat()}|{inj_fp}|{lines_fp}|{model_ver}|{data_ver}|{slate_fp}"
 
-        game_meta_list: list[dict[str, Any]] = []
-        for g in games:
-            a_abbr = str(g["away_abbr"])
-            h_abbr = str(g["home_abbr"])
-            ev_od = game_odds_by_event.get(f"{a_abbr}@{h_abbr}")
-            sp_home = ev_od.get("spread_home") if ev_od else None
-            sp_away = ev_od.get("spread_away") if ev_od else None
-            tot_pts = ev_od.get("total_points") if ev_od else None
-            a_outs, a_dtd = _team_injuries(a_abbr)
-            h_outs, h_dtd = _team_injuries(h_abbr)
-            game_meta_list.append(
-                {
-                    "game_id": str(g["game_id"]),
-                    "away_team_id": int(g["away_team_id"]),
-                    "home_team_id": int(g["home_team_id"]),
-                    "away_abbr": a_abbr,
-                    "home_abbr": h_abbr,
-                    "game_status": str(g.get("game_status") or ""),
-                    "away_b2b": bool(g.get("away_b2b", False)),
-                    "home_b2b": bool(g.get("home_b2b", False)),
-                    "spread_home": sp_home,
-                    "spread_away": sp_away,
-                    "total_points": tot_pts,
-                    "blowout_risk": bool(sp_home is not None and abs(float(sp_home)) >= 11.5),
-                    "away_outs": a_outs,
-                    "home_outs": h_outs,
-                    "away_dtd": a_dtd,
-                    "home_dtd": h_dtd,
-                }
-            )
-
-        # Fast-path: if no prop lines are cached for this date yet, skip ML simulations completely
-        if not lines:
-            result = {
-                "game_date": ref_date.isoformat(),
-                "games": game_meta_list,
-                "total_props": 0,
-                "requests_remaining": self.requests_remaining,
-                "items": [],
+        def _live_board_meta(*, cache_hit: bool, board_age_s: float) -> dict[str, Any]:
+            return {
+                "cache_hit": cache_hit,
+                "board_cache_age_seconds": round(max(0.0, board_age_s), 1),
+                "lines_freshness": lines_fresh["freshness"],
+                "lines_fetched_at": lines_fresh["fetched_at"],
+                "lines_age_seconds": lines_fresh["age_seconds"],
+                "lines_stale": lines_fresh["stale"],
+                "injuries_freshness": inj_data.get(
+                    "freshness", "fresh" if not inj_data.get("fallback") else "unavailable"
+                ),
+                "injuries_stale": bool(inj_data.get("stale", False)),
+                "injuries_age_seconds": inj_data.get("age_seconds"),
+                "injuries_updated_at": inj_data.get("updated_at"),
+                "slate_freshness": slate.get(
+                    "freshness", "fresh" if not slate.get("fallback") else "fallback"
+                ),
+                "slate_age_seconds": slate.get("age_seconds"),
+                "slate_source": slate.get("source"),
+                "budget_status": self.budget.status_label(),
             }
-            self._board_cache[cache_key] = (time.monotonic(), result)
-            return result
 
-        # Index lines by player_name_norm
-        lines_by_player: dict[str, list[dict[str, Any]]] = {}
-        for ln in lines:
-            lines_by_player.setdefault(ln["player_name_norm"], []).append(ln)
-
-        # 1. Simulate each game once (using fast cached roster lookup for ESPN OUT players)
-        game_sims: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
-        matched_pids: set[int] = set()
-
-        for g in games:
-            away_id = int(g["away_team_id"])
-            home_id = int(g["home_team_id"])
-
-            away_outs = self._resolve_out_player_ids(
-                simulator=simulator,
-                team_id=away_id,
-                opponent_team_id=home_id,
-                is_back_to_back=bool(g.get("away_b2b", False)),
-                is_home=False,
-                by_name=by_name,
-                limit=10,
-            )
-            home_outs = self._resolve_out_player_ids(
-                simulator=simulator,
-                team_id=home_id,
-                opponent_team_id=away_id,
-                is_back_to_back=bool(g.get("home_b2b", False)),
-                is_home=True,
-                by_name=by_name,
-                limit=10,
-            )
-
-            away_sim = simulator.simulate_team(
-                team_id=away_id,
-                opponent_team_id=home_id,
-                out_player_ids=away_outs,
-                opponent_out_player_ids=home_outs,
-                is_back_to_back=bool(g.get("away_b2b", False)),
-                is_home=False,
-                limit=10,
-            )
-            home_sim = simulator.simulate_team(
-                team_id=home_id,
-                opponent_team_id=away_id,
-                out_player_ids=home_outs,
-                opponent_out_player_ids=away_outs,
-                is_back_to_back=bool(g.get("home_b2b", False)),
-                is_home=True,
-                limit=10,
-            )
-            game_sims.append((g, away_sim, home_sim))
-
-            for payload in (away_sim, home_sim):
-                for row in payload["rows"]:
-                    if row["is_out"] or row["scenario"] is None:
-                        continue
-                    if normalize_name(str(row["player_name"])) in lines_by_player:
-                        matched_pids.add(int(row["player_id"]))
-
-        # 2. Fetch last 20 game logs for ALL matched players in ONE single DuckDB query
-        logs_by_pid = self._batch_fetch_recent_logs(list(matched_pids), limit=20)
-
-        board_items: list[dict[str, Any]] = []
-        for g, away_sim, home_sim in game_sims:
-            away_abbr = str(g["away_abbr"])
-            home_abbr = str(g["home_abbr"])
-            game_id = str(g["game_id"])
-
-            for payload, opp_payload, is_home_side in (
-                (away_sim, home_sim, False),
-                (home_sim, away_sim, True),
-            ):
-                team_abbr = str(payload["team_abbreviation"])
-                opp_abbr = str(payload["opponent_abbreviation"])
-                opp_def = payload.get("opponent_defense")
-                teammates = [
-                    {
-                        "player_id": int(r["player_id"]),
-                        "player_name": str(r["player_name"]),
-                        "is_out": bool(r["is_out"]),
+        now = time.monotonic()
+        with self._board_cache_lock:
+            cached = self._board_cache.get(cache_key)
+            if cached is not None:
+                c_ts, c_payload = cached
+                effective_ttl = 60.0 if c_payload.get("total_props", 0) == 0 else float(self.board_cache_ttl_seconds)
+                if (now - c_ts) < effective_ttl:
+                    telemetry.record_cache_hit("props_board")
+                    return {
+                        **c_payload,
+                        "requests_remaining": self.requests_remaining,
+                        "meta": _live_board_meta(cache_hit=True, board_age_s=now - c_ts),
                     }
-                    for r in payload["rows"][:7]
-                ]
-                out_names = [str(r["player_name"]) for r in payload["rows"] if r.get("is_out")]
-                opp_out_names = [
-                    str(r["player_name"]) for r in opp_payload["rows"] if r.get("is_out")
-                ]
 
-                for row in payload["rows"]:
-                    if row["is_out"] or row["scenario"] is None:
-                        continue
-                    pid = int(row["player_id"])
-                    p_name = str(row["player_name"])
-                    p_norm = normalize_name(p_name)
-                    p_lines = lines_by_player.get(p_norm)
-                    if not p_lines:
-                        continue
+        telemetry.record_cache_miss("props_board")
 
-                    inj_rec = by_name.get(p_norm)
-                    scen = row["scenario"]
-                    player_log_rows = logs_by_pid.get(pid, [])
+        def _compute_board() -> dict[str, Any]:
+            # Re-check cache inside single-flight
+            with self._board_cache_lock:
+                inner = self._board_cache.get(cache_key)
+                if inner is not None:
+                    c_ts, c_payload = inner
+                    effective_ttl = 60.0 if c_payload.get("total_props", 0) == 0 else float(self.board_cache_ttl_seconds)
+                    inner_now = time.monotonic()
+                    if (inner_now - c_ts) < effective_ttl:
+                        return {
+                            **c_payload,
+                            "requests_remaining": self.requests_remaining,
+                            "meta": _live_board_meta(cache_hit=True, board_age_s=inner_now - c_ts),
+                        }
 
-                    for ln in p_lines:
-                        stat = ln["stat"]
-                        line_val = float(ln["line"])
+            lines = self.get_lines_for_date(ref_date)
+            game_odds_by_event = self.get_game_odds_for_date(ref_date)
 
-                        # Compute real historical Hit Rates in memory from batched logs (0 extra DB queries)
-                        over_chart = self._build_chart_from_rows(
-                            player_id=pid,
-                            rows=player_log_rows,
-                            stat=stat,
-                            line=line_val,
-                            side="OVER",
-                        )
+            # Reuse FREE ESPN spreads/totals captured during SlateService fetch (0 extra HTTP calls!)
+            if not game_odds_by_event and games:
+                shared_rows = (
+                    slate_service.get_cached_espn_game_odds(ref_date)
+                    if hasattr(slate_service, "get_cached_espn_game_odds")
+                    else None
+                )
+                if shared_rows:
+                    self._cache_shared_espn_game_odds(ref_date, shared_rows)
+                    game_odds_by_event = self.get_game_odds_for_date(ref_date)
+                else:
+                    self.fetch_and_cache_game_odds(target_date=ref_date, force_refresh=False)
+                    game_odds_by_event = self.get_game_odds_for_date(ref_date)
 
-                        if hasattr(scen, stat):
-                            ml_proj = round(float(getattr(scen, stat)), 1)
-                        elif stat == "fg3m":
-                            # Minutes-adjusted 3PM projection from real L10 rate
-                            avg_m10 = float(over_chart["l10"]["avg_min"] or 0.0)
-                            avg_3m10 = float(over_chart["l10"]["avg"] or 0.0)
-                            scale = (float(scen.min) / avg_m10) if avg_m10 > 0 else 1.0
-                            ml_proj = round(max(0.0, avg_3m10 * scale), 1)
-                        else:
+            def _team_injuries(abbr: str) -> tuple[list[str], list[str]]:
+                recs = by_team.get(abbr.upper()) or []
+                outs = [str(r["player_name"]) for r in recs if r.get("status") == "OUT"]
+                dtds = [str(r["player_name"]) for r in recs if r.get("status") == "DTD"]
+                return outs, dtds
+
+            game_meta_list: list[dict[str, Any]] = []
+            for g in games:
+                a_abbr = str(g["away_abbr"])
+                h_abbr = str(g["home_abbr"])
+                ev_od = game_odds_by_event.get(f"{a_abbr}@{h_abbr}")
+                sp_home = ev_od.get("spread_home") if ev_od else None
+                sp_away = ev_od.get("spread_away") if ev_od else None
+                tot_pts = ev_od.get("total_points") if ev_od else None
+                a_outs, a_dtd = _team_injuries(a_abbr)
+                h_outs, h_dtd = _team_injuries(h_abbr)
+                game_meta_list.append(
+                    {
+                        "game_id": str(g["game_id"]),
+                        "away_team_id": int(g["away_team_id"]),
+                        "home_team_id": int(g["home_team_id"]),
+                        "away_abbr": a_abbr,
+                        "home_abbr": h_abbr,
+                        "game_status": str(g.get("game_status") or ""),
+                        "away_b2b": bool(g.get("away_b2b", False)),
+                        "home_b2b": bool(g.get("home_b2b", False)),
+                        "spread_home": sp_home,
+                        "spread_away": sp_away,
+                        "total_points": tot_pts,
+                        "blowout_risk": bool(sp_home is not None and abs(float(sp_home)) >= 11.5),
+                        "away_outs": a_outs,
+                        "home_outs": h_outs,
+                        "away_dtd": a_dtd,
+                        "home_dtd": h_dtd,
+                    }
+                )
+
+            board_meta = {
+                "cache_hit": False,
+                "lines_freshness": lines_fresh["freshness"],
+                "lines_fetched_at": lines_fresh["fetched_at"],
+                "lines_age_seconds": lines_fresh["age_seconds"],
+                "lines_stale": lines_fresh["stale"],
+                "injuries_freshness": inj_data.get("freshness", "fresh" if not inj_data.get("fallback") else "unavailable"),
+                "injuries_stale": bool(inj_data.get("stale", False)),
+                "injuries_age_seconds": inj_data.get("age_seconds"),
+                "injuries_updated_at": inj_data.get("updated_at"),
+                "slate_freshness": slate.get("freshness", "fresh" if not slate.get("fallback") else "fallback"),
+                "slate_source": slate.get("source"),
+                "budget_status": self.budget.status_label(),
+            }
+
+            # Fast-path: if no prop lines are cached for this date yet, skip ML simulations completely
+            if not lines:
+                result = {
+                    "game_date": ref_date.isoformat(),
+                    "games": game_meta_list,
+                    "total_props": 0,
+                    "requests_remaining": self.requests_remaining,
+                    "items": [],
+                    "meta": board_meta,
+                }
+                with self._board_cache_lock:
+                    self._board_cache[cache_key] = (time.monotonic(), result)
+                return result
+
+            lines_by_player: dict[str, list[dict[str, Any]]] = {}
+            for ln in lines:
+                lines_by_player.setdefault(ln["player_name_norm"], []).append(ln)
+
+            # 1. Simulate ONLY games with at least one matched prop line (skipping unused games & TreeSHAP)
+            game_sims: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any]]] = []
+            matched_pids: set[int] = set()
+
+            for g in games:
+                away_id = int(g["away_team_id"])
+                home_id = int(g["home_team_id"])
+
+                if not (
+                    self._team_has_matched_lines(simulator, away_id, lines_by_player, limit=10)
+                    or self._team_has_matched_lines(simulator, home_id, lines_by_player, limit=10)
+                ):
+                    continue
+
+                away_outs = self._resolve_out_player_ids(
+                    simulator=simulator,
+                    team_id=away_id,
+                    opponent_team_id=home_id,
+                    is_back_to_back=bool(g.get("away_b2b", False)),
+                    is_home=False,
+                    by_name=by_name,
+                    limit=10,
+                )
+                home_outs = self._resolve_out_player_ids(
+                    simulator=simulator,
+                    team_id=home_id,
+                    opponent_team_id=away_id,
+                    is_back_to_back=bool(g.get("home_b2b", False)),
+                    is_home=True,
+                    by_name=by_name,
+                    limit=10,
+                )
+
+                away_sim = self._simulate_team_fast(
+                    simulator,
+                    team_id=away_id,
+                    opponent_team_id=home_id,
+                    out_player_ids=away_outs,
+                    opponent_out_player_ids=home_outs,
+                    is_back_to_back=bool(g.get("away_b2b", False)),
+                    is_home=False,
+                    limit=10,
+                    game_date_str=ref_date.isoformat(),
+                )
+                home_sim = self._simulate_team_fast(
+                    simulator,
+                    team_id=home_id,
+                    opponent_team_id=away_id,
+                    out_player_ids=home_outs,
+                    opponent_out_player_ids=away_outs,
+                    is_back_to_back=bool(g.get("home_b2b", False)),
+                    is_home=True,
+                    limit=10,
+                    game_date_str=ref_date.isoformat(),
+                )
+                game_sims.append((g, away_sim, home_sim))
+
+                for payload in (away_sim, home_sim):
+                    for row in payload["rows"]:
+                        if row["is_out"] or row["scenario"] is None:
                             continue
-                        ml_edge = round(ml_proj - line_val, 1)
-                        l10_over_pct = float(over_chart["l10"]["over_pct"])
-                        l10_under_pct = float(over_chart["l10"]["under_pct"])
+                        if normalize_name(str(row["player_name"])) in lines_by_player:
+                            matched_pids.add(int(row["player_id"]))
 
-                        # Pick dominant recommended side based on real Hit Rate L10 (explicit OVER vs UNDER, never 100 - over)
-                        if l10_over_pct > l10_under_pct:
-                            rec_side = "OVER"
-                        elif l10_under_pct > l10_over_pct:
-                            rec_side = "UNDER"
-                        else:
-                            rec_side = "OVER" if ml_edge >= 0 else "UNDER"
+            # 2. Fetch last 20 game logs for ALL matched players in ONE single DuckDB query
+            logs_by_pid = self._batch_fetch_recent_logs(list(matched_pids), limit=20)
 
-                        chart = (
-                            over_chart
-                            if rec_side == "OVER"
-                            else self._build_chart_from_rows(
+            board_items: list[dict[str, Any]] = []
+            for g, away_sim, home_sim in game_sims:
+                away_abbr = str(g["away_abbr"])
+                home_abbr = str(g["home_abbr"])
+                game_id = str(g["game_id"])
+
+                for payload, opp_payload, is_home_side in (
+                    (away_sim, home_sim, False),
+                    (home_sim, away_sim, True),
+                ):
+                    team_abbr = str(payload["team_abbreviation"])
+                    opp_abbr = str(payload["opponent_abbreviation"])
+                    opp_def = payload.get("opponent_defense")
+                    teammates = [
+                        {
+                            "player_id": int(r["player_id"]),
+                            "player_name": str(r["player_name"]),
+                            "is_out": bool(r["is_out"]),
+                        }
+                        for r in payload["rows"][:7]
+                    ]
+                    out_names = [str(r["player_name"]) for r in payload["rows"] if r.get("is_out")]
+                    opp_out_names = [
+                        str(r["player_name"]) for r in opp_payload["rows"] if r.get("is_out")
+                    ]
+
+                    for row in payload["rows"]:
+                        if row["is_out"] or row["scenario"] is None:
+                            continue
+                        pid = int(row["player_id"])
+                        p_name = str(row["player_name"])
+                        p_norm = normalize_name(p_name)
+                        p_lines = lines_by_player.get(p_norm)
+                        if not p_lines:
+                            continue
+
+                        inj_rec = by_name.get(p_norm)
+                        scen = row["scenario"]
+                        player_log_rows = logs_by_pid.get(pid, [])
+
+                        for ln in p_lines:
+                            stat = ln["stat"]
+                            line_val = float(ln["line"])
+
+                            # Compute real historical Hit Rates ONCE in memory from batched logs
+                            over_chart = self._build_chart_from_rows(
                                 player_id=pid,
                                 rows=player_log_rows,
                                 stat=stat,
                                 line=line_val,
-                                side="UNDER",
+                                side="OVER",
                             )
-                        )
 
-                        raw_odds = (
-                            ln["over_odds"] if rec_side == "OVER" else ln["under_odds"]
-                        )
-                        odds_dec, odds_source = resolve_odds_with_source(raw_odds)
+                            if hasattr(scen, stat):
+                                ml_proj = round(float(getattr(scen, stat)), 1)
+                            elif stat == "fg3m":
+                                avg_m10 = float(over_chart["l10"]["avg_min"] or 0.0)
+                                avg_3m10 = float(over_chart["l10"]["avg"] or 0.0)
+                                scale = (float(scen.min) / avg_m10) if avg_m10 > 0 else 1.0
+                                ml_proj = round(max(0.0, avg_3m10 * scale), 1)
+                            else:
+                                continue
+                            ml_edge = round(ml_proj - line_val, 1)
+                            l10_over_pct = float(over_chart["l10"]["over_pct"])
+                            l10_under_pct = float(over_chart["l10"]["under_pct"])
 
-                        ml_agrees = (rec_side == "OVER" and ml_edge > 0.3) or (
-                            rec_side == "UNDER" and ml_edge < -0.3
-                        )
+                            if l10_over_pct > l10_under_pct:
+                                rec_side = "OVER"
+                            elif l10_under_pct > l10_over_pct:
+                                rec_side = "UNDER"
+                            else:
+                                rec_side = "OVER" if ml_edge >= 0 else "UNDER"
 
-                        # Vegas game odds (spread & total from free ESPN feed or cached event)
-                        ev_odds = game_odds_by_event.get(
-                            f"{away_abbr}@{home_abbr}"
-                        ) or game_odds_by_event.get(ln["event_id"])
-                        team_spread: float | None = None
-                        game_total: float | None = None
-                        if ev_odds:
-                            team_spread = (
-                                ev_odds["spread_home"] if is_home_side else ev_odds["spread_away"]
+                            chart = (
+                                over_chart
+                                if rec_side == "OVER"
+                                else self._flip_chart_to_under(over_chart)
                             )
-                            game_total = ev_odds["total_points"]
-                        blowout_risk = team_spread is not None and abs(team_spread) >= 11.5
 
-                        # Transparent Conviction Score (0-100): real trend + ML agreement - blowout penalty
-                        hr10 = float(chart["l10"]["pct"])
-                        hr5 = float(chart["l5"]["pct"])
-                        score = 0.55 * hr10 + 0.25 * hr5 + (15.0 if ml_agrees else 0.0)
-                        if blowout_risk and rec_side == "OVER":
-                            score -= 10.0
-                        conviction = round(max(0.0, min(100.0, score)))
+                            raw_odds = (
+                                ln["over_odds"] if rec_side == "OVER" else ln["under_odds"]
+                            )
+                            odds_dec, odds_source = resolve_odds_with_source(raw_odds)
 
-                        board_items.append(
-                            {
-                                "id": f"{ref_date.isoformat()}_{pid}_{stat}",
-                                "game_id": game_id,
-                                "game_date": ref_date.isoformat(),
-                                "player_id": pid,
-                                "player_name": p_name,
-                                "pos_group": str(row["pos_group"]),
-                                "team_abbreviation": team_abbr,
-                                "opponent_abbreviation": opp_abbr,
-                                "is_home": is_home_side,
-                                "is_back_to_back": bool(payload["is_back_to_back"]),
-                                "injury_status": inj_rec["status"] if inj_rec else None,
-                                "injury_note": inj_rec["comment"] if inj_rec else None,
-                                "team_outs": out_names,
-                                "opponent_outs": opp_out_names,
-                                "stat": stat,
-                                "bookmaker": ln["bookmaker"],
-                                "line": line_val,
-                                "recommended_side": rec_side,
-                                "odds_decimal": round(float(odds_dec), 2),
-                                "odds_source": odds_source,
-                                "over_odds": ln["over_odds"],
-                                "under_odds": ln["under_odds"],
-                                "ml_projection": ml_proj,
-                                "ml_edge": ml_edge,
-                                "ml_agrees": ml_agrees,
-                                "conviction_score": conviction,
-                                "team_spread": team_spread,
-                                "game_total": game_total,
-                                "blowout_risk": blowout_risk,
-                                "opp_def_rank": opp_def.def_rating_rank if opp_def else None,
-                                "opp_def_rating_10": opp_def.def_rating_10 if opp_def else None,
-                                "opp_pace_rank": opp_def.pace_rank if opp_def else None,
-                                "l5": chart["l5"],
-                                "l10": chart["l10"],
-                                "l20": chart["l20"],
-                                "home_split": chart["home"],
-                                "away_split": chart["away"],
-                                "games": chart["games"],
-                                "teammates": [t for t in teammates if t["player_id"] != pid],
-                            }
-                        )
+                            ml_agrees = (rec_side == "OVER" and ml_edge > 0.3) or (
+                                rec_side == "UNDER" and ml_edge < -0.3
+                            )
 
-        board_items.sort(
-            key=lambda x: (x["conviction_score"], x["l10"]["pct"], abs(x["ml_edge"])),
-            reverse=True,
+                            ev_odds = game_odds_by_event.get(
+                                f"{away_abbr}@{home_abbr}"
+                            ) or game_odds_by_event.get(ln["event_id"])
+                            team_spread: float | None = None
+                            game_total: float | None = None
+                            if ev_odds:
+                                team_spread = (
+                                    ev_odds["spread_home"] if is_home_side else ev_odds["spread_away"]
+                                )
+                                game_total = ev_odds["total_points"]
+                            blowout_risk = team_spread is not None and abs(team_spread) >= 11.5
+
+                            hr10 = float(chart["l10"]["pct"])
+                            hr5 = float(chart["l5"]["pct"])
+                            score = 0.55 * hr10 + 0.25 * hr5 + (15.0 if ml_agrees else 0.0)
+                            if blowout_risk and rec_side == "OVER":
+                                score -= 10.0
+                            conviction = round(max(0.0, min(100.0, score)))
+
+                            board_items.append(
+                                {
+                                    "id": f"{ref_date.isoformat()}_{pid}_{stat}",
+                                    "game_id": game_id,
+                                    "game_date": ref_date.isoformat(),
+                                    "player_id": pid,
+                                    "player_name": p_name,
+                                    "pos_group": str(row["pos_group"]),
+                                    "team_abbreviation": team_abbr,
+                                    "opponent_abbreviation": opp_abbr,
+                                    "is_home": is_home_side,
+                                    "is_back_to_back": bool(payload["is_back_to_back"]),
+                                    "injury_status": inj_rec["status"] if inj_rec else None,
+                                    "injury_note": inj_rec["comment"] if inj_rec else None,
+                                    "team_outs": out_names,
+                                    "opponent_outs": opp_out_names,
+                                    "stat": stat,
+                                    "bookmaker": ln["bookmaker"],
+                                    "line": line_val,
+                                    "recommended_side": rec_side,
+                                    "odds_decimal": round(float(odds_dec), 2),
+                                    "odds_source": odds_source,
+                                    "over_odds": ln["over_odds"],
+                                    "under_odds": ln["under_odds"],
+                                    "ml_projection": ml_proj,
+                                    "ml_edge": ml_edge,
+                                    "ml_agrees": ml_agrees,
+                                    "conviction_score": conviction,
+                                    "team_spread": team_spread,
+                                    "game_total": game_total,
+                                    "blowout_risk": blowout_risk,
+                                    "opp_def_rank": opp_def.def_rating_rank if opp_def else None,
+                                    "opp_def_rating_10": opp_def.def_rating_10 if opp_def else None,
+                                    "opp_pace_rank": opp_def.pace_rank if opp_def else None,
+                                    "l5": chart["l5"],
+                                    "l10": chart["l10"],
+                                    "l20": chart["l20"],
+                                    "home_split": chart["home"],
+                                    "away_split": chart["away"],
+                                    "games": chart["games"],
+                                    "teammates": [t for t in teammates if t["player_id"] != pid],
+                                }
+                            )
+
+            board_items.sort(
+                key=lambda x: (x["conviction_score"], x["l10"]["pct"], abs(x["ml_edge"])),
+                reverse=True,
+            )
+
+            result = {
+                "game_date": ref_date.isoformat(),
+                "games": game_meta_list,
+                "total_props": len(board_items),
+                "requests_remaining": self.requests_remaining,
+                "items": board_items,
+                "meta": board_meta,
+            }
+            with self._board_cache_lock:
+                # Bound in-memory board cache size
+                if len(self._board_cache) >= 16:
+                    oldest_k = min(self._board_cache.items(), key=lambda kv: kv[1][0])[0]
+                    self._board_cache.pop(oldest_k, None)
+                self._board_cache[cache_key] = (time.monotonic(), result)
+            return result
+
+        result, _dedup = self._board_flight.do(
+            f"board:{cache_key}",
+            _compute_board,
+            on_dedup=lambda: telemetry.record_deduplicated("props_board"),
         )
-
-        result = {
-            "game_date": ref_date.isoformat(),
-            "games": game_meta_list,
-            "total_props": len(board_items),
-            "requests_remaining": self.requests_remaining,
-            "items": board_items,
-        }
-        self._board_cache[cache_key] = (time.monotonic(), result)
         return result

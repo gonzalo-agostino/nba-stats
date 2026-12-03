@@ -164,6 +164,28 @@ def test_what_if_simulator_with_star_out_and_wowy(tmp_path: Path) -> None:
     assert len(res.shap_drivers["pts"]) == 5
     assert len(res.shap_drivers["blk"]) == 5
 
+    # Same real LightGBM artifacts and scenario in both team modes.
+    args = {
+        "team_id": 1,
+        "opponent_team_id": 2,
+        "out_player_ids": [101],
+        "opponent_out_player_ids": [201],
+        "is_home": True,
+        "is_back_to_back": True,
+    }
+    complete = sim.simulate_team(**args)
+    fast = sim.simulate_team(**args, include_base=False, include_shap=False)
+    assert [row["player_id"] for row in complete["rows"]] == [row["player_id"] for row in fast["rows"]]
+    assert any(row["base"] is not None and row["top_drivers"] for row in complete["rows"])
+    for full_row, fast_row in zip(complete["rows"], fast["rows"], strict=True):
+        assert fast_row["base"] is None
+        assert fast_row["deltas"] is None
+        assert fast_row["top_drivers"] == []
+        excluded = {"base", "deltas", "top_drivers"}
+        assert {k: v for k, v in fast_row.items() if k not in excluded} == {
+            k: v for k, v in full_row.items() if k not in excluded
+        }
+
 
 def test_what_if_simulator_unknown_player_raises(tmp_path: Path) -> None:
     settings = _build_temp_warehouse_and_models(tmp_path)
