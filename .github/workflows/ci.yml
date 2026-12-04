@@ -76,10 +76,14 @@ jobs:
             src/nba_stats/simulator/rotation.py \
             src/nba_stats/ml/rotation_evaluation.py \
             src/nba_stats/ml/phase14_evaluation.py \
+            src/nba_stats/ml/registry.py \
+            src/nba_stats/ml/shadow.py \
             tests/test_rotation_policy.py \
             tests/test_phase14_evaluation.py \
+            tests/test_model_versioning.py \
             scripts/run_rotation_ablations.py \
             scripts/run_phase14_evaluation.py \
+            scripts/package_candidate_model.py \
             src/nba_stats/simulator/schemas.py \
             tests/test_leakage.py \
             tests/test_ml_pipeline.py \

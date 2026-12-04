@@ -1,0 +1,195 @@
+{
+  "schema_version": 1,
+  "active_model_id": "legacy-prod-20261126",
+  "shadow_model_ids": [
+    "lgbm-v1-phase14-20261123"
+  ],
+  "models": {
+    "legacy-prod-20261126": {
+      "model_id": "legacy-prod-20261126",
+      "status": "active",
+      "training_code_sha": null,
+      "data_snapshot_commit": "e10c075614d58e5be6da9f7b1fc81a2b14093f3c",
+      "data_snapshot_sha256": "bc0698cbead02d7d343fe09242a05cf8bb22005ed2c56a0ec89af26bb51d9ff0",
+      "evaluation_manifest_sha256": null,
+      "feature_contract": "legacy-unversioned",
+      "features_config_sha256": null,
+      "hyperparameters": {},
+      "seeds": {},
+      "train_max_date": "2026-11-26",
+      "train_rows": 55272,
+      "selected_iterations": {},
+      "artifact_location": "hf://datasets/gonzalo-agostino/nba-stats-data/artifacts/models/",
+      "artifact_sha256": {
+        "ast_model.joblib": "8787e54b24925fee3df838c0082a31e9e13dcfca5ec1b78cd2101a4227369bc5",
+        "blk_model.joblib": "7f1a6a3f90a051049abfd38604e1c92d7ff3cb22b76cc64f2b561aab4fb334db",
+        "fga_model.joblib": "1fa003f3d5944825c6d0c869da35d7c714fa0353ed98a34efdb21c6741bfefef",
+        "ftm_model.joblib": "f5bd55a48f516cf0be8178016062764faf3f3e17cff7ec9959d129adac7f0532",
+        "metadata.json": "4f9935a2fec28593627bc81afc0b08ad8781abffe5abda8d177e779227f24ca6",
+        "min_model.joblib": "6814a46b463e4ed4d504a78fb5c7d34c0a4ffab4f05374bcf3ed7707e1d2e107",
+        "pf_model.joblib": "45a4a46d638707bcb70e0b32f9dffa8292a4a4ce71ab078b6062d506db69afbe",
+        "pts_model.joblib": "23cea539bfcfb4a024e4b9a42ea5ef9a6e3f70aa948a868d33043eeafe742202",
+        "reb_model.joblib": "745056efeaf1c386abd0feb66ed2516d124b1d94105efde92594aba99dacc1bb",
+        "stl_model.joblib": "465ba201bf0985cc313f06e70d130edeebd89ec5b400b24e8cbd030a57b9bfdf",
+        "tov_model.joblib": "9cd621e985607e678e41c9afbab83a676093be0e1837d3eb328e7d35863e68d5"
+      },
+      "metrics_development": {
+        "min": {"mae": 4.8551, "rmse": 6.3462, "bias": -1.4874, "descriptive_non_oos": true},
+        "pts": {"mae": 4.4644, "rmse": 6.0202, "bias": -1.0937, "descriptive_non_oos": true},
+        "pra": {"mae": 5.9127, "rmse": 7.8336, "bias": -1.8522, "descriptive_non_oos": true}
+      },
+      "metrics_holdout": {
+        "min": {"mae": 4.6824, "rmse": 6.1379, "bias": -2.1884, "descriptive_non_oos": true},
+        "pts": {"mae": 4.4103, "rmse": 5.8705, "bias": -1.4887, "descriptive_non_oos": true},
+        "reb": {"mae": 1.8872, "rmse": 2.5731, "bias": -0.6573, "descriptive_non_oos": true},
+        "ast": {"mae": 1.3100, "rmse": 1.8275, "bias": -0.4192, "descriptive_non_oos": true},
+        "pra": {"mae": 5.8736, "rmse": 7.7071, "bias": -2.5652, "descriptive_non_oos": true}
+      },
+      "rotation_policy": {
+        "primary_reference": "legacy_team_budget",
+        "experimental_variants": [],
+        "role_multipliers_enabled_by_default": false,
+        "ex_post_inputs_forbidden": true,
+        "note": "Current active production model; preserved untouched until prospective shadow validation completes."
+      },
+      "stat_selection": {},
+      "dependency_versions": {},
+      "notes": "Legacy unversioned model trained 2026-11-26T19:33:19Z (overlaps Phase 1.4 dev/holdout; descriptive reference only)."
+    },
+    "lgbm-v1-phase14-20261123": {
+      "model_id": "lgbm-v1-phase14-20261123",
+      "status": "shadow",
+      "training_code_sha": "a27355e6f545848c88270ed29c939392f65132c6",
+      "data_snapshot_commit": "e10c075614d58e5be6da9f7b1fc81a2b14093f3c",
+      "data_snapshot_sha256": "bc0698cbead02d7d343fe09242a05cf8bb22005ed2c56a0ec89af26bb51d9ff0",
+      "evaluation_manifest_sha256": "9ccc9abb6b55ee7ade53f6758be7ef5525447c0b112242779c17cf777245bf2a",
+      "feature_contract": "nba-pregame-v1",
+      "features_config_sha256": "2c67b4747a0ee5bc65b0d8e038c1b87ef789a776cf6be78724519b20886684c7",
+      "hyperparameters": {
+        "objective": "regression_l1",
+        "residual_anchor_objective": "huber",
+        "residual_anchors": {
+          "pts": "pts_ewma_10",
+          "reb": "reb_ewma_10",
+          "ast": "ast_ewma_10",
+          "fga": "fga_ewma_10"
+        },
+        "target_objectives": {
+          "stl": "poisson",
+          "blk": "poisson",
+          "tov": "poisson",
+          "pf": "poisson"
+        },
+        "learning_rate": 0.03,
+        "num_leaves": 31,
+        "min_child_samples": 40,
+        "subsample": 0.8,
+        "subsample_freq": 1,
+        "colsample_bytree": 0.8,
+        "reg_alpha": 0.5,
+        "reg_lambda": 1.0,
+        "n_estimators": 800,
+        "early_stopping_rounds": 50
+      },
+      "seeds": {
+        "lightgbm_random_state": 42,
+        "bootstrap_seed": 20261204,
+        "bootstrap_replicas": 2000
+      },
+      "train_max_date": "2026-11-23",
+      "train_rows": 55092,
+      "selected_iterations": {
+        "min": 340,
+        "pts": 800,
+        "reb": 593,
+        "ast": 515,
+        "stl": 432,
+        "blk": 437,
+        "tov": 626,
+        "pf": 439,
+        "fga": 797,
+        "ftm": 369
+      },
+      "artifact_location": "hf://datasets/gonzalo-agostino/nba-stats-data/artifacts/candidates/lgbm-v1-phase14-20261123/",
+      "artifact_sha256": {
+        "ast_model.joblib": "e9c6c1345e8b26919cd5429ef185bd0119f82924bec88a5a452140d0da0dd0cc",
+        "blk_model.joblib": "ff20969d6d8c4695959e08a9faf6dc57b47810afcf579c9703562d71f0eba515",
+        "fga_model.joblib": "1b8646ced85a51dc44844fcab45bae003aa83e05b5cf93b94f160b1c3728415e",
+        "ftm_model.joblib": "2a39d842c5b1a7013d4afb583eb9ed97eda18fbd7e411512fe0e8a679f2d7afa",
+        "metadata.json": "49204d4010333eaec39279acf5eb4bdbaabeff153b4a620280ed83cd00cce5b2",
+        "min_model.joblib": "1ffc9b4eca51fc83c71a8873309c456752935c9240008037cbe1dfd44a35c04b",
+        "pf_model.joblib": "a147acff01fc9122c27a7a1b61cdb8fd7ba3d7040b4c49d66352c5eee46a3426",
+        "pts_model.joblib": "904d56831d8734339f1a3c77cdf8b72973bffab61d42469346de144cde9285b5",
+        "reb_model.joblib": "64fe15f70b73a9938f097438553979a2acffe16e9d4967746c4a4ec381b9b4ca",
+        "stl_model.joblib": "27100c76b5c0981d001dcaa9046dd2508bf203831c25a9fd7b6e28c8afc8fb90",
+        "tov_model.joblib": "070f8da36cc853651c1725f8c34b1394250561459226235f34fc8cc0debd6719"
+      },
+      "metrics_development": {
+        "min": {"mae": 4.8388, "rmse": 6.2834, "bias": 0.3354, "delta_mae_vs_best_baseline": -0.3365, "delta_ci95": [-0.402, -0.2731]},
+        "pts": {"mae": 4.5969, "rmse": 6.0122, "bias": -0.0355, "delta_mae_vs_best_baseline": -0.206, "delta_ci95": [-0.2488, -0.1686]},
+        "reb": {"mae": 1.8536, "rmse": 2.4672, "bias": -0.191, "delta_mae_vs_best_baseline": -0.0741, "delta_ci95": [-0.0906, -0.0579]},
+        "ast": {"mae": 1.3292, "rmse": 1.8245, "bias": -0.1317, "delta_mae_vs_best_baseline": -0.0366, "delta_ci95": [-0.0534, -0.0189]},
+        "pra": {"mae": 6.0068, "rmse": 7.7736, "bias": -0.3582, "delta_mae_vs_best_baseline": -0.2984, "delta_ci95": [-0.374, -0.2312]},
+        "pr": {"mae": 5.4907, "rmse": 7.1302, "bias": -0.2265, "delta_mae_vs_best_baseline": -0.2661, "delta_ci95": [-0.3313, -0.204]},
+        "pa": {"mae": 5.0583, "rmse": 6.6092, "bias": -0.1672, "delta_mae_vs_best_baseline": -0.2415, "delta_ci95": [-0.3035, -0.189]},
+        "ra": {"mae": 2.574, "rmse": 3.3866, "bias": -0.3227, "delta_mae_vs_best_baseline": -0.113, "delta_ci95": [-0.1485, -0.078]},
+        "stl": {"mae": 0.715, "rmse": 0.9219, "bias": 0.0252, "best_baseline_mae": 0.6749, "best_baseline": "median_l10"},
+        "blk": {"mae": 0.5304, "rmse": 0.729, "bias": 0.0165, "best_baseline_mae": 0.4386, "best_baseline": "median_l10"},
+        "tov": {"mae": 0.9185, "rmse": 1.1867, "bias": 0.0291, "delta_mae_vs_best_baseline": -0.0026, "delta_ci95": [-0.0164, 0.0111]},
+        "pf": {"mae": 1.1118, "rmse": 1.3694, "bias": -0.0481, "delta_mae_vs_best_baseline": -0.0255, "delta_ci95": [-0.0346, -0.0162]},
+        "fga": {"mae": 2.7408, "rmse": 3.5521, "bias": 0.0364, "delta_mae_vs_best_baseline": -0.1359, "delta_ci95": [-0.172, -0.1028]},
+        "ftm": {"mae": 1.2683, "rmse": 1.9459, "bias": -0.4279, "delta_mae_vs_best_baseline": -0.0403, "delta_ci95": [-0.0536, -0.0268]}
+      },
+      "metrics_holdout": {
+        "min": {"mae": 4.2745, "rmse": 5.634, "bias": -0.2877, "delta_mae_vs_dev_baseline": -0.18, "dev_baseline": "ewma"},
+        "pts": {"mae": 4.3792, "rmse": 5.6938, "bias": -0.4933, "delta_mae_vs_dev_baseline": -0.1176, "dev_baseline": "ewma"},
+        "reb": {"mae": 1.8552, "rmse": 2.5014, "bias": -0.4113, "delta_mae_vs_dev_baseline": -0.0434, "dev_baseline": "ewma"},
+        "ast": {"mae": 1.2994, "rmse": 1.7833, "bias": -0.2037, "delta_mae_vs_dev_baseline": -0.0167, "dev_baseline": "median_l10"},
+        "pra": {"mae": 5.6871, "rmse": 7.3334, "bias": -1.1083, "delta_mae_vs_dev_baseline": -0.1475, "dev_baseline": "ewma"},
+        "pr": {"mae": 5.2697, "rmse": 6.7567, "bias": -0.9046, "delta_mae_vs_dev_baseline": -0.141, "dev_baseline": "rate_x_minutes"},
+        "pa": {"mae": 4.7435, "rmse": 6.2124, "bias": -0.6971, "delta_mae_vs_dev_baseline": -0.1408, "dev_baseline": "ewma"},
+        "ra": {"mae": 2.547, "rmse": 3.3747, "bias": -0.615, "delta_mae_vs_dev_baseline": -0.0785, "dev_baseline": "rate_x_minutes"},
+        "stl": {"mae": 0.7393, "rmse": 0.9609, "bias": -0.0235, "dev_baseline": "median_l10", "dev_baseline_mae": 0.7103},
+        "blk": {"mae": 0.5001, "rmse": 0.6735, "bias": -0.0002, "dev_baseline": "median_l10", "dev_baseline_mae": 0.4152},
+        "tov": {"mae": 0.899, "rmse": 1.1885, "bias": -0.0282, "delta_mae_vs_dev_baseline": -0.0078, "dev_baseline": "median_l10"},
+        "pf": {"mae": 1.0669, "rmse": 1.3289, "bias": -0.0521, "delta_mae_vs_dev_baseline": -0.0271, "dev_baseline": "ewma"},
+        "fga": {"mae": 2.5384, "rmse": 3.2989, "bias": -0.3842, "delta_mae_vs_dev_baseline": -0.0547, "dev_baseline": "ewma"},
+        "ftm": {"mae": 1.198, "rmse": 1.8593, "bias": -0.4736, "delta_mae_vs_dev_baseline": -0.0451, "dev_baseline": "median_l10"}
+      },
+      "rotation_policy": {
+        "primary_reference": "raw",
+        "experimental_variants": ["budget", "wowy", "availability_role", "full"],
+        "role_multipliers_enabled_by_default": false,
+        "ex_post_inputs_forbidden": true,
+        "note": "raw is the primary reference with retrospective evidence; budget/wowy/availability_role remain experimental until prospective validation."
+      },
+      "stat_selection": {
+        "min": {"method": "lgbm_v1", "decision_status": "clear_winner_over_best_baseline"},
+        "pts": {"method": "lgbm_v1", "decision_status": "clear_winner_over_best_baseline"},
+        "reb": {"method": "lgbm_v1", "decision_status": "clear_winner_over_best_baseline"},
+        "ast": {"method": "lgbm_v1", "decision_status": "clear_winner_over_best_baseline"},
+        "pra": {"method": "derived_sum_of_components", "decision_status": "clear_winner_over_best_baseline", "note": "pts + reb + ast"},
+        "pr": {"method": "derived_sum_of_components", "decision_status": "clear_winner_over_best_baseline", "note": "pts + reb"},
+        "pa": {"method": "derived_sum_of_components", "decision_status": "clear_winner_over_best_baseline", "note": "pts + ast"},
+        "ra": {"method": "derived_sum_of_components", "decision_status": "clear_winner_over_best_baseline", "note": "reb + ast"},
+        "stl": {"method": "median_l10", "decision_status": "baseline_wins_or_ties", "is_median_not_mean": true, "note": "Point median only; do not interpret as expected mean or predictive distribution."},
+        "blk": {"method": "median_l10", "decision_status": "baseline_wins_or_ties", "is_median_not_mean": true, "note": "Point median only; do not interpret as expected mean or predictive distribution."},
+        "tov": {"method": "lgbm_v1", "decision_status": "uncertain_within_95ci", "note": "Inconclusive tie with median_l10 within 95% CI."},
+        "pf": {"method": "lgbm_v1", "decision_status": "clear_winner_over_best_baseline"},
+        "fga": {"method": "lgbm_v1", "decision_status": "clear_winner_over_best_baseline"},
+        "ftm": {"method": "lgbm_v1", "decision_status": "clear_winner_over_best_baseline"},
+        "fg3m": {"method": "not_evaluated_legacy_only", "decision_status": "not_evaluated", "note": "3PM not evaluated in Phase 1.4; do not claim improved."}
+      },
+      "dependency_versions": {
+        "python": "3.12.16",
+        "lightgbm": "4.7.0",
+        "duckdb": "2.0.1",
+        "pandas": "3.1.1",
+        "numpy": "2.5.5",
+        "scikit-learn": "1.9.1",
+        "joblib": "1.6.0"
+      },
+      "notes": "Frozen Phase 1.4 causal candidate trained through 2026-11-23 (embargo 2026-11-24). Isolated for shadow validation; not active in production."
+    }
+  }
+}

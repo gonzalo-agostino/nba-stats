@@ -2473,6 +2473,45 @@ def create_app(
             final_response=str(out.get("final_response", "")),
         )
 
+    @app.get(
+        "/api/v1/models/registry",
+        dependencies=[require_user_auth],
+    )
+    def get_model_registry() -> dict[str, Any]:
+        """Return registered model metadata, active vs shadow IDs, stat selection and rotation policy."""
+        from nba_stats.ml.registry import load_registry
+
+        registry = load_registry()
+        return registry.model_dump()
+
+    @app.get(
+        "/api/v1/models/shadow/compare",
+        dependencies=[require_user_auth],
+    )
+    def get_shadow_comparisons(
+        game_date: str | None = None,
+        model_id: str | None = None,
+        stat: str | None = None,
+        limit: int = Query(default=100, ge=1, le=500),
+    ) -> dict[str, Any]:
+        """Read-only experimental shadow predictions vs active model (never mixed with official picks)."""
+        import duckdb
+
+        from nba_stats.ml.shadow import read_shadow_comparisons
+
+        db_path = cfg.duckdb_path
+        if not db_path.exists():
+            return {
+                "experimental": True,
+                "not_included_in_official_picks": True,
+                "count": 0,
+                "rows": [],
+            }
+        with duckdb.connect(str(db_path), read_only=True) as con:
+            return read_shadow_comparisons(
+                con, game_date=game_date, model_id=model_id, stat=stat, limit=limit
+            )
+
     @app.post(
         "/api/v1/chat",
         response_model=ChatResponse,

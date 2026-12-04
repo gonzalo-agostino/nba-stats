@@ -1,5 +1,10 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Fase 1.5 (2026-12-04 ART)
+
+- **Cierre 1.4 (`d9affcb`, integrado en `main` @ `9231ea8`):** se corrigió la referencia de holdout para usar el baseline congelado en desarrollo (`fixed_reference_by_stat`), se reforzó el embargo calendario en selección interna y OOF, y se etiquetó explícitamente el universo ex-post de `budget`.
+- **Gobernanza y aislamiento de candidato (`feat/ml-model-versioning`):** registro versionado con verificación SHA-256 *fail-closed*, empaquetado inmutable separado de `data/warehouse/` y `artifacts/models/`, modo sombra sobre `prediction_runs`/`prediction_snapshots` (`source='shadow_candidate'`) sin alterar `tracked_picks` ni ROI, y endpoints read-only autenticados. Sin cambios productivos ni escrituras en HF. [Informe de Fase 1.5](reports/2026-12-04-phase-1.5-model-versioning.md).
+
 ## Seguimiento Fase 1.4 (2026-12-04 ART)
 
 - **Evaluación real sobre snapshot congelado `e10c0756` (manifiesto `9ccc9abb...`):** `lgbm_v1` causal (`nba-pregame-v1`) supera fuera de muestra a todos los baselines (incl. Ridge) en `MIN, PTS, REB, AST, PRA, PR, PA, RA, PF, FGA, FTM`, y supera al modelo legado (referencia descriptiva no-OOS con sesgo `-2,19` en MIN y `-2,57` en PRA en holdout).
