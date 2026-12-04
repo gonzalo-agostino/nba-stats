@@ -23,6 +23,7 @@ from nba_stats.agent.chat import run_copilot_chat
 from nba_stats.agent.graph import build_prediction_graph, run_agent_query
 from nba_stats.agent.nodes import AgentNodes
 from nba_stats.api.cache_control import get_usage_telemetry
+from nba_stats.api.client_contract import require_parlay_contract
 from nba_stats.api.injuries import InjuryService, normalize_name
 from nba_stats.api.odds import (
     DEFAULT_MARKETS,
@@ -31,8 +32,17 @@ from nba_stats.api.odds import (
     SAVER_MARKETS,
     OddsService,
 )
-from nba_stats.api.paper_trading import nba_now, nba_today, resolve_odds_with_source
+from nba_stats.api.paper_trading import (
+    PAPER_TRADING_WRITE_LOCK,
+    PregameEligibilityError,
+    nba_now,
+    nba_today,
+    resolve_odds_with_source,
+    utc_now,
+)
 from nba_stats.api.parlay import ParlayService, build_parlay_recommendations
+from nba_stats.data.schema import init_schema
+from nba_stats.data.temporal_integrity import append_paper_trading_exclusions
 from nba_stats.api.schemas import (
     ActualBoxscorePlayerRow,
     ActualGameAuditSummary,
@@ -164,6 +174,7 @@ def create_app(
         or InjuryService(
             ttl_seconds=cfg.injuries_cache_ttl_seconds,
             error_backoff_seconds=cfg.injuries_error_backoff_seconds,
+            duckdb_path=cfg.duckdb_path,
         ),
         "odds_service": odds_service
         or OddsService(
@@ -179,6 +190,19 @@ def create_app(
         ),
         "parlay_service": ParlayService(duckdb_path=cfg.duckdb_path),
     }
+    if isinstance(state["injury_service"], InjuryService):
+        state["injury_service"].history_storage_repo = hf_sync.manager.repo_id if hf_sync.enabled else None
+        state["injury_service"].on_history_commit = lambda: hf_sync.mark_dirty("injury_observations")
+    if isinstance(state["odds_service"], OddsService):
+        state["odds_service"].history_storage_repo = hf_sync.manager.repo_id if hf_sync.enabled else None
+        state["odds_service"].on_history_commit = lambda: hf_sync.mark_dirty("odds_observations")
+    if isinstance(state["parlay_service"], ParlayService):
+        state["parlay_service"].history_storage_repo = (
+            hf_sync.manager.repo_id if hf_sync.enabled else None
+        )
+        state["parlay_service"].on_history_commit = lambda: hf_sync.mark_dirty(
+            "paper_trading_exclusions"
+        )
 
     _init_lock = threading.Lock()
 
@@ -186,7 +210,18 @@ def create_app(
         if state["simulator"] is None:
             with _init_lock:
                 if state["simulator"] is None:
-                    state["simulator"] = WhatIfSimulator(settings=cfg)
+                    sim = WhatIfSimulator(settings=cfg)
+                    sim.record_prediction_history = True
+                    sim.history_storage_repo = hf_sync.manager.repo_id if hf_sync.enabled else None
+                    sim.on_prediction_commit = lambda: hf_sync.mark_dirty("prediction_history")
+                    state["simulator"] = sim
+        elif isinstance(state["simulator"], WhatIfSimulator):
+            state["simulator"].history_storage_repo = (
+                hf_sync.manager.repo_id if hf_sync.enabled else None
+            )
+            state["simulator"].on_prediction_commit = lambda: hf_sync.mark_dirty(
+                "prediction_history"
+            )
         return state["simulator"]
 
     def _get_agent_nodes() -> AgentNodes:
@@ -362,12 +397,12 @@ def create_app(
                                 )
                                 if int(snap.get("picks_registered", 0)) > 0:
                                     hf_sync.mark_dirty("auto_scheduler_snapshot", critical=True)
-                                    hf_sync.push_db(f"Auto-snapshot ({today})")
 
                     await asyncio.to_thread(_run_snapshot_job)
                     last_snapshot_day = today
 
                 # 3. Late-night auto-sync & grade (after 23:00 ET) for finished early games
+                publication_attempted = False
                 if now_et.hour >= 23 and last_night_sync_day != today and (
                     _has_ungraded_recent_picks() or (hf_sync.enabled and hf_sync.manager.has_pending_changes)
                 ):
@@ -385,6 +420,9 @@ def create_app(
                     late_result = await asyncio.to_thread(_run_late_job, today)
                     if not hf_sync.enabled or not late_result["publication_attempted"] or late_result["published"]:
                         last_night_sync_day = today
+                    publication_attempted = late_result["publication_attempted"]
+                if not publication_attempted and hf_sync.enabled and hf_sync.manager.has_pending_changes:
+                    await asyncio.to_thread(hf_sync.push_db, f"Publish pending changes ({today})")
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Auto-scheduler tick error: %s", exc)
 
@@ -827,7 +865,7 @@ def create_app(
                 ) from exc
 
             op_gen: int | None = None
-            if result.get("picks_registered", 0) > 0 or not result.get("lines_from_cache", True):
+            if result.get("picks_registered", 0) > 0:
                 op_gen = hf_sync.mark_dirty("props_snapshot", critical=True)
             persistence = _confirm_durable_sync(
                 commit_message=f"API snapshot ({result.get('game_date')})",
@@ -1033,18 +1071,69 @@ def create_app(
 
     @app.post(
         "/api/v1/props/build-parlay",
-        dependencies=[limit_board],
+        dependencies=[Depends(require_parlay_contract), limit_board],
     )
     def build_parlay(request: ParlayBuildRequest) -> dict[str, Any]:
         """Build optimal parlay (combinada) suggestions matching target_odds and locked picks."""
         svc: OddsService = state["odds_service"]
+        slate_svc: SlateService = state["slate_service"]
         board = svc.build_prop_board(
             simulator=_get_simulator(),
-            slate_service=state["slate_service"],
+            slate_service=slate_svc,
             injury_service=state["injury_service"],
             game_date_str=request.game_date,
         )
-        result = build_parlay_recommendations(board.get("items") or [], request)
+        board_date_str = str(board.get("game_date") or "")[:10]
+        slate = slate_svc.get_today_slate(game_date=board_date_str or request.game_date) or {}
+        slate_games = slate.get("games") or []
+        games_by_id = {str(g["game_id"]): g for g in slate_games if g.get("game_id")}
+        slate_meta = {
+            "source": slate.get("source"),
+            "stale": bool(slate.get("stale", False)),
+            "fallback": bool(slate.get("fallback", False)),
+            "freshness": slate.get("freshness"),
+            "age_seconds": slate.get("age_seconds"),
+        }
+        ref_d: date | None = None
+        if board_date_str:
+            try:
+                ref_d = date.fromisoformat(board_date_str)
+            except ValueError:
+                ref_d = None
+        build_exclusions: list[dict[str, Any]] = []
+        parlay_svc: ParlayService = state["parlay_service"]
+        # Use the same connection mode as _connect_db() and service connections;
+        # DuckDB rejects mixing read_only=True with an open read-write connection
+        # to the same database file in the same process.
+        eval_con = (
+            duckdb.connect(str(cfg.duckdb_path))
+            if cfg.duckdb_path.exists()
+            else None
+        )
+        try:
+            result = build_parlay_recommendations(
+                board.get("items") or [],
+                request,
+                games_by_id=games_by_id,
+                ref_date=ref_d,
+                now_utc=utc_now(),
+                slate_meta=slate_meta,
+                con=eval_con,
+                storage_repo=parlay_svc.history_storage_repo,
+                exclusion_out=build_exclusions,
+            )
+        finally:
+            if eval_con is not None:
+                eval_con.close()
+        if build_exclusions and cfg.duckdb_path.exists():
+            try:
+                with PAPER_TRADING_WRITE_LOCK, duckdb.connect(str(cfg.duckdb_path)) as rw_con:
+                    init_schema(rw_con)
+                    inserted = append_paper_trading_exclusions(rw_con, build_exclusions)
+                if inserted > 0 and parlay_svc.on_history_commit is not None:
+                    parlay_svc.on_history_commit()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to record build_parlay exclusion audit: %s", exc)
         return {
             "game_date": board.get("game_date"),
             **result,
@@ -1091,9 +1180,19 @@ def create_app(
                 request,
                 idempotency=idem_ctx,
                 on_commit=_on_commit,
+                slate_service=state["slate_service"],
             )
         except IdempotencyConflictError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except PregameEligibilityError as exc:
+            raise HTTPException(
+                status_code=422,
+                detail={
+                    "code": "PREGAME_ELIGIBILITY_VIOLATION",
+                    "message": str(exc),
+                    "exclusions": exc.exclusions,
+                },
+            ) from exc
         if saved.get("_idempotent_replay"):
             return _finalize_idempotent_replay(saved, commit_message="Save parlay")
         persistence = _confirm_durable_sync(
@@ -2354,7 +2453,7 @@ def create_app(
     @app.post(
         "/api/v1/chat",
         response_model=ChatResponse,
-        dependencies=[require_user_auth, limit_ai_vertex],
+        dependencies=[require_user_auth, Depends(require_parlay_contract), limit_ai_vertex],
     )
     def chat_copilot(request: ChatRequest) -> ChatResponse:
         """Interactive multi-turn NBA Copilot with live access to ML simulator, props, parlays, injuries & WR."""

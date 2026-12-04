@@ -14,20 +14,32 @@ import threading
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import duckdb
+import pytest
 from fastapi.testclient import TestClient
 
 from nba_stats.api.app import create_app
-from nba_stats.api.paper_trading import record_grading_audit
+from nba_stats.api.injuries import InjuryService
+from nba_stats.api.odds import OddsService
+from nba_stats.api.paper_trading import nba_today, record_grading_audit
 from nba_stats.api.parlay import ParlayService
 from nba_stats.api.schemas import SaveParlayRequest
 from nba_stats.api.security import create_access_token
 from nba_stats.config import Settings
 from nba_stats.data.hf_sync import HFStorageSync
+from nba_stats.data.injury_history import latest_injury_observation
+from nba_stats.data.odds_history import latest_observation
+from nba_stats.data.prediction_history import (
+    append_prediction_run,
+    deterministic_prediction_id,
+    latest_prediction_snapshot,
+    publish_prediction_availability,
+)
 from nba_stats.data.schema import init_schema
 from nba_stats.data.storage import (
     MANIFEST_FORMAT_VERSION,
@@ -47,6 +59,118 @@ from nba_stats.data.storage import (
 
 TEST_AUTH_SECRET = "test-storage-reliability-secret-key-at-least-32-chars!"
 TEST_CRON_TOKEN = "test-cron-token-at-least-24-characters!"
+
+
+@pytest.mark.parametrize("retry_path", ["/api/v1/sync", "/api/v1/storage/sync"])
+def test_odds_history_only_survives_failed_publication_and_restart(
+    tmp_path: Path, retry_path: str,
+) -> None:
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    today = nba_today()
+    with duckdb.connect(str(seed)) as con:
+        con.execute("""
+            INSERT INTO prop_lines VALUES
+            (?, 'test-event', 'Home', 'Away', 'fanduel', 'Test Player',
+             'test player', 'pts', 20.5, 1.87, 1.96, current_timestamp)
+        """, [today])
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed)
+    cfg = _make_settings(
+        tmp_path / "writer", hf_dataset_repo="test/odds-history",
+        auto_sync_enabled=False, storage_sync_max_retries=0, storage_require_remote_durability=True,
+    )
+    slate = MagicMock()
+    slate.get_today_slate.return_value = {"game_date": today.isoformat(), "games": []}
+    injuries = MagicMock()
+    injuries.get_injuries.return_value = {"by_name": {}}
+    odds = OddsService(cfg.duckdb_path, api_key="test-key")
+    app = create_app(
+        settings=cfg, storage_backend=remote, simulator=MagicMock(),
+        slate_service=slate, injury_service=injuries, odds_service=odds,
+    )
+    manager = app.state.hf_sync.manager
+    assert manager.initialize_on_startup().ok
+    expected_cache = odds.get_lines_for_date(today)
+    remote.fail_commit_queue = [StorageTransientError("publication offline")]
+    events = [{"id": "test-event", "commence_time": f"{today}T23:00:00Z"}]
+    payload = {"bookmakers": [{"key": "fanduel", "markets": [{
+        "key": "player_points",
+        "outcomes": [{"description": "Test Player", "player_id": "test-player",
+                      "name": "Over", "point": 21.5, "price": 1.91}],
+    }]}]}
+    with (
+        patch.object(odds, "_fetch_events", return_value=events) as list_events,
+        patch.object(odds, "_fetch_event_props", return_value=payload) as fetch,
+        patch.object(odds, "fetch_and_cache_game_odds", return_value=0),
+    ):
+        client = TestClient(app)
+        path = "/api/v1/props/snapshot?force_refresh=true"
+        headers = {"X-Cron-Token": TEST_CRON_TOKEN}
+        query = {
+            "event_id": "test-event", "bookmaker": "fanduel", "market": "player_points", "side": "OVER",
+            "provider_player_id": "test-player", "cutoff": datetime.now(UTC),
+        }
+        with patch("nba_stats.api.odds.publish_availability", side_effect=RuntimeError("interrupted after commit")):
+            assert client.post(path, headers=headers).status_code == 500
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            orphan = con.execute("SELECT capture_id FROM odds_observations").fetchone()[0]
+            assert con.execute("SELECT count(*) FROM odds_capture_availability").fetchone() == (0,)
+            assert latest_observation(con, **(query | {"cutoff": datetime.now(UTC)})) is None
+        assert manager.has_pending_changes
+
+        failed = client.post(path, headers=headers)
+        assert failed.status_code == 503
+        assert fetch.call_count == 2
+        assert odds.get_lines_for_date(today) == expected_cache
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            assert con.execute("SELECT count(*) FROM tracked_picks WHERE game_date = ?", [today]).fetchone() == (0,)
+            captured = con.execute("""
+                SELECT * FROM odds_observations JOIN odds_capture_availability USING (capture_id)
+            """).fetchall()
+            raw = con.execute("SELECT capture_id FROM odds_observations ORDER BY capture_id").fetchall()
+        assert len(raw) == 2
+        assert len(captured) == 1
+        assert captured[0][0] != orphan
+        assert manager.has_pending_changes
+        assert remote.fetch_manifest().record_counts["odds_observations"] == 0
+        # Keep the local file and simulate process termination before shutdown's best-effort flush.
+        restarted_app = create_app(
+            settings=cfg, storage_backend=remote, simulator=MagicMock(),
+            slate_service=slate, injury_service=injuries, odds_service=odds,
+            enable_scheduler=True,
+        )
+        restarted = restarted_app.state.hf_sync.manager
+        assert restarted.initialize_on_startup().ok
+        assert restarted.has_pending_changes
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            assert con.execute("""
+                SELECT * FROM odds_observations JOIN odds_capture_availability USING (capture_id)
+            """).fetchall() == captured
+        remote.drop_response_after_commit = True
+        with patch(
+            "nba_stats.api.app.sync_finished_games_from_cdn",
+            return_value={"games_ingested": 0, "player_logs_ingested": 0},
+        ):
+            retry = TestClient(restarted_app).post(retry_path, headers=headers)
+        assert retry.status_code == 200
+        assert retry.json()["persistence"]["durable"] is True
+        assert not restarted.has_pending_changes
+        assert fetch.call_count == 2
+        assert list_events.call_count == 2
+        assert remote.fetch_manifest().record_counts["odds_observations"] == 2
+        assert remote.fetch_manifest().record_counts["odds_capture_availability"] == 1
+
+    restored = StorageManager(cfg, backend=remote)
+    assert restored.initialize_on_startup().ok
+    assert not restored.has_pending_changes
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        assert con.execute("""
+            SELECT * FROM odds_observations JOIN odds_capture_availability USING (capture_id)
+        """).fetchall() == captured
+        assert con.execute("SELECT capture_id FROM odds_observations ORDER BY capture_id").fetchall() == raw
+        assert latest_observation(con, **query) is None
+        assert latest_observation(con, **(query | {"cutoff": datetime.now(UTC)}))["capture_id"] == captured[0][0]
 
 
 # ---------------------------------------------------------------------------
@@ -377,9 +501,45 @@ def _user_headers() -> dict[str, str]:
     return {"Authorization": f"Bearer {token}"}
 
 
+def _upcoming_game_date() -> str:
+    return (nba_today() + timedelta(days=1)).isoformat()
+
+
+def _eligible_slate() -> MagicMock:
+    slate = MagicMock()
+
+    def _get_slate(game_date: str | None = None, force_refresh: bool = False) -> dict[str, Any]:
+        gdate = (game_date or _upcoming_game_date())[:10]
+        return {
+            "game_date": gdate,
+            "source": "nba_cdn_live",
+            "stale": False,
+            "fallback": False,
+            "freshness": "fresh",
+            "age_seconds": 5.0,
+            "games": [
+                {
+                    "game_id": "0022600100",
+                    "away_team_id": 1610612747,
+                    "away_abbr": "LAL",
+                    "home_team_id": 1610612743,
+                    "home_abbr": "DEN",
+                    "game_status": "8:00 pm ET",
+                    "game_state": "pre",
+                    "commence_time_utc": f"{gdate}T23:30:00Z",
+                    "schedule_source": "nba_cdn_live",
+                }
+            ],
+        }
+
+    slate.get_today_slate.side_effect = _get_slate
+    return slate
+
+
 def _sample_parlay_payload(label: str = "Combinada Segura") -> dict[str, Any]:
+    gdate = _upcoming_game_date()
     return {
-        "game_date": "2026-12-01",
+        "game_date": gdate,
         "label": label,
         "target_odds": 3.5,
         "combined_odds": 3.61,
@@ -389,7 +549,7 @@ def _sample_parlay_payload(label: str = "Combinada Segura") -> dict[str, Any]:
             {
                 "pick_id": "leg_1",
                 "game_id": "0022600100",
-                "game_date": "2026-12-01",
+                "game_date": gdate,
                 "player_id": 203999,
                 "player_name": "Nikola Jokic",
                 "team_abbreviation": "DEN",
@@ -404,7 +564,7 @@ def _sample_parlay_payload(label: str = "Combinada Segura") -> dict[str, Any]:
             {
                 "pick_id": "leg_2",
                 "game_id": "0022600100",
-                "game_date": "2026-12-01",
+                "game_date": gdate,
                 "player_id": 2544,
                 "player_name": "LeBron James",
                 "team_abbreviation": "LAL",
@@ -542,7 +702,7 @@ def test_06_interrupted_upload_preserves_remote_and_local(tmp_path: Path) -> Non
     # Mutate locally
     svc = ParlayService(cfg.duckdb_path)
     req = SaveParlayRequest.model_validate(_sample_parlay_payload("Interrupted Upload"))
-    svc.save_parlay(req)
+    svc.save_parlay(req, slate_service=_eligible_slate())
     mgr.mark_dirty("save_parlay", critical=True)
 
     backend.fail_commit_queue = [
@@ -567,7 +727,7 @@ def test_07_remote_failure_after_local_write_returns_503_not_durable(tmp_path: P
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "api_fail", storage_sync_max_retries=0)
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         backend.fail_commit_queue = [StorageTransientError("HF 503 Service Unavailable")]
         resp = client.post(
@@ -595,7 +755,7 @@ def test_08_successful_sync_updates_state_and_manifest(tmp_path: Path) -> None:
     sha0 = backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "api_ok")
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         resp = client.post(
             "/api/v1/props/parlays",
@@ -653,7 +813,7 @@ def test_10_concurrent_write_during_snapshot_generation(tmp_path: Path) -> None:
         for i in range(6):
             try:
                 req = SaveParlayRequest.model_validate(_sample_parlay_payload(f"Concurrent {i}"))
-                svc.save_parlay(req)
+                svc.save_parlay(req, slate_service=_eligible_slate())
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
 
@@ -708,7 +868,8 @@ def test_11_two_simultaneous_syncs_serialized(tmp_path: Path) -> None:
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
     ParlayService(cfg.duckdb_path).save_parlay(
-        SaveParlayRequest.model_validate(_sample_parlay_payload("Serialize Me"))
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Serialize Me")),
+        slate_service=_eligible_slate(),
     )
     mgr.mark_dirty("save_parlay", critical=True)
 
@@ -744,11 +905,17 @@ def test_12_remote_commit_conflict_parent_mismatch(tmp_path: Path) -> None:
     # Another writer commits directly to remote!
     other_db = tmp_path / "other" / "nba.duckdb"
     _build_seed_db(other_db)
-    ParlayService(other_db).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Remote Winner")))
+    ParlayService(other_db).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Remote Winner")),
+        slate_service=_eligible_slate(),
+    )
     remote_winner_sha = backend.seed_from_db_path(other_db, include_manifest=True, message="writer B")
 
     # Local writer tries to push based on stale parent_commit
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Local Pending")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Local Pending")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save_parlay", critical=True)
     res = mgr.sync_to_remote("writer A")
 
@@ -778,7 +945,8 @@ def test_13_prevent_overwrite_with_stale_base(tmp_path: Path) -> None:
 
     # New revision saves a parlay and syncs
     ParlayService(cfg_new.duckdb_path).save_parlay(
-        SaveParlayRequest.model_validate(_sample_parlay_payload("New Rev Parlay"))
+        SaveParlayRequest.model_validate(_sample_parlay_payload("New Rev Parlay")),
+        slate_service=_eligible_slate(),
     )
     mgr_new.mark_dirty("new_rev_write", critical=True)
     assert mgr_new.sync_to_remote("new rev").durable is True
@@ -786,7 +954,8 @@ def test_13_prevent_overwrite_with_stale_base(tmp_path: Path) -> None:
 
     # Old revision attempts to push stale base -> MUST fail with CONFLICT
     ParlayService(cfg_old.duckdb_path).save_parlay(
-        SaveParlayRequest.model_validate(_sample_parlay_payload("Stale Rev Parlay"))
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Stale Rev Parlay")),
+        slate_service=_eligible_slate(),
     )
     mgr_old.mark_dirty("stale_write", critical=True)
     stale_res = mgr_old.sync_to_remote("old rev")
@@ -885,7 +1054,7 @@ def test_17_to_21_preservation_across_simulated_restart(tmp_path: Path) -> None:
 
     # Instance 1 performs critical operations via API
     cfg1 = _make_settings(tmp_path / "inst_1")
-    app1 = create_app(settings=cfg1, storage_backend=backend)
+    app1 = create_app(settings=cfg1, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app1) as client1:
         headers = _user_headers()
 
@@ -929,9 +1098,13 @@ def test_17_to_21_preservation_across_simulated_restart(tmp_path: Path) -> None:
             ).fetchone()
             assert manual == ("WIN", 10.0, "MANUAL")
 
-            # 20. grading_audit_log preserved (seed + manual grade = 2)
+            # 20. Audit preserved: seed + manual grade + explicit deletion receipt.
             aud_count = con.execute("SELECT COUNT(*) FROM grading_audit_log").fetchone()[0]
-            assert aud_count == 2
+            assert aud_count == 3
+            assert con.execute(
+                "SELECT count(*) FROM grading_audit_log WHERE action='DELETE_PARLAY' AND entity_id=?",
+                [del_id],
+            ).fetchone() == (1,)
 
             # 18 & 21. Kept parlay exists, deleted parlay does NOT exist
             parlay_ids = [r[0] for r in con.execute("SELECT parlay_id FROM tracked_parlays").fetchall()]
@@ -958,7 +1131,10 @@ def test_22_bounded_retries_on_transient_errors(tmp_path: Path) -> None:
     cfg = _make_settings(tmp_path / "retry_inst", storage_sync_max_retries=2)
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Retry OK")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Retry OK")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
 
     # 2 transient failures followed by success on 3rd attempt
@@ -981,7 +1157,10 @@ def test_23_permanent_auth_error_never_retried(tmp_path: Path) -> None:
     cfg = _make_settings(tmp_path / "auth_err", storage_sync_max_retries=3)
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Auth Fail")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Auth Fail")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
 
     backend.fail_commit_queue = [StorageAuthError("HTTP 401 Invalid HF_TOKEN")]
@@ -999,7 +1178,7 @@ def test_24_recovery_after_simulated_restart_from_pending_retry(tmp_path: Path) 
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg1 = _make_settings(tmp_path / "r1", storage_sync_max_retries=0)
-    app1 = create_app(settings=cfg1, storage_backend=backend)
+    app1 = create_app(settings=cfg1, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app1) as c1:
         backend.fail_commit_queue = [StorageTransientError("Temporary outage")]
         r_fail = c1.post("/api/v1/props/parlays", json=_sample_parlay_payload("Recoverable"), headers=_user_headers())
@@ -1056,7 +1235,10 @@ def test_27_new_writes_during_in_flight_upload_remain_dirty(tmp_path: Path) -> N
     mgr.initialize_on_startup()
 
     svc = ParlayService(cfg.duckdb_path)
-    svc.save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Gen 1")))
+    svc.save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Gen 1")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("gen1", critical=True)
 
     # Inject a concurrent local write WHILE generation 1 is uploading over the network!
@@ -1066,7 +1248,10 @@ def test_27_new_writes_during_in_flight_upload_remain_dirty(tmp_path: Path) -> N
         nonlocal injected
         if not injected:
             injected = True
-            svc.save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Gen 2")))
+            svc.save_parlay(
+                SaveParlayRequest.model_validate(_sample_parlay_payload("Gen 2")),
+                slate_service=_eligible_slate(),
+            )
             mgr.mark_dirty("gen2", critical=True)
 
     backend.on_commit_hook = concurrent_write_during_upload
@@ -1097,7 +1282,10 @@ def test_28_ambiguous_lost_response_after_commit_reconciled(tmp_path: Path) -> N
     cfg = _make_settings(tmp_path / "ambig", storage_sync_max_retries=1)
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Ambiguous OK")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Ambiguous OK")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
 
     # Backend commits the snapshot, then drops the HTTP response!
@@ -1123,7 +1311,7 @@ def test_29_idempotent_replay_of_critical_write_no_duplicates(tmp_path: Path) ->
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "idem", storage_sync_max_retries=0)
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         headers = {**_user_headers(), "Idempotency-Key": "parlay-key-001"}
         payload = _sample_parlay_payload("Idempotent Parlay")
@@ -1154,8 +1342,16 @@ def test_30_two_simulated_writers_conflict_detection(tmp_path: Path) -> None:
     backend = InMemoryFakeHFBackend()
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
-    app_a = create_app(settings=_make_settings(tmp_path / "writer_a", storage_writer_id="rev-a"), storage_backend=backend)
-    app_b = create_app(settings=_make_settings(tmp_path / "writer_b", storage_writer_id="rev-b"), storage_backend=backend)
+    app_a = create_app(
+        settings=_make_settings(tmp_path / "writer_a", storage_writer_id="rev-a"),
+        storage_backend=backend,
+        slate_service=_eligible_slate(),
+    )
+    app_b = create_app(
+        settings=_make_settings(tmp_path / "writer_b", storage_writer_id="rev-b"),
+        storage_backend=backend,
+        slate_service=_eligible_slate(),
+    )
 
     with TestClient(app_a) as client_a, TestClient(app_b) as client_b:
         headers = _user_headers()
@@ -1194,7 +1390,10 @@ def test_32_db_and_manifest_published_atomically(tmp_path: Path) -> None:
     cfg = _make_settings(tmp_path / "atomic_pub")
     mgr = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Atomic")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Atomic")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
     res = mgr.sync_to_remote("atomic commit")
 
@@ -1299,7 +1498,7 @@ def test_36_idempotency_concurrent_same_key_single_tx_no_duplicate(tmp_path: Pat
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "idem_concurrent")
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     barrier = threading.Barrier(2)
     responses: list[Any] = []
     errors: list[Exception] = []
@@ -1365,7 +1564,11 @@ def test_37_idempotency_payload_mismatch_returns_409_and_tx_rollback(
         operation_id="op_rb",
     )
     try:
-        svc.save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Must Rollback")), idempotency=ctx)
+        svc.save_parlay(
+            SaveParlayRequest.model_validate(_sample_parlay_payload("Must Rollback")),
+            idempotency=ctx,
+            slate_service=_eligible_slate(),
+        )
         raise AssertionError("Expected RuntimeError")
     except RuntimeError:
         pass
@@ -1377,7 +1580,7 @@ def test_37_idempotency_payload_mismatch_returns_409_and_tx_rollback(
 
     # 2. Verify reusing same key with different payload returns HTTP 409
     cfg = _make_settings(tmp_path / "idem_mismatch")
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         headers = {**_user_headers(), "Idempotency-Key": "reuse-key-01"}
         r1 = client.post("/api/v1/props/parlays", json=_sample_parlay_payload("Payload A"), headers=headers)
@@ -1416,6 +1619,7 @@ def test_38_generation_bound_durability_deterministic_barrier(tmp_path: Path) ->
     svc.save_parlay(
         SaveParlayRequest.model_validate(_sample_parlay_payload("Op Gen 1")),
         on_commit=lambda: gen1_box.append(mgr.mark_dirty("gen1", critical=True)),
+        slate_service=_eligible_slate(),
     )
     assert gen1_box == [1]
 
@@ -1433,6 +1637,7 @@ def test_38_generation_bound_durability_deterministic_barrier(tmp_path: Path) ->
     svc.save_parlay(
         SaveParlayRequest.model_validate(_sample_parlay_payload("Op Gen 2")),
         on_commit=lambda: gen2_box.append(mgr.mark_dirty("gen2", critical=True)),
+        slate_service=_eligible_slate(),
     )
     assert gen2_box == [2]
 
@@ -1534,7 +1739,7 @@ def test_41_audit_log_truncation_blocked_and_legitimate_parlay_deletion_allowed(
     backend.seed_from_db_path(seed_db, include_manifest=True)
 
     cfg = _make_settings(tmp_path / "guard_test")
-    app = create_app(settings=cfg, storage_backend=backend)
+    app = create_app(settings=cfg, storage_backend=backend, slate_service=_eligible_slate())
     with TestClient(app) as client:
         headers = _user_headers()
         # Create and then legitimately delete the only parlay -> 200 OK durable
@@ -1570,7 +1775,10 @@ def test_42_sync_time_budget_exhausted_releases_locks(tmp_path: Path) -> None:
     )
     mgr = StorageManager(cfg, backend=backend)
     mgr.initialize_on_startup()
-    ParlayService(cfg.duckdb_path).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Budget")))
+    ParlayService(cfg.duckdb_path).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Budget")),
+        slate_service=_eligible_slate(),
+    )
     mgr.mark_dirty("save", critical=True)
 
     def slow_fail(_manifest, _db_bytes):
@@ -1606,7 +1814,10 @@ def test_43_rollback_old_writer_without_manifest_update_detected(tmp_path: Path)
     # Simulate legacy code (00022-cog) overwriting nba.duckdb while leaving stale manifest untouched
     mutated_db = tmp_path / "mutated" / "nba.duckdb"
     _build_seed_db(mutated_db)
-    ParlayService(mutated_db).save_parlay(SaveParlayRequest.model_validate(_sample_parlay_payload("Old Rev Write")))
+    ParlayService(mutated_db).save_parlay(
+        SaveParlayRequest.model_validate(_sample_parlay_payload("Old Rev Write")),
+        slate_service=_eligible_slate(),
+    )
     backend.seed_files(
         db_bytes=mutated_db.read_bytes(),
         manifest=old_manifest,  # stale manifest from sha1!
@@ -1619,3 +1830,383 @@ def test_43_rollback_old_writer_without_manifest_update_detected(tmp_path: Path)
     assert res.ok is False
     assert res.state == PersistenceState.RECOVERY_REQUIRED
     assert "SHA-256" in (res.error or "") or "Tamaño" in (res.error or "")
+
+
+@pytest.mark.parametrize("retry_path", ["/api/v1/sync", "/api/v1/storage/sync"])
+def test_injury_history_only_survives_failed_publication_and_restart(
+    tmp_path: Path, retry_path: str
+) -> None:
+    """Injury history survives remote publish failure & restart with AUTO_SYNC_ENABLED=false and zero picks."""
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed)
+
+    cfg = _make_settings(
+        tmp_path / "writer",
+        hf_dataset_repo="test/injury-history",
+        auto_sync_enabled=False,
+        storage_sync_max_retries=0,
+        storage_require_remote_durability=True,
+    )
+    injuries = InjuryService(duckdb_path=cfg.duckdb_path)
+    app = create_app(
+        settings=cfg,
+        storage_backend=remote,
+        simulator=MagicMock(),
+        injury_service=injuries,
+    )
+    manager = app.state.hf_sync.manager
+    assert manager.initialize_on_startup().ok
+
+    payload = {
+        "timestamp": "2026-01-15T18:45:00Z",
+        "injuries": [
+            {
+                "team": {"abbreviation": "GS"},
+                "injuries": [
+                    {
+                        "athlete": {"displayName": "Test Injury Player", "id": "espn-555"},
+                        "status": "Out",
+                        "shortComment": "Ankle",
+                        "date": "2026-01-15T18:30:00Z",
+                    }
+                ],
+            }
+        ],
+    }
+
+    with patch.object(injuries, "_fetch_raw_json", return_value=payload):
+        # 1. Simulate crash/interruption during publish_injury_availability -> no invented timestamp
+        with patch(
+            "nba_stats.api.injuries.publish_injury_availability",
+            side_effect=RuntimeError("interrupted after commit"),
+        ):
+            injuries.get_injuries(force_refresh=True)
+
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            orphan_cap = con.execute("SELECT capture_id FROM injury_captures").fetchone()[0]
+            assert con.execute("SELECT count(*) FROM injury_capture_availability").fetchone() == (0,)
+            assert (
+                latest_injury_observation(
+                    con, provider_player_id="espn-555", cutoff=datetime.now(UTC)
+                )
+                is None
+            )
+        assert manager.has_pending_changes
+
+        # 2. Second fetch commits with availability, then remote push fails transiently
+        injuries.get_injuries(force_refresh=True)
+        remote.fail_commit_queue = [StorageTransientError("remote offline")]
+        failed_sync = manager.sync_to_remote("injury sync attempt")
+        assert failed_sync.durable is False
+
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            assert con.execute("SELECT count(*) FROM injury_captures").fetchone() == (2,)
+            assert con.execute("SELECT count(*) FROM injury_capture_availability").fetchone() == (1,)
+            confirmed = con.execute(
+                "SELECT capture_id, available_at FROM injury_capture_availability"
+            ).fetchone()
+            assert confirmed is not None
+            confirmed_id, confirmed_avail = confirmed
+
+    # 3. Simulated restart with local file present and AUTO_SYNC_ENABLED=false, zero new picks
+    remote.fail_commit_queue = []
+    restarted_injuries = MagicMock()
+    restarted_injuries.cache_info.return_value = {"fingerprint": "noop"}
+    restarted_injuries.get_injuries.return_value = {"by_name": {}, "fingerprint": "noop"}
+    restarted_app = create_app(
+        settings=cfg,
+        storage_backend=remote,
+        simulator=MagicMock(),
+        injury_service=restarted_injuries,
+    )
+    restarted_mgr = restarted_app.state.hf_sync.manager
+    assert restarted_mgr.initialize_on_startup().ok
+    assert restarted_mgr.has_pending_changes
+
+    # Recovery MUST NOT invent available_at for the orphaned capture
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM injury_captures").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM injury_observations").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM injury_capture_availability").fetchone() == (1,)
+        assert (
+            con.execute(
+                "SELECT count(*) FROM injury_capture_availability WHERE capture_id = ?",
+                [orphan_cap],
+            ).fetchone()
+            == (0,)
+        )
+
+    # Publish via existing sync endpoint without any new picks
+    client = TestClient(restarted_app)
+    with patch(
+        "nba_stats.api.app.sync_finished_games_from_cdn",
+        return_value={"games_ingested": 0, "player_logs_ingested": 0},
+    ):
+        resp = client.post(retry_path, headers={"X-Cron-Token": TEST_CRON_TOKEN})
+    assert resp.status_code == 200
+    assert not restarted_mgr.has_pending_changes
+
+    # Fresh reader booting from remote receives both captures and exact original availability marker
+    reader_cfg = _make_settings(
+        tmp_path / "reader",
+        hf_dataset_repo="test/injury-history",
+        auto_sync_enabled=False,
+    )
+    reader_mgr = StorageManager(reader_cfg, backend=remote, sleep_fn=lambda _: None)
+    assert reader_mgr.initialize_on_startup().ok
+    with duckdb.connect(str(reader_cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM injury_captures").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM injury_observations").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM injury_capture_availability").fetchone() == (1,)
+        restored = con.execute(
+            "SELECT capture_id, available_at FROM injury_capture_availability"
+        ).fetchone()
+        assert restored == (confirmed_id, confirmed_avail)
+        obs = latest_injury_observation(
+            con, provider_player_id="espn-555", cutoff=datetime.now(UTC)
+        )
+        assert obs is not None
+        assert obs["capture_id"] == confirmed_id
+        assert obs["status"] == "OUT"
+
+
+def test_injury_history_truncation_blocked(tmp_path: Path) -> None:
+    """StorageManager blocks upload if append-only injury history shrinks below remote baseline."""
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    svc = InjuryService(duckdb_path=seed)
+    payload = {
+        "injuries": [
+            {
+                "team": {"abbreviation": "BOS"},
+                "injuries": [
+                    {
+                        "athlete": {"displayName": "Baseline Player", "id": "espn-777"},
+                        "status": "Out",
+                    }
+                ],
+            }
+        ]
+    }
+    with patch.object(svc, "_fetch_raw_json", return_value=payload):
+        svc.get_injuries(force_refresh=True)
+
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed, include_manifest=True)
+
+    cfg = _make_settings(tmp_path / "trunc_test", storage_sync_max_retries=0)
+    mgr = StorageManager(cfg, backend=remote, sleep_fn=lambda _: None)
+    assert mgr.initialize_on_startup().ok
+
+    # Maliciously/accidentally truncate injury_observations locally
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        con.execute("DELETE FROM injury_observations")
+        con.execute("FORCE CHECKPOINT")
+
+    mgr.mark_dirty("test_truncation", critical=True)
+    res = mgr.sync_to_remote("should block truncation")
+    assert res.durable is False
+    assert res.state == PersistenceState.RECOVERY_REQUIRED
+    assert "truncamiento" in (res.error or "").lower()
+
+
+@pytest.mark.parametrize("retry_path", ["/api/v1/sync", "/api/v1/storage/sync"])
+def test_prediction_history_survives_failed_publication_and_restart(
+    tmp_path: Path, retry_path: str
+) -> None:
+    """Prediction history survives remote failure & restart with AUTO_SYNC_ENABLED=false and zero picks."""
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed)
+
+    cfg = _make_settings(
+        tmp_path / "writer",
+        hf_dataset_repo="test/prediction-history",
+        auto_sync_enabled=False,
+        storage_sync_max_retries=0,
+        storage_require_remote_durability=True,
+    )
+    restarted_injuries = MagicMock()
+    restarted_injuries.cache_info.return_value = {"fingerprint": "noop"}
+    restarted_injuries.get_injuries.return_value = {"by_name": {}, "fingerprint": "noop"}
+    app = create_app(
+        settings=cfg,
+        storage_backend=remote,
+        simulator=MagicMock(),
+        injury_service=restarted_injuries,
+    )
+    manager = app.state.hf_sync.manager
+    assert manager.initialize_on_startup().ok
+
+    orphan_run = "50000000-0000-0000-0000-000000000001"
+    confirmed_run = "50000000-0000-0000-0000-000000000002"
+    gen_ts = datetime(2026, 1, 15, 19, 0, tzinfo=UTC)
+    avail_ts = datetime(2026, 1, 15, 19, 1, tzinfo=UTC)
+
+    def _make_run_and_snap(rid: str) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+        pid = deterministic_prediction_id(rid, 1)
+        run = {
+            "run_id": rid,
+            "storage_repo": "test/prediction-history",
+            "source": "simulate",
+            "game_id": "G-REC",
+            "game_date": nba_today(),
+            "team_id": 1,
+            "opponent_team_id": 2,
+            "prediction_cutoff": gen_ts,
+            "generated_at": gen_ts,
+            "model_version": "mv-1",
+            "model_artifact_sha256": "a" * 64,
+            "feature_version": "fv-1",
+            "config_json": "{}",
+            "injury_capture_id": None,
+            "injury_provenance_status": "not_applicable",
+            "injury_context_json": None,
+            "completeness": "complete",
+            "missing_reasons_json": None,
+        }
+        snap = {
+            "prediction_id": pid,
+            "run_id": rid,
+            "snapshot_ordinal": 1,
+            "storage_repo": "test/prediction-history",
+            "game_id": "G-REC",
+            "nba_player_id": 102,
+            "player_name": "Jamal Murray",
+            "team_abbreviation": "DEN",
+            "opponent_abbreviation": "LAL",
+            "stat": "pts",
+            "projected_value": 24.5,
+            "projected_minutes": 34.0,
+            "intermediate_json": "{}",
+            "prediction_cutoff": gen_ts,
+            "generated_at": gen_ts,
+            "model_version": "mv-1",
+            "model_artifact_sha256": "a" * 64,
+            "feature_version": "fv-1",
+            "features_json": '{"pred_min":34.0}',
+            "injury_capture_id": None,
+            "injury_observation_ordinal": None,
+            "injury_provenance_status": "not_applicable",
+            "completeness": "complete",
+            "missing_reasons_json": None,
+        }
+        return run, [snap]
+
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        r1, s1 = _make_run_and_snap(orphan_run)
+        r2, s2 = _make_run_and_snap(confirmed_run)
+        assert append_prediction_run(con, r1, s1) is True
+        assert append_prediction_run(con, r2, s2) is True
+        # Only confirmed_run gets an availability marker; orphan_run simulates interrupted publish
+        assert publish_prediction_availability(con, avail_ts, run_ids=[confirmed_run]) == 1
+        con.execute("FORCE CHECKPOINT")
+
+    manager.mark_dirty("prediction_history")
+    remote.fail_commit_queue = [StorageTransientError("remote offline")]
+    assert manager.sync_to_remote("prediction sync attempt").durable is False
+
+    # Simulated restart with local file intact, AUTO_SYNC_ENABLED=false, zero new picks
+    remote.fail_commit_queue = []
+    restarted_app = create_app(
+        settings=cfg,
+        storage_backend=remote,
+        simulator=MagicMock(),
+        injury_service=restarted_injuries,
+    )
+    restarted_mgr = restarted_app.state.hf_sync.manager
+    assert restarted_mgr.initialize_on_startup().ok
+    assert restarted_mgr.has_pending_changes
+
+    # Recovery MUST NOT invent available_at for orphan_run
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM prediction_runs").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM prediction_snapshots").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM prediction_run_availability").fetchone() == (1,)
+        assert (
+            con.execute(
+                "SELECT count(*) FROM prediction_run_availability WHERE run_id = ?::UUID",
+                [orphan_run],
+            ).fetchone()
+            == (0,)
+        )
+
+    client = TestClient(restarted_app)
+    with patch(
+        "nba_stats.api.app.sync_finished_games_from_cdn",
+        return_value={"games_ingested": 0, "player_logs_ingested": 0},
+    ):
+        resp = client.post(retry_path, headers={"X-Cron-Token": TEST_CRON_TOKEN})
+    assert resp.status_code == 200
+    assert not restarted_mgr.has_pending_changes
+
+    # Fresh reader confirms remote durability and exact original availability timestamp
+    reader_cfg = _make_settings(
+        tmp_path / "reader",
+        hf_dataset_repo="test/prediction-history",
+        auto_sync_enabled=False,
+    )
+    reader_mgr = StorageManager(reader_cfg, backend=remote, sleep_fn=lambda _: None)
+    assert reader_mgr.initialize_on_startup().ok
+    with duckdb.connect(str(reader_cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM prediction_runs").fetchone() == (2,)
+        assert con.execute("SELECT count(*) FROM prediction_run_availability").fetchone() == (1,)
+        snap = latest_prediction_snapshot(con, nba_player_id=102, stat="pts", cutoff=avail_ts)
+        assert snap is not None
+        assert str(snap["run_id"]) == confirmed_run
+        assert snap["available_at"] == avail_ts
+
+
+def test_prediction_history_truncation_blocked(tmp_path: Path) -> None:
+    """StorageManager blocks upload if append-only prediction history shrinks below remote baseline."""
+    seed = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed)
+    gen_ts = datetime(2026, 1, 15, 19, 0, tzinfo=UTC)
+    rid = "50000000-0000-0000-0000-000000000009"
+    with duckdb.connect(str(seed)) as con:
+        append_prediction_run(
+            con,
+            {
+                "run_id": rid,
+                "storage_repo": None,
+                "source": "simulate",
+                "game_id": "G-BASE",
+                "game_date": nba_today(),
+                "team_id": 1,
+                "opponent_team_id": 2,
+                "prediction_cutoff": gen_ts,
+                "generated_at": gen_ts,
+                "model_version": "mv-1",
+                "model_artifact_sha256": "b" * 64,
+                "feature_version": "fv-1",
+                "config_json": "{}",
+                "injury_capture_id": None,
+                "injury_provenance_status": "not_applicable",
+                "injury_context_json": None,
+                "completeness": "complete",
+                "missing_reasons_json": None,
+            },
+            [],
+        )
+        publish_prediction_availability(con, gen_ts, run_ids=[rid])
+        con.execute("FORCE CHECKPOINT")
+
+    remote = InMemoryFakeHFBackend()
+    remote.seed_from_db_path(seed, include_manifest=True)
+
+    cfg = _make_settings(tmp_path / "pred_trunc", storage_sync_max_retries=0)
+    mgr = StorageManager(cfg, backend=remote, sleep_fn=lambda _: None)
+    assert mgr.initialize_on_startup().ok
+
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        con.execute("DELETE FROM prediction_runs")
+        con.execute("FORCE CHECKPOINT")
+
+    mgr.mark_dirty("test_pred_truncation", critical=True)
+    res = mgr.sync_to_remote("should block prediction truncation")
+    assert res.durable is False
+    assert res.state == PersistenceState.RECOVERY_REQUIRED
+    assert "truncamiento" in (res.error or "").lower()

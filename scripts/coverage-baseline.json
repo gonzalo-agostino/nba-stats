@@ -1,0 +1,66 @@
+{
+  "base": "c2b7d9ed3936aac9158f6c5ab16e88c8fa5e5e9a",
+  "policy": "Floor measured percentages to integer points; raise after new regression coverage; never auto-lower. Windows baseline must be reconciled with Linux evidence.",
+  "floors": {
+    "global": {
+      "lines": 81,
+      "branches": 67
+    },
+    "src/nba_stats/agent/chat.py": {
+      "lines": 80,
+      "branches": 63
+    },
+    "src/nba_stats/agent/chat_verifier.py": {
+      "lines": 87,
+      "branches": 76
+    },
+    "src/nba_stats/agent/verifier.py": {
+      "lines": 80,
+      "branches": 66
+    },
+    "src/nba_stats/api/paper_trading.py": {
+      "lines": 87,
+      "branches": 80
+    },
+    "src/nba_stats/api/parlay.py": {
+      "lines": 82,
+      "branches": 70
+    },
+    "src/nba_stats/api/security.py": {
+      "lines": 88,
+      "branches": 77
+    },
+    "src/nba_stats/data/hf_sync.py": {
+      "lines": 57,
+      "branches": 0
+    },
+    "src/nba_stats/data/injury_history.py": {
+      "lines": 89,
+      "branches": 76
+    },
+    "src/nba_stats/data/migrations.py": {
+      "lines": 92,
+      "branches": 83
+    },
+    "src/nba_stats/data/odds_history.py": {
+      "lines": 90,
+      "branches": 80
+    },
+    "src/nba_stats/data/prediction_history.py": {
+      "lines": 86,
+      "branches": 71
+    },
+    "src/nba_stats/data/storage.py": {
+      "lines": 79,
+      "branches": 66
+    },
+    "src/nba_stats/data/temporal_integrity.py": {
+      "lines": 86,
+      "branches": 80
+    },
+    "src/nba_stats/data/preservation.py": {
+      "lines": 93,
+      "branches": 85
+    }
+  }
+}

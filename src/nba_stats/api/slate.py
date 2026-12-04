@@ -170,6 +170,7 @@ class SlateService:
                     "home_team_id": home_id,
                     "home_abbr": team_abbr_map.get(home_id, str(home_id)),
                     "game_status": str(row.get("GAME_STATUS_TEXT") or "Scheduled").strip(),
+                    "schedule_source": "nba_stats_scoreboard_v2",
                 }
             )
         return games
@@ -274,6 +275,7 @@ class SlateService:
             else:
                 status_text = short_detail
 
+            status_name = str(status_type.get("name") or "").strip() or None
             commence_iso = str(comp.get("date") or ev.get("date") or "").strip() or None
             games.append(
                 {
@@ -283,8 +285,10 @@ class SlateService:
                     "home_team_id": home_id,
                     "home_abbr": home_abbr,
                     "game_status": status_text,
+                    "status_name": status_name,
                     "commence_time_utc": commence_iso,
                     "game_state": raw_state or None,
+                    "schedule_source": "espn_scoreboard",
                 }
             )
 
@@ -359,6 +363,8 @@ class SlateService:
                     "game_status": f"Final ({int(r[5])}-{int(r[6])})"
                     if r[5] is not None and r[6] is not None
                     else "Final",
+                    "game_state": "post",
+                    "schedule_source": "duckdb_historical",
                 }
                 for r in rows
             ]
@@ -411,6 +417,8 @@ class SlateService:
                         "game_status": str(g.get("gameStatusText") or "Scheduled").strip(),
                         "commence_time_utc": str(g.get("gameTimeUTC") or "").strip() or None,
                         "game_state": g_state,
+                        "status_code": gs_num or None,
+                        "schedule_source": "nba_cdn_live",
                     }
                 )
         return sb_date, games

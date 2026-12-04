@@ -161,17 +161,59 @@ def test_dependent_legs_expose_only_a_theoretical_price_and_preserve_zero_hit_ra
 
 
 def test_build_route_serializes_unavailable_metrics_as_json_null() -> None:
+    from datetime import timedelta
+
+    from nba_stats.api.paper_trading import nba_today
+
+    upcoming = nba_today() + timedelta(days=1)
+    items = _sample_board_items()[:2]
+    for it in items:
+        it["game_date"] = upcoming.isoformat()
     odds = MagicMock()
     odds.build_prop_board.return_value = {
-        "game_date": "2026-11-28",
-        "items": _sample_board_items()[:2],
+        "game_date": upcoming.isoformat(),
+        "items": items,
+    }
+    slate = MagicMock()
+    slate.get_today_slate.return_value = {
+        "game_date": upcoming.isoformat(),
+        "source": "nba_cdn_live",
+        "stale": False,
+        "fallback": False,
+        "freshness": "fresh",
+        "age_seconds": 5.0,
+        "games": [
+            {
+                "game_id": "G1",
+                "away_abbr": "LAL",
+                "home_abbr": "DEN",
+                "game_status": "8:00 pm ET",
+                "game_state": "pre",
+                "commence_time_utc": f"{upcoming.isoformat()}T23:30:00Z",
+                "schedule_source": "nba_cdn_live",
+            },
+            {
+                "game_id": "G2",
+                "away_abbr": "NYK",
+                "home_abbr": "BOS",
+                "game_status": "8:00 pm ET",
+                "game_state": "pre",
+                "commence_time_utc": f"{upcoming.isoformat()}T23:30:00Z",
+                "schedule_source": "nba_cdn_live",
+            },
+        ],
     }
     app = create_app(
         settings=Settings(app_env="test"),
         simulator=MagicMock(),
         odds_service=odds,
+        slate_service=slate,
     )
-    response = TestClient(app).post("/api/v1/props/build-parlay", json={"target_odds": 3.5})
+    response = TestClient(app).post(
+        "/api/v1/props/build-parlay",
+        headers={"X-NBA-Client-Contract": "2"},
+        json={"target_odds": 3.5},
+    )
 
     assert response.status_code == 200
     parlay, = response.json()["parlays"]
@@ -247,7 +289,8 @@ def test_parlay_persistence_and_automatic_grading(tmp_path: Path) -> None:
                     locked=False,
                 ),
             ],
-        )
+        ),
+        enforce_pregame=False,
     )
     assert saved["status"] == "PENDING"
 
@@ -384,7 +427,8 @@ def test_grading_does_not_use_previous_day_back_to_back_boxscore(tmp_path: Path)
                     locked=True,
                 ),
             ],
-        )
+        ),
+        enforce_pregame=False,
     )
     parlay_res = parlay_svc.grade_pending_parlays()
     assert parlay_res["graded"] == 0

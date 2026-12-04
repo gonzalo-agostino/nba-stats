@@ -1,4 +1,9 @@
 {
+  "git": {
+    "deploymentEnabled": {
+      "fix/pwa-api-contract": false
+    }
+  },
   "headers": [
     {
       "source": "/sw.js",

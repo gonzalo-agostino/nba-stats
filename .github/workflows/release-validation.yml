@@ -1,0 +1,67 @@
+name: Release validation (no deployment)
+on:
+  workflow_dispatch:
+  push:
+    branches: [fix/phase-0-release-reproducibility, "release/**"]
+  pull_request:
+    paths: [Dockerfile, .dockerignore, 'scripts/release/**', .github/workflows/release-validation.yml]
+permissions:
+  contents: read
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build Linux amd64 and retain OCI archive
+        run: |
+          mkdir -p release-evidence
+          git rev-parse HEAD > release-evidence/source-sha.txt
+          docker buildx create --use --driver docker-container
+          docker buildx build --no-cache --platform linux/amd64 --provenance=false --tag nba-release:validation --output type=oci,dest=release-evidence/candidate.oci.tar --output type=docker --metadata-file release-evidence/build.json .
+          docker buildx build --no-cache --platform linux/amd64 --provenance=false --tag nba-release:rebuilt --output type=oci,dest=release-evidence/rebuilt.oci.tar --output type=docker --metadata-file release-evidence/rebuilt-build.json .
+          sha256sum release-evidence/rebuilt.oci.tar > release-evidence/rebuilt-archive.sha256
+          docker image inspect nba-release:validation > release-evidence/image.json
+          sha256sum release-evidence/candidate.oci.tar > release-evidence/archive.sha256
+      - name: Production imports, user, paths and inventory without network
+        run: |
+          docker run --rm --network none -e APP_ENV=test -e HF_DATASET_REPO= -e HF_TOKEN= -e THE_ODDS_API_KEY= nba-release:validation python -c 'import os, json, importlib.metadata as m; import lightgbm, duckdb, nba_stats.api.app; from nba_stats.config import Settings; from pathlib import Path; assert os.getuid()==1000; assert Settings().project_root==Path("/home/user/app"); [p.touch() for p in [Path("data/warehouse/probe"),Path("artifacts/models/probe")]]; print(json.dumps({d.metadata["Name"]:d.version for d in m.distributions()},sort_keys=True))' > release-evidence/python-packages.json
+          docker run --rm --network none nba-release:validation dpkg-query -W > release-evidence/system-packages.txt
+      - uses: astral-sh/setup-uv@v7
+      - name: Compare two clean production and build inventories
+        run: |
+          uv run --no-project scripts/release/compare_builds.py
+      - name: Start without credentials
+        run: |
+          docker run -d --name release-smoke --network none -e APP_ENV=test -e AUTO_SYNC_ENABLED=false -e HF_DATASET_REPO= -e HF_TOKEN= -e THE_ODDS_API_KEY= nba-release:validation
+          for attempt in $(seq 1 30); do
+            if docker exec release-smoke python -c 'import urllib.request; assert urllib.request.urlopen("http://127.0.0.1:8080/api/v1/health").status == 200'; then break; fi
+            sleep 2
+          done
+          docker exec release-smoke python -c 'import urllib.request; print(urllib.request.urlopen("http://127.0.0.1:8080/api/v1/health").read().decode())' > release-evidence/health.json
+          docker logs release-smoke > release-evidence/startup.log 2>&1
+          docker stop release-smoke
+      - name: Recovery on real image (test tools in disposable writable layer)
+        run: |
+          docker run --name release-gate --user root -v "$PWD/tests:/home/user/app/tests:ro" -v "$PWD/scripts:/home/user/app/scripts:ro" nba-release:validation uv sync --locked --no-cache
+          docker commit release-gate nba-release:test-tools
+          docker run --name release-tests --network none --user user -e APP_ENV=test -e HF_DATASET_REPO= -e HF_TOKEN= -e THE_ODDS_API_KEY= -v "$PWD/tests:/home/user/app/tests:ro" -v "$PWD/scripts:/home/user/app/scripts:ro" nba-release:test-tools python scripts/release/validate.py
+      - name: Preservation benchmark
+        run: |
+          uname -a > release-evidence/benchmark-resources.txt
+          lscpu >> release-evidence/benchmark-resources.txt
+          free -b >> release-evidence/benchmark-resources.txt
+          docker info --format '{{json .}}' > release-evidence/docker-resources.json
+          for rows in 10000 100000 1000000; do
+            docker run --rm --network none -v "$PWD/scripts:/home/user/app/scripts:ro" -v "$PWD/tests:/home/user/app/tests:ro" -v "$PWD/release-evidence:/evidence" nba-release:test-tools python scripts/benchmark_preservation.py --rows "$rows" --output "/evidence/benchmark-$rows.json"
+          done
+          docker run --rm --network none -v "$PWD/scripts:/home/user/app/scripts:ro" -v "$PWD/tests:/home/user/app/tests:ro" -v "$PWD/release-evidence:/evidence" nba-release:test-tools python scripts/benchmark_preservation.py --rows 1000000 --no-tracemalloc --output /evidence/benchmark-1000000-without-tracing.json
+      - name: Collect recovery evidence
+        if: always()
+        run: docker cp release-tests:/home/user/app/release-evidence/. release-evidence/ || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-linux-amd64-${{ github.sha }}
+          path: release-evidence/
+          retention-days: 30

@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import threading
 import time
+import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +23,18 @@ import pandas as pd
 
 from nba_stats.api.paper_trading import nba_today
 from nba_stats.config import FeaturesConfig, Settings, load_features_config
+from nba_stats.data.injury_history import normalize_name
+from nba_stats.data.prediction_history import (
+    _canonical_json,
+    append_prediction_run,
+    compute_artifact_sha256,
+    compute_feature_version,
+    deterministic_prediction_id,
+    publish_prediction_availability,
+    validate_injury_context_for_run,
+)
+from nba_stats.data.schema import init_schema
+from nba_stats.data.storage import STORAGE_WRITE_LOCK, sanitize_error_message
 from nba_stats.features.pipeline import POS_GROUP_MAP
 from nba_stats.ml.explain import explain_prediction
 from nba_stats.simulator.schemas import (
@@ -29,6 +46,8 @@ from nba_stats.simulator.schemas import (
     StatProjection,
     WowyContext,
 )
+
+logger = logging.getLogger(__name__)
 
 
 class EntityResolutionError(ValueError):
@@ -84,8 +103,31 @@ class WhatIfSimulator:
             if (self.models_dir / f"{t}_model.joblib").exists()
         }
 
-        # Model & data version fingerprints for safe simulation cache identity (Fase 0.5)
+        # Model & data version fingerprints for safe simulation cache identity (Fase 0.5 & 0.6c)
         self.model_version: str = self._compute_model_version(meta_path)
+        self.model_artifact_sha256: str = compute_artifact_sha256(
+            [
+                meta_path,
+                self.models_dir / "min_model.joblib",
+                *(self.models_dir / f"{t}_model.joblib" for t in self.stage2_targets),
+            ]
+        )
+        self.feature_version: str = compute_feature_version(
+            self.stage1_features,
+            self.stage2_features,
+            list(self.stage2_models.keys()),
+            self.residual_anchors,
+        )
+        self.record_prediction_history: bool = False
+        self.history_storage_repo: str | None = None
+        self.on_prediction_commit: Callable[[], None] | None = None
+        self._history_schema_lock = threading.Lock()
+        self._history_schema_ready: bool = False
+        self._last_self_write_sig: str | None = None
+        self._last_self_write_size: int | None = None
+        self._last_checked_db_sig: str | None = None
+        self._effective_db_sig: str | None = None
+        self._run_meta_by_result_id: dict[int, dict[str, Any]] = {}
         self._data_version_counter: int = 0
         self._sim_cache_ttl_seconds: float = float(
             max(30, int(getattr(self.settings, "simulation_cache_ttl_seconds", 600)))
@@ -120,16 +162,287 @@ class WhatIfSimulator:
                 parts.append(f"{fname}:{st.st_mtime_ns}:{st.st_size}")
         return hashlib.sha256("|".join(parts).encode("utf-8")).hexdigest()[:16]
 
+    def _current_db_sig(self) -> str:
+        if self.duckdb_path is None or not self.duckdb_path.exists():
+            return "missing"
+        try:
+            st = self.duckdb_path.stat()
+            return f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            return "err"
+
+    def _read_warehouse_fingerprint(self) -> str | None:
+        if self.duckdb_path is None or not self.duckdb_path.exists():
+            return None
+        try:
+            with duckdb.connect(str(self.duckdb_path), read_only=True) as con:
+                row = con.execute(
+                    """
+                    SELECT
+                        (SELECT count(*) FROM player_game_logs),
+                        (SELECT max(game_date) FROM player_game_logs),
+                        (SELECT count(*) FROM games),
+                        (SELECT count(*) FROM players)
+                    """
+                ).fetchone()
+            if row is None:
+                return None
+            return f"{row[0]}:{row[1]}:{row[2]}:{row[3]}"
+        except Exception:  # noqa: BLE001
+            return None
+
     @property
     def data_version(self) -> str:
-        db_sig = "missing"
-        if self.duckdb_path.exists():
+        lock = getattr(self, "_cache_lock", None)
+        if lock is None:
+            return f"v{getattr(self, '_data_version_counter', 0)}:{self._current_db_sig()}"
+        with lock:
+            current_sig = self._current_db_sig()
+            last_self = getattr(self, "_last_self_write_sig", None)
+            last_checked = getattr(self, "_last_checked_db_sig", None)
+            eff = getattr(self, "_effective_db_sig", None)
+            if eff is not None and (current_sig == last_checked or current_sig == last_self):
+                return f"v{self._data_version_counter}:{eff}"
+            wh_fp = self._read_warehouse_fingerprint()
+            self._last_checked_db_sig = current_sig
+            self._effective_db_sig = wh_fp if wh_fp is not None else current_sig
+            return f"v{self._data_version_counter}:{self._effective_db_sig}"
+
+    def acknowledge_non_warehouse_db_write(self) -> None:
+        """Record a history-only DuckDB write so append-only metadata does not invalidate simulation caches."""
+        lock = getattr(self, "_cache_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if self.duckdb_path is not None and self.duckdb_path.exists():
+                try:
+                    st = self.duckdb_path.stat()
+                    new_sig = f"{st.st_size}:{st.st_mtime_ns}"
+                    if getattr(self, "_effective_db_sig", None) is None:
+                        wh_fp = self._read_warehouse_fingerprint()
+                        self._effective_db_sig = wh_fp if wh_fp is not None else new_sig
+                    self._last_self_write_sig = new_sig
+                    self._last_checked_db_sig = new_sig
+                    self._last_self_write_size = st.st_size
+                except OSError:
+                    pass
+
+    def get_run_meta(self, result_obj: Any) -> dict[str, Any] | None:
+        """Return prediction history run metadata associated with a simulation result object."""
+        with self._cache_lock:
+            return self._run_meta_by_result_id.get(id(result_obj))
+
+    def _remember_run_meta(self, result_obj: Any, meta: dict[str, Any] | None) -> None:
+        if meta is None:
+            return
+        with self._cache_lock:
+            if len(self._run_meta_by_result_id) >= self._sim_cache_max_entries * 2:
+                oldest_id = next(iter(self._run_meta_by_result_id))
+                self._run_meta_by_result_id.pop(oldest_id, None)
+            self._run_meta_by_result_id[id(result_obj)] = meta
+
+    def _extract_model_features(self, row: dict[str, float], pred_min: float) -> dict[str, float | None]:
+        """Extract exact stage-1 and stage-2 feature values delivered to LightGBM without recomputing."""
+        out: dict[str, float | None] = {}
+        for col in self.stage1_features:
+            val = row.get(col)
+            if val is None or (isinstance(val, float) and not math.isfinite(val)):
+                out[col] = None
+            else:
+                out[col] = float(val)
+        for col in self.stage2_features:
+            if col == "pred_min":
+                out[col] = float(pred_min)
+            elif col not in out:
+                val = row.get(col)
+                if val is None or (isinstance(val, float) and not math.isfinite(val)):
+                    out[col] = None
+                else:
+                    out[col] = float(val)
+        return out
+
+    def _persist_prediction_run(
+        self,
+        *,
+        run_id: str,
+        source: str,
+        game_id: str | None,
+        game_date_str: str | None,
+        team_id: int | None,
+        opponent_team_id: int | None,
+        prediction_cutoff: datetime | None,
+        generated_at: datetime,
+        config_dict: dict[str, Any],
+        injury_context: dict[str, Any] | None,
+        player_entries: list[dict[str, Any]],
+    ) -> dict[str, Any] | None:
+        """Persist one append-only prediction run and its per-stat snapshots safely."""
+        if not self.record_prediction_history or self.duckdb_path is None:
+            return None
+        if self.history_storage_repo is not None and not self.duckdb_path.exists():
+            return None
+        eff_cutoff = (
+            prediction_cutoff.astimezone(UTC)
+            if prediction_cutoff is not None and prediction_cutoff.utcoffset() is not None
+            else generated_at.astimezone(UTC)
+        )
+        gen_utc = generated_at.astimezone(UTC)
+        parsed_game_date: date | None = None
+        if game_date_str:
             try:
-                st = self.duckdb_path.stat()
-                db_sig = f"{st.st_size}:{st.st_mtime_ns}"
-            except OSError:
-                db_sig = "err"
-        return f"v{self._data_version_counter}:{db_sig}"
+                parsed_game_date = date.fromisoformat(game_date_str[:10])
+            except ValueError:
+                parsed_game_date = None
+
+        try:
+            with STORAGE_WRITE_LOCK:
+                self.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+                with duckdb.connect(str(self.duckdb_path)) as con:
+                    with self._history_schema_lock:
+                        if not self._history_schema_ready:
+                            init_schema(con)
+                            self._history_schema_ready = True
+                    inj_val = validate_injury_context_for_run(
+                        con,
+                        injury_context=injury_context,
+                        prediction_cutoff=eff_cutoff,
+                    )
+                    run_missing: list[str] = list(inj_val["missing_reasons"])
+                    if not game_id:
+                        run_missing.append("game_id_unavailable")
+                    run_completeness = "partial" if run_missing else "complete"
+
+                    run_row = {
+                        "run_id": run_id,
+                        "storage_repo": self.history_storage_repo,
+                        "source": source,
+                        "game_id": game_id,
+                        "game_date": parsed_game_date,
+                        "team_id": int(team_id) if team_id is not None else None,
+                        "opponent_team_id": (
+                            int(opponent_team_id) if opponent_team_id is not None else None
+                        ),
+                        "prediction_cutoff": eff_cutoff,
+                        "generated_at": gen_utc,
+                        "model_version": self.model_version,
+                        "model_artifact_sha256": self.model_artifact_sha256,
+                        "feature_version": self.feature_version,
+                        "config_json": _canonical_json(config_dict),
+                        "injury_capture_id": inj_val["injury_capture_id"],
+                        "injury_provenance_status": inj_val["injury_provenance_status"],
+                        "injury_context_json": (
+                            _canonical_json(inj_val["context_summary"])
+                            if inj_val["context_summary"] is not None
+                            else None
+                        ),
+                        "completeness": run_completeness,
+                        "missing_reasons_json": (
+                            _canonical_json(run_missing) if run_missing else None
+                        ),
+                    }
+
+                    ordinals_by_name: dict[str, int] = inj_val["observation_ordinals_by_name"]
+                    snapshots: list[dict[str, Any]] = []
+                    prediction_ids: dict[tuple[int, str], str] = {}
+                    ordinal = 0
+
+                    for entry in player_entries:
+                        pid = int(entry["player_id"])
+                        pname = str(entry["player_name"])
+                        p_norm = normalize_name(pname)
+                        scen_proj: StatProjection = entry["scenario"]
+                        base_proj: StatProjection | None = entry.get("base")
+                        deltas_proj: StatProjection | None = entry.get("deltas")
+                        features_json = _canonical_json(entry["features"])
+                        inj_ord = (
+                            ordinals_by_name.get(p_norm)
+                            if inj_val["injury_capture_id"] is not None
+                            else None
+                        )
+                        wowy_ctx = entry.get("wowy")
+                        wowy_dict = wowy_ctx.model_dump() if wowy_ctx is not None else None
+
+                        for stat in ALL_STAT_KEYS:
+                            ordinal += 1
+                            pred_id = deterministic_prediction_id(run_id, ordinal)
+                            prediction_ids[(pid, stat)] = pred_id
+                            inter = {
+                                "base_value": (
+                                    float(getattr(base_proj, stat))
+                                    if base_proj is not None
+                                    else None
+                                ),
+                                "delta_value": (
+                                    float(getattr(deltas_proj, stat))
+                                    if deltas_proj is not None
+                                    else None
+                                ),
+                                "residual_anchor_col": self.residual_anchors.get(stat),
+                                "wowy": wowy_dict,
+                            }
+                            snapshots.append(
+                                {
+                                    "prediction_id": pred_id,
+                                    "run_id": run_id,
+                                    "snapshot_ordinal": ordinal,
+                                    "storage_repo": self.history_storage_repo,
+                                    "game_id": game_id,
+                                    "nba_player_id": pid,
+                                    "player_name": pname,
+                                    "team_abbreviation": entry.get("team_abbreviation"),
+                                    "opponent_abbreviation": entry.get("opponent_abbreviation"),
+                                    "stat": stat,
+                                    "projected_value": float(getattr(scen_proj, stat)),
+                                    "projected_minutes": float(scen_proj.min),
+                                    "intermediate_json": _canonical_json(inter),
+                                    "prediction_cutoff": eff_cutoff,
+                                    "generated_at": gen_utc,
+                                    "model_version": self.model_version,
+                                    "model_artifact_sha256": self.model_artifact_sha256,
+                                    "feature_version": self.feature_version,
+                                    "features_json": features_json,
+                                    "injury_capture_id": inj_val["injury_capture_id"],
+                                    "injury_observation_ordinal": inj_ord,
+                                    "injury_provenance_status": inj_val["injury_provenance_status"],
+                                    "completeness": run_completeness,
+                                    "missing_reasons_json": (
+                                        _canonical_json(run_missing) if run_missing else None
+                                    ),
+                                }
+                            )
+
+                    con.begin()
+                    try:
+                        inserted = append_prediction_run(con, run_row, snapshots)
+                        con.commit()
+                    except Exception:
+                        con.rollback()
+                        raise
+                    if inserted:
+                        try:
+                            publish_prediction_availability(
+                                con,
+                                datetime.now(UTC),
+                                run_ids=[run_id],
+                            )
+                        finally:
+                            if self.on_prediction_commit is not None:
+                                self.on_prediction_commit()
+                    con.execute("CHECKPOINT")
+                self.acknowledge_non_warehouse_db_write()
+                return {
+                    "run_id": run_id,
+                    "generated_at": gen_utc,
+                    "prediction_cutoff": eff_cutoff,
+                    "prediction_ids": prediction_ids,
+                }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to persist prediction history run %s: %s",
+                run_id,
+                sanitize_error_message(exc),
+            )
+            return None
 
     def _sim_cache_get(self, key: tuple[Any, ...]) -> Any | None:
         now = time.monotonic()
@@ -169,6 +482,9 @@ class WhatIfSimulator:
         """Invalidate all in-memory feature/roster/projection/simulation caches (e.g. after data sync)."""
         with self._cache_lock:
             self._data_version_counter += 1
+            self._last_self_write_sig = None
+            self._last_checked_db_sig = None
+            self._effective_db_sig = None
             self._team_abbr_cache.clear()
             self._roster_cache.clear()
             self._player_feats_cache.clear()
@@ -864,7 +1180,17 @@ class WhatIfSimulator:
 
         return StatProjection(**preds), drivers
 
-    def simulate(self, request: ScenarioRequest, *, game_date: str | None = None) -> SimulationResult:
+    def simulate(
+        self,
+        request: ScenarioRequest,
+        *,
+        game_date: str | None = None,
+        game_id: str | None = None,
+        prediction_cutoff: datetime | None = None,
+        injury_context: dict[str, Any] | None = None,
+        source: str = "simulate",
+        run_id: str | None = None,
+    ) -> SimulationResult:
         """Run Base (rested, healthy teams) vs What-If (B2B / team OUT / opponent OUT) simulation."""
         eff_date = (game_date or nba_today().isoformat())[:10]
         sim_key = (
@@ -991,7 +1317,42 @@ class WhatIfSimulator:
             opponent_defense=opp_def_ctx,
         )
         self._sim_cache_set(sim_key, result)
-        return result.model_copy(deep=True)
+        run_meta = self._persist_prediction_run(
+            run_id=run_id or str(uuid.uuid4()),
+            source=source,
+            game_id=game_id,
+            game_date_str=eff_date,
+            team_id=player.team_id,
+            opponent_team_id=opp_team_id,
+            prediction_cutoff=prediction_cutoff,
+            generated_at=datetime.now(UTC),
+            config_dict={
+                "is_home": bool(request.is_home),
+                "is_back_to_back": bool(request.is_back_to_back),
+                "rest_days": int(effective_rest),
+                "out_players_resolved": list(resolved_out),
+                "opp_out_players_resolved": list(opp_resolved_out),
+                "apply_team_minutes_budget": False,
+            },
+            injury_context=injury_context,
+            player_entries=[
+                {
+                    "player_id": player.player_id,
+                    "player_name": player.full_name,
+                    "team_abbreviation": player.team_abbreviation,
+                    "opponent_abbreviation": opp_abbr,
+                    "scenario": scen_proj,
+                    "base": base_proj,
+                    "deltas": deltas,
+                    "wowy": wowy_ctx,
+                    "features": self._extract_model_features(scenario_row, float(scen_proj.min)),
+                }
+            ],
+        )
+        out_copy = result.model_copy(deep=True)
+        self._remember_run_meta(result, run_meta)
+        self._remember_run_meta(out_copy, run_meta)
+        return out_copy
 
     def _fast_top_drivers(
         self,
@@ -1526,6 +1887,11 @@ class WhatIfSimulator:
         include_shap: bool = True,
         include_base: bool = True,
         game_date: str | None = None,
+        game_id: str | None = None,
+        prediction_cutoff: datetime | None = None,
+        injury_context: dict[str, Any] | None = None,
+        source: str = "simulate_team",
+        run_id: str | None = None,
     ) -> dict[str, Any]:
         """Ultra-fast vectorized batch boxscore simulation with in-memory feature & result caching."""
         out_id_set = set(out_player_ids or [])
@@ -1828,4 +2194,49 @@ class WhatIfSimulator:
             "rows": result_rows,
         }
         self._sim_cache_set(team_sim_key, team_result)
+        if active_meta:
+            run_meta = self._persist_prediction_run(
+                run_id=run_id or str(uuid.uuid4()),
+                source=source,
+                game_id=game_id,
+                game_date_str=eff_date,
+                team_id=team_id,
+                opponent_team_id=opponent_team_id,
+                prediction_cutoff=prediction_cutoff,
+                generated_at=datetime.now(UTC),
+                config_dict={
+                    "is_home": bool(is_home),
+                    "is_back_to_back": bool(is_back_to_back),
+                    "limit": int(limit),
+                    "include_shap": bool(include_shap),
+                    "include_base": bool(include_base),
+                    "out_player_ids": sorted(int(x) for x in out_id_set),
+                    "opponent_out_player_ids": sorted(int(x) for x in opp_out_id_set),
+                    "apply_team_minutes_budget": True,
+                },
+                injury_context=injury_context,
+                player_entries=[
+                    {
+                        "player_id": int(pid),
+                        "player_name": str(pname),
+                        "team_abbreviation": team_abbr,
+                        "opponent_abbreviation": opp_abbr,
+                        "scenario": scen_projs[idx],
+                        "base": (
+                            cached_team_base[pid]
+                            if (include_base and cached_team_base is not None)
+                            else None
+                        ),
+                        "deltas": active_entries[pid]["deltas"],
+                        "wowy": wowy_ctx,
+                        "features": self._extract_model_features(
+                            scenario_rows[idx], float(scen_projs[idx].min)
+                        ),
+                    }
+                    for idx, (pid, pname, _pgroup, _ewma, wowy_ctx, _pfeats) in enumerate(
+                        active_meta
+                    )
+                ],
+            )
+            self._remember_run_meta(team_result, run_meta)
         return team_result

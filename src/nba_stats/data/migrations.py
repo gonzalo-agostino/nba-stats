@@ -15,6 +15,14 @@ from datetime import UTC, datetime
 
 import duckdb
 
+from nba_stats.data.injury_history import create_injury_history
+from nba_stats.data.odds_history import create_odds_history
+from nba_stats.data.prediction_history import (
+    create_odds_line_provenance,
+    create_prediction_history,
+)
+from nba_stats.data.temporal_integrity import create_paper_trading_exclusions
+
 logger = logging.getLogger(__name__)
 
 
@@ -117,6 +125,31 @@ MIGRATIONS: tuple[tuple[str, str, Callable[[duckdb.DuckDBPyConnection], None]], 
         "002_storage_reliability_metadata",
         "Create idempotency_keys table for safe retries of critical writes (Fase 0.4).",
         _migration_002_storage_reliability_metadata,
+    ),
+    (
+        "003_odds_observations",
+        "Create append-only player prop odds history.",
+        create_odds_history,
+    ),
+    (
+        "004_injury_history",
+        "Create append-only Point-in-Time injury history.",
+        create_injury_history,
+    ),
+    (
+        "005_prediction_history",
+        "Create append-only Point-in-Time prediction history and market bindings.",
+        create_prediction_history,
+    ),
+    (
+        "006_odds_line_provenance",
+        "Create prop_line_provenance to propagate exact odds capture references per side (DATA-04).",
+        create_odds_line_provenance,
+    ),
+    (
+        "007_paper_trading_temporal_integrity",
+        "Create append-only paper_trading_exclusions audit table for pre-game temporal integrity (Fase 0.6d).",
+        create_paper_trading_exclusions,
     ),
 )
 

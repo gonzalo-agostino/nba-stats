@@ -1711,6 +1711,37 @@ def test_field_by_field_equivalence_board_and_snapshot_fast_vs_full(tmp_path: Pa
     sim_fast = _StubSimulator()
     sim_full = _FullOnlyStub()
 
+    # Exercise capture and the same legacy projection with history recording suppressed.
+    events = [{"id": "ev_1", "commence_time": f"{today}T23:00:00Z"}]
+    quotes = {"bookmakers": [
+        {"key": "fanduel", "markets": [{
+            "key": "player_points",
+            "outcomes": [
+                {"description": "Nikola Jokic", "name": side, "point": 22.5, "price": price}
+                for side, price in (("Over", 1.93), ("Under", 1.86))
+            ],
+        }]},
+        {"key": "draftkings", "markets": [{
+            "key": "player_points",
+            "outcomes": [{"description": "Nikola Jokic", "name": "Under", "point": 23.5, "price": 1.97}],
+        }]},
+    ]}
+    for service, record_history in ((svc_fast, True), (svc_full, False)):
+        with (
+            patch.object(service, "_fetch_events", return_value=events),
+            patch.object(service, "_fetch_event_props", return_value=quotes) as request,
+        ):
+            if record_history:
+                service.fetch_and_cache_lines(today, ("player_points",), force_refresh=True)
+            else:
+                with patch("nba_stats.api.odds.append_observations", return_value=set()):
+                    service.fetch_and_cache_lines(today, ("player_points",), force_refresh=True)
+            request.assert_called_once_with("ev_1", markets=("player_points",))
+        with duckdb.connect(str(service.duckdb_path)) as con:
+            assert con.execute("SELECT count(*) FROM odds_observations").fetchone() == (
+                3 if record_history else 0,
+            )
+
     # Compare Props Board field by field (excluding volatile age_seconds in meta)
     board_fast = svc_fast.build_prop_board(sim_fast, slate_svc, inj_svc, game_date_str=today.isoformat())
     board_full = svc_full.build_prop_board(sim_full, slate_svc, inj_svc, game_date_str=today.isoformat())

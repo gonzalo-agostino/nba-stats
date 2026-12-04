@@ -7,6 +7,7 @@ import inspect
 import logging
 import threading
 import time
+import uuid
 from collections.abc import Callable
 from datetime import UTC, date, datetime
 from pathlib import Path
@@ -36,7 +37,6 @@ from nba_stats.api.paper_trading import (
     PAPER_TRADING_WRITE_LOCK,
     compute_odds_transparency,
     compute_pick_profit,
-    evaluate_pregame_eligibility,
     event_nba_date,
     extract_stat_value,
     is_dnp,
@@ -51,11 +51,28 @@ from nba_stats.api.paper_trading import (
     utc_now_naive,
 )
 from nba_stats.api.slate import SlateService
+from nba_stats.data.odds_history import (
+    append_observations,
+    parse_observations,
+    publish_availability,
+)
+from nba_stats.data.prediction_history import (
+    STAT_TO_ODDS_MARKET,
+    _canonical_json,
+    append_prediction_market_bindings,
+    deterministic_binding_id,
+    resolve_exact_odds_reference,
+)
 from nba_stats.data.schema import init_schema
 from nba_stats.data.storage import (
     IdempotencyContext,
     check_idempotency_in_tx,
     record_idempotency_in_tx,
+)
+from nba_stats.data.temporal_integrity import (
+    append_paper_trading_exclusions,
+    build_exclusion_record,
+    evaluate_game_pregame_policy,
 )
 from nba_stats.simulator.what_if import WhatIfSimulator
 
@@ -169,6 +186,8 @@ class OddsService:
         self._thread_local = threading.local()
         self._schema_lock = threading.Lock()
         self._schema_ready = False
+        self.history_storage_repo: str | None = None
+        self.on_history_commit: Callable[[], None] | None = None
 
     def _sanitize_error(self, exc: BaseException) -> str:
         return sanitize_secret_text(str(exc), self.api_key)
@@ -720,6 +739,7 @@ class OddsService:
 
             telemetry.record_cache_miss("the_odds_api")
             candidate_rows: list[tuple[Any, ...]] = []
+            observations: list[dict[str, Any]] = []
             events_expected = len(event_requests)
             events_fetched = 0
             events_failed = 0
@@ -750,6 +770,8 @@ class OddsService:
                 quota_request = self.budget.begin_request()
                 try:
                     odds_payload = self._fetch_event_props(event_id, markets=fetch_markets)
+                    received_at = utc_now()
+                    capture_id = str(uuid.uuid4())
                     events_fetched += 1
                 except requests.HTTPError as exc:
                     events_failed += 1
@@ -786,6 +808,32 @@ class OddsService:
                 if not isinstance(bookmakers, list):
                     events_failed += 1
                     continue
+                event_observations = parse_observations(
+                    odds_payload,
+                    capture_id=capture_id,
+                    event_id=event_id,
+                    observed_at=received_at,
+                    storage_repo=self.history_storage_repo,
+                )
+                observations.extend(event_observations)
+                obs_ref_by_key: dict[
+                    tuple[str, str, str, float, str, float], tuple[str, int]
+                ] = {}
+                for obs in event_observations:
+                    p_obs_name = obs.get("player_name")
+                    if not p_obs_name:
+                        continue
+                    obs_key = (
+                        str(obs["bookmaker"]).lower(),
+                        str(obs["market"]),
+                        normalize_name(str(p_obs_name)),
+                        round(float(obs["line"]), 4),
+                        str(obs["side"]).upper(),
+                        float(obs["decimal_price"]),
+                    )
+                    obs_ref_by_key.setdefault(
+                        obs_key, (str(obs["capture_id"]), int(obs["selection_ordinal"]))
+                    )
                 observed_at = utc_now_naive()
 
                 bookmakers_sorted = sorted(
@@ -818,6 +866,7 @@ class OddsService:
                                 continue
                             p_norm = normalize_name(p_name)
                             line_val = round(float(point), 4)
+                            price_val = float(price)
                             entry = by_player_line.setdefault(
                                 (p_norm, line_val),
                                 {
@@ -825,12 +874,26 @@ class OddsService:
                                     "line": line_val,
                                     "over_odds": None,
                                     "under_odds": None,
+                                    "over_capture_id": None,
+                                    "over_selection_ordinal": None,
+                                    "under_capture_id": None,
+                                    "under_selection_ordinal": None,
                                 },
                             )
                             if side == "over":
-                                entry["over_odds"] = float(price)
+                                entry["over_odds"] = price_val
+                                ref = obs_ref_by_key.get(
+                                    (bm_key, m_key, p_norm, line_val, "OVER", price_val)
+                                )
+                                entry["over_capture_id"] = ref[0] if ref else None
+                                entry["over_selection_ordinal"] = ref[1] if ref else None
                             elif side == "under":
-                                entry["under_odds"] = float(price)
+                                entry["under_odds"] = price_val
+                                ref = obs_ref_by_key.get(
+                                    (bm_key, m_key, p_norm, line_val, "UNDER", price_val)
+                                )
+                                entry["under_capture_id"] = ref[0] if ref else None
+                                entry["under_selection_ordinal"] = ref[1] if ref else None
 
                         # Pick best threshold per player: prefer complete (both sides), else deterministic
                         candidates_by_player: dict[str, list[dict[str, Any]]] = {}
@@ -870,6 +933,10 @@ class OddsService:
                                     best["over_odds"],
                                     best["under_odds"],
                                     observed_at,
+                                    best["over_capture_id"],
+                                    best["over_selection_ordinal"],
+                                    best["under_capture_id"],
+                                    best["under_selection_ordinal"],
                                 )
                             )
                 # An absent offer can reappear. Back off only the affected pair
@@ -883,10 +950,13 @@ class OddsService:
                             missing_event_markets.add((event_id, market))
                             self._no_offer_until[key] = time.monotonic() + ODDS_NO_OFFER_RETRY_SECONDS
 
-            # Merge candidate rows against existing DuckDB rows preserving valid quotes & observation times
+            # Merge candidate rows against existing DuckDB rows preserving valid quotes,
+            # observation timestamps, and per-side (capture_id, selection_ordinal) provenance (DATA-04).
             rows_to_upsert: list[tuple[Any, ...]] = []
-            if candidate_rows:
+            provenance_to_upsert: list[tuple[Any, ...]] = []
+            if candidate_rows or observations:
                 with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+                    con.begin()
                     existing_rows = con.execute(
                         """
                         SELECT event_id, bookmaker, player_name_norm, stat, line, over_odds, under_odds, fetched_at
@@ -904,6 +974,49 @@ class OddsService:
                         }
                         for r in existing_rows
                     }
+                    existing_prov_rows = con.execute(
+                        """
+                        SELECT
+                            event_id, bookmaker, player_name_norm, stat,
+                            line, over_odds, over_capture_id, over_selection_ordinal,
+                            under_odds, under_capture_id, under_selection_ordinal
+                        FROM prop_line_provenance
+                        WHERE game_date = ?
+                        """,
+                        [target_date],
+                    ).fetchall()
+                    existing_prov_by_pk: dict[tuple[str, str, str, str], dict[str, Any]] = {
+                        (str(r[0]), str(r[1]), str(r[2]), str(r[3])): {
+                            "line": float(r[4]),
+                            "over_odds": float(r[5]) if r[5] is not None else None,
+                            "over_capture_id": str(r[6]) if r[6] is not None else None,
+                            "over_selection_ordinal": int(r[7]) if r[7] is not None else None,
+                            "under_odds": float(r[8]) if r[8] is not None else None,
+                            "under_capture_id": str(r[9]) if r[9] is not None else None,
+                            "under_selection_ordinal": int(r[10]) if r[10] is not None else None,
+                        }
+                        for r in existing_prov_rows
+                    }
+
+                    def _matching_old_side_ref(
+                        old_row: dict[str, Any],
+                        old_prov: dict[str, Any] | None,
+                        side_key: str,
+                    ) -> tuple[str | None, int | None]:
+                        if old_prov is None:
+                            return None, None
+                        if abs(float(old_prov["line"]) - float(old_row["line"])) > 1e-6:
+                            return None, None
+                        old_odds = old_row.get(f"{side_key}_odds")
+                        prov_odds = old_prov.get(f"{side_key}_odds")
+                        if old_odds is None or prov_odds is None:
+                            return None, None
+                        if abs(float(prov_odds) - float(old_odds)) > 1e-4:
+                            return None, None
+                        return (
+                            old_prov.get(f"{side_key}_capture_id"),
+                            old_prov.get(f"{side_key}_selection_ordinal"),
+                        )
 
                     for row in candidate_rows:
                         (
@@ -919,13 +1032,47 @@ class OddsService:
                             new_over,
                             new_under,
                             obs_ts,
+                            new_over_cap,
+                            new_over_ord,
+                            new_under_cap,
+                            new_under_ord,
                         ) = row
+                        base_row = (
+                            gdate,
+                            ev_id,
+                            h_team,
+                            a_team,
+                            bm_k,
+                            p_name,
+                            p_norm,
+                            st,
+                            new_line,
+                            new_over,
+                            new_under,
+                            obs_ts,
+                        )
+                        base_prov = (
+                            gdate,
+                            ev_id,
+                            bm_k,
+                            p_norm,
+                            st,
+                            new_line,
+                            new_over,
+                            new_over_cap,
+                            new_over_ord,
+                            new_under,
+                            new_under_cap,
+                            new_under_ord,
+                        )
                         pk = (ev_id, bm_k, p_norm, st)
                         old = existing_by_pk.get(pk)
+                        old_prov = existing_prov_by_pk.get(pk)
                         new_complete = (new_over is not None) and (new_under is not None)
 
                         if old is None:
-                            rows_to_upsert.append(row)
+                            rows_to_upsert.append(base_row)
+                            provenance_to_upsert.append(base_prov)
                             continue
 
                         same_threshold = abs(float(new_line) - float(old["line"])) < 1e-6
@@ -934,14 +1081,31 @@ class OddsService:
                         if old["fetched_at"] > obs_ts:
                             continue
                         if new_complete:
-                            rows_to_upsert.append(row)
+                            rows_to_upsert.append(base_row)
+                            provenance_to_upsert.append(base_prov)
                         elif same_threshold:
                             preserved_old_side = (
                                 (new_over is None and old["over_odds"] is not None)
                                 or (new_under is None and old["under_odds"] is not None)
                             )
-                            merged_over = new_over if new_over is not None else old["over_odds"]
-                            merged_under = new_under if new_under is not None else old["under_odds"]
+                            if new_over is not None:
+                                merged_over = new_over
+                                merged_over_cap = new_over_cap
+                                merged_over_ord = new_over_ord
+                            else:
+                                merged_over = old["over_odds"]
+                                merged_over_cap, merged_over_ord = _matching_old_side_ref(
+                                    old, old_prov, "over"
+                                )
+                            if new_under is not None:
+                                merged_under = new_under
+                                merged_under_cap = new_under_cap
+                                merged_under_ord = new_under_ord
+                            else:
+                                merged_under = old["under_odds"]
+                                merged_under_cap, merged_under_ord = _matching_old_side_ref(
+                                    old, old_prov, "under"
+                                )
                             # Never advance observation timestamp when preserving an older quote
                             eff_ts = old["fetched_at"] if preserved_old_side else obs_ts
                             had_incomplete_selection = True
@@ -961,13 +1125,30 @@ class OddsService:
                                     eff_ts,
                                 )
                             )
+                            provenance_to_upsert.append(
+                                (
+                                    gdate,
+                                    ev_id,
+                                    bm_k,
+                                    p_norm,
+                                    st,
+                                    new_line,
+                                    merged_over,
+                                    merged_over_cap,
+                                    merged_over_ord,
+                                    merged_under,
+                                    merged_under_cap,
+                                    merged_under_ord,
+                                )
+                            )
                         else:
                             # Different threshold & incomplete payload: never copy odds across thresholds!
                             had_incomplete_selection = True
                             if old_complete:
                                 # Preserve complete existing row at its valid threshold & observation time
                                 continue
-                            rows_to_upsert.append(row)
+                            rows_to_upsert.append(base_row)
+                            provenance_to_upsert.append(base_prov)
 
                     if rows_to_upsert:
                         con.executemany(
@@ -979,6 +1160,31 @@ class OddsService:
                             """,
                             rows_to_upsert,
                         )
+                    if provenance_to_upsert:
+                        con.executemany(
+                            """
+                            INSERT OR REPLACE INTO prop_line_provenance (
+                                game_date, event_id, bookmaker, player_name_norm, stat,
+                                line, over_odds, over_capture_id, over_selection_ordinal,
+                                under_odds, under_capture_id, under_selection_ordinal
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            provenance_to_upsert,
+                        )
+
+                    if observations:
+                        self._resolve_observation_players(con, observations)
+                    committed_captures = append_observations(con, observations)
+                    con.commit()
+                    if committed_captures:
+                        try:
+                            publish_availability(
+                                con, utc_now(), capture_ids=sorted(committed_captures),
+                            )
+                        finally:
+                            # Raw observations still need publication if the availability write failed.
+                            if self.on_history_commit is not None:
+                                self.on_history_commit()
 
             is_partial = bool(
                 events_failed > 0
@@ -1016,47 +1222,174 @@ class OddsService:
         )
         return result
 
-    def get_lines_for_date(self, target_date: date) -> list[dict[str, Any]]:
-        """Return latest deduplicated cached prop lines per (player, stat) for a given date."""
+    @staticmethod
+    def _resolve_observation_players(
+        con: duckdb.DuckDBPyConnection, observations: list[dict[str, Any]],
+    ) -> None:
+        players_by_name: dict[str, list[tuple[int, str]]] = {}
+        for player_id, name in con.execute("SELECT player_id, full_name FROM players").fetchall():
+            players_by_name.setdefault(normalize_name(name), []).append((player_id, name))
+        for quote in observations:
+            name = quote["player_name"]
+            normalized = normalize_name(name) if name else None
+            matches = players_by_name.get(normalized, []) if normalized else []
+            quote["player_name_norm"] = normalized
+            quote["nba_player_id"] = None
+            if len(matches) == 1 and name.casefold() == matches[0][1].strip().casefold():
+                quote["nba_player_id"] = matches[0][0]
+                quote["identity_status"] = "matched_catalog_name"
+            elif len(matches) > 1:
+                quote["identity_status"] = "ambiguous_name"
+            elif quote["provider_player_id"] is not None:
+                quote["identity_status"] = "provider_id_only"
+            else:
+                quote["identity_status"] = "name_only"
+
+    def get_lines_for_date(
+        self,
+        target_date: date,
+        *,
+        include_provenance: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return latest deduplicated cached prop lines per (player, stat) for a given date.
+
+        When `include_provenance=True`, also attaches verified per-side `(capture_id, selection_ordinal)`
+        from `prop_line_provenance` only when stored line and odds match the cached row.
+        """
         with self._connect_rw() as con:
+            if not include_provenance:
+                rows = con.execute(
+                    """
+                    WITH ranked AS (
+                        SELECT
+                            game_date, event_id, home_team, away_team, bookmaker,
+                            player_name, player_name_norm, stat, line, over_odds, under_odds,
+                            ROW_NUMBER() OVER (
+                                PARTITION BY player_name_norm, stat
+                                ORDER BY fetched_at DESC, bookmaker ASC
+                            ) AS rn
+                        FROM prop_lines
+                        WHERE game_date = ?
+                    )
+                    SELECT
+                        game_date, event_id, home_team, away_team, bookmaker,
+                        player_name, player_name_norm, stat, line, over_odds, under_odds
+                    FROM ranked
+                    WHERE rn = 1
+                    ORDER BY player_name ASC, stat ASC
+                    """,
+                    [target_date],
+                ).fetchall()
+                return [
+                    {
+                        "game_date": str(r[0])[:10],
+                        "event_id": str(r[1]),
+                        "home_team": str(r[2]),
+                        "away_team": str(r[3]),
+                        "bookmaker": str(r[4]),
+                        "player_name": str(r[5]),
+                        "player_name_norm": str(r[6]),
+                        "stat": str(r[7]),
+                        "line": float(r[8]),
+                        "over_odds": float(r[9]) if r[9] is not None else None,
+                        "under_odds": float(r[10]) if r[10] is not None else None,
+                    }
+                    for r in rows
+                ]
+
             rows = con.execute(
                 """
                 WITH ranked AS (
                     SELECT
-                        game_date, event_id, home_team, away_team, bookmaker,
-                        player_name, player_name_norm, stat, line, over_odds, under_odds,
+                        pl.game_date, pl.event_id, pl.home_team, pl.away_team, pl.bookmaker,
+                        pl.player_name, pl.player_name_norm, pl.stat, pl.line,
+                        pl.over_odds, pl.under_odds,
+                        p.line AS prov_line,
+                        p.over_odds AS prov_over_odds,
+                        p.over_capture_id,
+                        p.over_selection_ordinal,
+                        p.under_odds AS prov_under_odds,
+                        p.under_capture_id,
+                        p.under_selection_ordinal,
                         ROW_NUMBER() OVER (
-                            PARTITION BY player_name_norm, stat
-                            ORDER BY fetched_at DESC, bookmaker ASC
+                            PARTITION BY pl.player_name_norm, pl.stat
+                            ORDER BY pl.fetched_at DESC, pl.bookmaker ASC
                         ) AS rn
-                    FROM prop_lines
-                    WHERE game_date = ?
+                    FROM prop_lines AS pl
+                    LEFT JOIN prop_line_provenance AS p
+                      ON p.game_date = pl.game_date
+                     AND p.event_id = pl.event_id
+                     AND p.bookmaker = pl.bookmaker
+                     AND p.player_name_norm = pl.player_name_norm
+                     AND p.stat = pl.stat
+                    WHERE pl.game_date = ?
                 )
                 SELECT
                     game_date, event_id, home_team, away_team, bookmaker,
-                    player_name, player_name_norm, stat, line, over_odds, under_odds
+                    player_name, player_name_norm, stat, line, over_odds, under_odds,
+                    prov_line, prov_over_odds, over_capture_id, over_selection_ordinal,
+                    prov_under_odds, under_capture_id, under_selection_ordinal
                 FROM ranked
                 WHERE rn = 1
                 ORDER BY player_name ASC, stat ASC
                 """,
                 [target_date],
             ).fetchall()
-        return [
-            {
-                "game_date": str(r[0])[:10],
-                "event_id": str(r[1]),
-                "home_team": str(r[2]),
-                "away_team": str(r[3]),
-                "bookmaker": str(r[4]),
-                "player_name": str(r[5]),
-                "player_name_norm": str(r[6]),
-                "stat": str(r[7]),
-                "line": float(r[8]),
-                "over_odds": float(r[9]) if r[9] is not None else None,
-                "under_odds": float(r[10]) if r[10] is not None else None,
-            }
-            for r in rows
-        ]
+
+        out: list[dict[str, Any]] = []
+        for r in rows:
+            line_val = float(r[8])
+            over_val = float(r[9]) if r[9] is not None else None
+            under_val = float(r[10]) if r[10] is not None else None
+            prov_line = float(r[11]) if r[11] is not None else None
+            line_ok = prov_line is not None and abs(prov_line - line_val) <= 1e-6
+
+            over_cap = None
+            over_ord = None
+            if (
+                line_ok
+                and over_val is not None
+                and r[12] is not None
+                and abs(float(r[12]) - over_val) <= 1e-4
+                and r[13] is not None
+                and r[14] is not None
+            ):
+                over_cap = str(r[13])
+                over_ord = int(r[14])
+
+            under_cap = None
+            under_ord = None
+            if (
+                line_ok
+                and under_val is not None
+                and r[15] is not None
+                and abs(float(r[15]) - under_val) <= 1e-4
+                and r[16] is not None
+                and r[17] is not None
+            ):
+                under_cap = str(r[16])
+                under_ord = int(r[17])
+
+            out.append(
+                {
+                    "game_date": str(r[0])[:10],
+                    "event_id": str(r[1]),
+                    "home_team": str(r[2]),
+                    "away_team": str(r[3]),
+                    "bookmaker": str(r[4]),
+                    "player_name": str(r[5]),
+                    "player_name_norm": str(r[6]),
+                    "stat": str(r[7]),
+                    "line": line_val,
+                    "over_odds": over_val,
+                    "under_odds": under_val,
+                    "over_capture_id": over_cap,
+                    "over_selection_ordinal": over_ord,
+                    "under_capture_id": under_cap,
+                    "under_selection_ordinal": under_ord,
+                }
+            )
+        return out
 
     @staticmethod
     def _simulate_team_fast(
@@ -1070,6 +1403,10 @@ class OddsService:
         is_home: bool,
         limit: int = 10,
         game_date_str: str | None = None,
+        game_id: str | None = None,
+        prediction_cutoff: datetime | None = None,
+        injury_context: dict[str, Any] | None = None,
+        source: str | None = None,
     ) -> dict[str, Any]:
         """Invoke simulate_team skipping unused TreeSHAP/base projections when supported."""
         kwargs: dict[str, Any] = {
@@ -1092,9 +1429,108 @@ class OddsService:
                 kwargs["include_base"] = False
             if (has_varkw or "game_date" in sig.parameters) and game_date_str:
                 kwargs["game_date"] = game_date_str
+            if (has_varkw or "game_id" in sig.parameters) and game_id is not None:
+                kwargs["game_id"] = game_id
+            if (has_varkw or "prediction_cutoff" in sig.parameters) and prediction_cutoff is not None:
+                kwargs["prediction_cutoff"] = prediction_cutoff
+            if (has_varkw or "injury_context" in sig.parameters) and injury_context is not None:
+                kwargs["injury_context"] = injury_context
+            if (has_varkw or "source" in sig.parameters) and source is not None:
+                kwargs["source"] = source
         except (TypeError, ValueError):
             pass
         return simulator.simulate_team(**kwargs)
+
+    def _persist_prediction_market_bindings(
+        self,
+        candidates: list[dict[str, Any]],
+        *,
+        simulator: Any = None,
+    ) -> int:
+        """Bind prediction snapshots to concrete market selections without inventing odds references."""
+        if not candidates:
+            return 0
+        if self.history_storage_repo is not None and not self.duckdb_path.exists():
+            return 0
+        try:
+            with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
+                rows: list[dict[str, Any]] = []
+                for cand in candidates:
+                    bound_at = cand["bound_at"]
+                    binding_cutoff = cand["binding_cutoff"]
+                    stat = str(cand["stat"])
+                    market = STAT_TO_ODDS_MARKET.get(stat)
+                    ref = resolve_exact_odds_reference(
+                        con,
+                        event_id=cand.get("event_id"),
+                        bookmaker=cand.get("bookmaker"),
+                        market=market,
+                        side=cand.get("side"),
+                        line=cand.get("line"),
+                        decimal_price=cand.get("decimal_price"),
+                        player_name=cand.get("player_name"),
+                        nba_player_id=cand.get("nba_player_id"),
+                        cutoff=binding_cutoff,
+                        odds_source=cand.get("odds_source"),
+                        odds_capture_id=cand.get("odds_capture_id"),
+                        odds_selection_ordinal=cand.get("odds_selection_ordinal"),
+                    )
+                    binding_id = deterministic_binding_id(
+                        prediction_id=cand["prediction_id"],
+                        binding_source=cand["binding_source"],
+                        event_id=cand.get("event_id"),
+                        bookmaker=cand.get("bookmaker"),
+                        market=market,
+                        side=cand.get("side"),
+                        line=cand.get("line"),
+                        odds_capture_id=ref["odds_capture_id"],
+                        odds_selection_ordinal=ref["odds_selection_ordinal"],
+                    )
+                    rows.append(
+                        {
+                            "binding_id": binding_id,
+                            "prediction_id": cand["prediction_id"],
+                            "run_id": cand["run_id"],
+                            "storage_repo": self.history_storage_repo,
+                            "binding_source": cand["binding_source"],
+                            "bound_at": bound_at,
+                            "binding_cutoff": binding_cutoff,
+                            "odds_capture_id": ref["odds_capture_id"],
+                            "odds_selection_ordinal": ref["odds_selection_ordinal"],
+                            "odds_provenance_status": ref["odds_provenance_status"],
+                            "event_id": cand.get("event_id"),
+                            "bookmaker": (
+                                str(cand["bookmaker"]).strip().lower()
+                                if cand.get("bookmaker")
+                                else None
+                            ),
+                            "market": market,
+                            "side": str(cand["side"]).upper() if cand.get("side") else None,
+                            "line": float(cand["line"]) if cand.get("line") is not None else None,
+                            "decimal_price": (
+                                float(cand["decimal_price"])
+                                if cand.get("decimal_price") is not None
+                                else None
+                            ),
+                            "edge": float(cand["edge"]) if cand.get("edge") is not None else None,
+                            "missing_reasons_json": (
+                                _canonical_json(ref["missing_reasons"])
+                                if ref["missing_reasons"]
+                                else None
+                            ),
+                        }
+                    )
+                inserted = append_prediction_market_bindings(con, rows)
+                if inserted > 0:
+                    con.execute("CHECKPOINT")
+                    if self.on_history_commit is not None:
+                        self.on_history_commit()
+            if simulator is not None and hasattr(simulator, "acknowledge_non_warehouse_db_write"):
+                simulator.acknowledge_non_warehouse_db_write()
+            return inserted
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to persist prediction market bindings: %s", exc)
+            return 0
 
     @staticmethod
     def _team_has_matched_lines(
@@ -1175,7 +1611,7 @@ class OddsService:
         )
         # Always cache FREE Vegas spreads & totals from ESPN (0 Odds API credits!)
         self.fetch_and_cache_game_odds(target_date=ref_date, force_refresh=force_refresh)
-        lines = self.get_lines_for_date(ref_date)
+        lines = self.get_lines_for_date(ref_date, include_provenance=True)
 
         # Index lines by (player_name_norm) -> list[line_dict]
         lines_by_player: dict[str, list[dict[str, Any]]] = {}
@@ -1186,17 +1622,50 @@ class OddsService:
         by_name: dict[str, dict[str, str]] = inj_data.get("by_name") or {}
 
         picks_by_id: dict[str, tuple[Any, ...]] = {}
+        pick_meta_by_id: dict[str, dict[str, Any]] = {}
+        binding_candidates: list[dict[str, Any]] = []
+        exclusion_records: list[dict[str, Any]] = []
         matched_players = 0
         eligible_games = 0
         skipped_games_reasons: dict[str, str] = {}
         games_by_id: dict[str, dict[str, Any]] = {}
+        slate_meta = {
+            "source": slate.get("source"),
+            "stale": bool(slate.get("stale", False)),
+            "fallback": bool(slate.get("fallback", False)),
+            "freshness": slate.get("freshness"),
+            "age_seconds": slate.get("age_seconds"),
+        }
+
+        with self._connect_rw() as check_con:
+            pre_decisions = {
+                str(g["game_id"]): evaluate_game_pregame_policy(
+                    g,
+                    ref_date=ref_date,
+                    now_utc=ref_now_utc,
+                    slate_meta=slate_meta,
+                    con=check_con,
+                )
+                for g in games
+            }
 
         for g in games:
             game_id = str(g["game_id"])
             games_by_id[game_id] = g
-            eligible, reason = evaluate_pregame_eligibility(g, ref_date=ref_date, now_utc=ref_now_utc)
-            if not eligible:
-                skipped_games_reasons[game_id] = reason
+            decision = pre_decisions[game_id]
+            if not decision.eligible:
+                skipped_games_reasons[game_id] = decision.reason
+                exclusion_records.append(
+                    build_exclusion_record(
+                        operation="props_snapshot",
+                        selection_type="GAME",
+                        selection_key=f"{ref_date.isoformat()}:{game_id}",
+                        decision=decision,
+                        storage_repo=self.history_storage_repo,
+                        game_id=game_id,
+                        game_date=ref_date,
+                    )
+                )
                 continue
             eligible_games += 1
             away_id = int(g["away_team_id"])
@@ -1239,6 +1708,10 @@ class OddsService:
                 is_home=False,
                 limit=10,
                 game_date_str=ref_date.isoformat(),
+                game_id=game_id,
+                prediction_cutoff=ref_now_utc,
+                injury_context=inj_data,
+                source="props_snapshot",
             )
             home_payload = self._simulate_team_fast(
                 simulator,
@@ -1250,11 +1723,22 @@ class OddsService:
                 is_home=True,
                 limit=10,
                 game_date_str=ref_date.isoformat(),
+                game_id=game_id,
+                prediction_cutoff=ref_now_utc,
+                injury_context=inj_data,
+                source="props_snapshot",
             )
 
             for payload in (away_payload, home_payload):
                 team_abbr = str(payload["team_abbreviation"])
                 opp_abbr = str(payload["opponent_abbreviation"])
+                run_meta = (
+                    simulator.get_run_meta(payload)
+                    if hasattr(simulator, "get_run_meta")
+                    else None
+                )
+                pred_ids_map = (run_meta or {}).get("prediction_ids") or {}
+                run_id_for_payload = (run_meta or {}).get("run_id")
                 for row in payload["rows"]:
                     if row["is_out"] or row["scenario"] is None:
                         continue
@@ -1290,6 +1774,40 @@ class OddsService:
                             else ln["under_odds"]
                         )
                         odds, odds_source = resolve_odds_with_source(raw_odds)
+                        pred_id = pred_ids_map.get((int(row["player_id"]), stat))
+                        if pred_id and run_id_for_payload:
+                            bind_now = utc_now()
+                            side_cap_id = (
+                                ln.get("over_capture_id")
+                                if side == "OVER"
+                                else ln.get("under_capture_id")
+                            )
+                            side_sel_ord = (
+                                ln.get("over_selection_ordinal")
+                                if side == "OVER"
+                                else ln.get("under_selection_ordinal")
+                            )
+                            binding_candidates.append(
+                                {
+                                    "prediction_id": pred_id,
+                                    "run_id": run_id_for_payload,
+                                    "binding_source": "props_snapshot",
+                                    "bound_at": bind_now,
+                                    "binding_cutoff": bind_now,
+                                    "event_id": ln.get("event_id"),
+                                    "bookmaker": ln.get("bookmaker"),
+                                    "stat": stat,
+                                    "side": side,
+                                    "line": line_val,
+                                    "decimal_price": odds,
+                                    "edge": edge,
+                                    "player_name": p_name,
+                                    "nba_player_id": int(row["player_id"]),
+                                    "odds_source": odds_source,
+                                    "odds_capture_id": side_cap_id,
+                                    "odds_selection_ordinal": side_sel_ord,
+                                }
+                            )
 
                         pick_id = f"{ref_date.isoformat()}_{row['player_id']}_{stat}"
                         if pick_id not in picks_by_id:
@@ -1316,66 +1834,112 @@ class OddsService:
                                 None,
                                 odds_source,
                             )
+                            pick_meta_by_id[pick_id] = {
+                                "prediction_id": pred_id,
+                                "prediction_run_id": run_id_for_payload,
+                                "prediction_generated_at": (run_meta or {}).get("generated_at"),
+                                "player_id": int(row["player_id"]),
+                                "player_name": p_name,
+                                "stat": stat,
+                                "side": side,
+                                "line": line_val,
+                                "game_id": game_id,
+                            }
 
         # Re-verify pre-game eligibility at the effective moment of persistence so a pick
         # whose simulation finished after tipoff is never persisted as a pre-game prediction.
+        if binding_candidates:
+            self._persist_prediction_market_bindings(binding_candidates, simulator=simulator)
         insert_now_utc = now_utc if now_utc is not None else utc_now()
         if insert_now_utc.tzinfo is None:
             insert_now_utc = insert_now_utc.replace(tzinfo=UTC)
         eligible_picks_by_id: dict[str, tuple[Any, ...]] = {}
-        for pid_key, row_tuple in picks_by_id.items():
-            gid_for_pick = str(row_tuple[2])
-            g_meta = games_by_id.get(gid_for_pick, {"game_id": gid_for_pick})
-            still_eligible, late_reason = evaluate_pregame_eligibility(
-                g_meta,
-                ref_date=ref_date,
-                now_utc=insert_now_utc,
-            )
-            if not still_eligible:
-                skipped_games_reasons[gid_for_pick] = (
-                    "started_during_snapshot"
-                    if late_reason == "game_already_started"
-                    else late_reason
+        with self._connect_rw() as check_con:
+            for pid_key, row_tuple in picks_by_id.items():
+                gid_for_pick = str(row_tuple[2])
+                g_meta = games_by_id.get(gid_for_pick, {"game_id": gid_for_pick})
+                pmeta = pick_meta_by_id.get(pid_key) or {}
+                still_decision = evaluate_game_pregame_policy(
+                    g_meta,
+                    ref_date=ref_date,
+                    now_utc=insert_now_utc,
+                    slate_meta=slate_meta,
+                    con=check_con,
+                    prediction_generated_at=pmeta.get("prediction_generated_at"),
                 )
-                continue
-            eligible_picks_by_id[pid_key] = row_tuple
+                if not still_decision.eligible:
+                    late_reason = (
+                        "started_during_snapshot"
+                        if still_decision.reason == "game_already_started"
+                        else still_decision.reason
+                    )
+                    skipped_games_reasons[gid_for_pick] = late_reason
+                    exclusion_records.append(
+                        build_exclusion_record(
+                            operation="props_snapshot",
+                            selection_type="PICK",
+                            selection_key=pid_key,
+                            decision=still_decision,
+                            storage_repo=self.history_storage_repo,
+                            game_id=gid_for_pick,
+                            game_date=ref_date,
+                            nba_player_id=pmeta.get("player_id"),
+                            player_name=pmeta.get("player_name"),
+                            stat=pmeta.get("stat"),
+                            side=pmeta.get("side"),
+                            line=pmeta.get("line"),
+                            prediction_id=pmeta.get("prediction_id"),
+                            prediction_run_id=pmeta.get("prediction_run_id"),
+                            reason_override=late_reason,
+                        )
+                    )
+                    continue
+                eligible_picks_by_id[pid_key] = row_tuple
 
         picks_candidates = list(eligible_picks_by_id.values())
         picks_inserted = 0
         picks_skipped_existing = 0
+        exclusions_recorded = 0
 
-        if picks_candidates:
-            candidate_ids = list(eligible_picks_by_id.keys())
-            placeholders = ", ".join(["?"] * len(candidate_ids))
+        if picks_candidates or exclusion_records:
             with PAPER_TRADING_WRITE_LOCK, self._connect_rw() as con:
                 con.execute("BEGIN TRANSACTION")
                 try:
-                    existing_rows = con.execute(
-                        f"SELECT pick_id FROM tracked_picks WHERE pick_id IN ({placeholders})",
-                        candidate_ids,
-                    ).fetchall()
-                    existing_ids = {str(r[0]) for r in existing_rows}
-                    new_picks = [row for row in picks_candidates if row[0] not in existing_ids]
-                    picks_skipped_existing = len(picks_candidates) - len(new_picks)
-                    if new_picks:
-                        con.executemany(
-                            """
-                            INSERT INTO tracked_picks (
-                                pick_id, game_date, game_id, player_id, player_name,
-                                team_abbreviation, opponent_abbreviation, stat, bookmaker,
-                                line, side, odds_decimal, projected_value, edge,
-                                status, actual_value, profit_units, created_at, graded_at,
-                                grading_method, odds_source
-                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                            ON CONFLICT (pick_id) DO NOTHING
-                            """,
-                            new_picks,
+                    if picks_candidates:
+                        candidate_ids = list(eligible_picks_by_id.keys())
+                        placeholders = ", ".join(["?"] * len(candidate_ids))
+                        existing_rows = con.execute(
+                            f"SELECT pick_id FROM tracked_picks WHERE pick_id IN ({placeholders})",
+                            candidate_ids,
+                        ).fetchall()
+                        existing_ids = {str(r[0]) for r in existing_rows}
+                        new_picks = [row for row in picks_candidates if row[0] not in existing_ids]
+                        picks_skipped_existing = len(picks_candidates) - len(new_picks)
+                        if new_picks:
+                            con.executemany(
+                                """
+                                INSERT INTO tracked_picks (
+                                    pick_id, game_date, game_id, player_id, player_name,
+                                    team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                                    line, side, odds_decimal, projected_value, edge,
+                                    status, actual_value, profit_units, created_at, graded_at,
+                                    grading_method, odds_source
+                                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                                ON CONFLICT (pick_id) DO NOTHING
+                                """,
+                                new_picks,
+                            )
+                            picks_inserted = len(new_picks)
+                    if exclusion_records:
+                        exclusions_recorded = append_paper_trading_exclusions(
+                            con, exclusion_records
                         )
-                        picks_inserted = len(new_picks)
                     con.execute("COMMIT")
                 except Exception:
                     con.execute("ROLLBACK")
                     raise
+                if exclusions_recorded > 0 and self.on_history_commit is not None:
+                    self.on_history_commit()
 
         lines_meta = self._last_lines_meta.get(ref_date) or {}
         return {
@@ -1384,6 +1948,7 @@ class OddsService:
             "games_total": len(games),
             "games_skipped_ineligible": len(skipped_games_reasons),
             "skipped_games_reasons": skipped_games_reasons,
+            "exclusions_recorded": exclusions_recorded,
             "lines_available": lines_count,
             "lines_from_cache": from_cache,
             "lines_partial": bool(lines_meta.get("partial", False)),
@@ -2368,7 +2933,7 @@ class OddsService:
                             "meta": _live_board_meta(cache_hit=True, board_age_s=inner_now - c_ts),
                         }
 
-            lines = self.get_lines_for_date(ref_date)
+            lines = self.get_lines_for_date(ref_date, include_provenance=True)
             game_odds_by_event = self.get_game_odds_for_date(ref_date)
 
             # Reuse FREE ESPN spreads/totals captured during SlateService fetch (0 extra HTTP calls!)
@@ -2488,6 +3053,7 @@ class OddsService:
                     limit=10,
                 )
 
+                board_pred_cutoff = utc_now()
                 away_sim = self._simulate_team_fast(
                     simulator,
                     team_id=away_id,
@@ -2498,6 +3064,10 @@ class OddsService:
                     is_home=False,
                     limit=10,
                     game_date_str=ref_date.isoformat(),
+                    game_id=str(g["game_id"]),
+                    prediction_cutoff=board_pred_cutoff,
+                    injury_context=inj_data,
+                    source="props_board",
                 )
                 home_sim = self._simulate_team_fast(
                     simulator,
@@ -2509,6 +3079,10 @@ class OddsService:
                     is_home=True,
                     limit=10,
                     game_date_str=ref_date.isoformat(),
+                    game_id=str(g["game_id"]),
+                    prediction_cutoff=board_pred_cutoff,
+                    injury_context=inj_data,
+                    source="props_board",
                 )
                 game_sims.append((g, away_sim, home_sim))
 
@@ -2523,6 +3097,7 @@ class OddsService:
             logs_by_pid = self._batch_fetch_recent_logs(list(matched_pids), limit=20)
 
             board_items: list[dict[str, Any]] = []
+            board_bindings: list[dict[str, Any]] = []
             for g, away_sim, home_sim in game_sims:
                 away_abbr = str(g["away_abbr"])
                 home_abbr = str(g["home_abbr"])
@@ -2535,6 +3110,13 @@ class OddsService:
                     team_abbr = str(payload["team_abbreviation"])
                     opp_abbr = str(payload["opponent_abbreviation"])
                     opp_def = payload.get("opponent_defense")
+                    run_meta = (
+                        simulator.get_run_meta(payload)
+                        if hasattr(simulator, "get_run_meta")
+                        else None
+                    )
+                    pred_ids_map = (run_meta or {}).get("prediction_ids") or {}
+                    run_id_for_payload = (run_meta or {}).get("run_id")
                     teammates = [
                         {
                             "player_id": int(r["player_id"]),
@@ -2605,6 +3187,40 @@ class OddsService:
                                 ln["over_odds"] if rec_side == "OVER" else ln["under_odds"]
                             )
                             odds_dec, odds_source = resolve_odds_with_source(raw_odds)
+                            pred_id = pred_ids_map.get((pid, stat))
+                            if pred_id and run_id_for_payload:
+                                bind_now = utc_now()
+                                side_cap_id = (
+                                    ln.get("over_capture_id")
+                                    if rec_side == "OVER"
+                                    else ln.get("under_capture_id")
+                                )
+                                side_sel_ord = (
+                                    ln.get("over_selection_ordinal")
+                                    if rec_side == "OVER"
+                                    else ln.get("under_selection_ordinal")
+                                )
+                                board_bindings.append(
+                                    {
+                                        "prediction_id": pred_id,
+                                        "run_id": run_id_for_payload,
+                                        "binding_source": "props_board",
+                                        "bound_at": bind_now,
+                                        "binding_cutoff": bind_now,
+                                        "event_id": ln.get("event_id"),
+                                        "bookmaker": ln.get("bookmaker"),
+                                        "stat": stat,
+                                        "side": rec_side,
+                                        "line": line_val,
+                                        "decimal_price": float(odds_dec),
+                                        "edge": ml_edge,
+                                        "player_name": p_name,
+                                        "nba_player_id": pid,
+                                        "odds_source": odds_source,
+                                        "odds_capture_id": side_cap_id,
+                                        "odds_selection_ordinal": side_sel_ord,
+                                    }
+                                )
 
                             ml_agrees = (rec_side == "OVER" and ml_edge > 0.3) or (
                                 rec_side == "UNDER" and ml_edge < -0.3
@@ -2673,6 +3289,8 @@ class OddsService:
                                 }
                             )
 
+            if board_bindings:
+                self._persist_prediction_market_bindings(board_bindings, simulator=simulator)
             board_items.sort(
                 key=lambda x: (x["conviction_score"], x["l10"]["pct"], abs(x["ml_edge"])),
                 reverse=True,

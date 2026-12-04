@@ -1,0 +1,110 @@
+# Handoff — Estado Actual del Proyecto
+
+> **Última actualización:** 2026-12-03 (UTC-3)
+> **Rama activa de trabajo:** `feat/paper-trading-temporal-integrity` (basada en `feat/prediction-history` @ `384a5eb` + merge documental de `docs/restore-master-roadmap` @ `c216990`)
+> **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
+
+## Estado vigente — cierre de Fase 0
+
+El propietario aprobó el flujo habitual **desarrollo → tests → commit → push → integración → despliegue → pruebas en producción**. Las pruebas físicas PWA se hacen en el dominio productivo de Vercel después del despliegue. El laboratorio, los certificados locales y el firewall quedan fuera de este flujo. El propietario acepta detectar durante la validación posterior diferencias de instalación, actualización, sesión y reconexión. Aplicar validación proporcional en cambios de bajo riesgo y controles reforzados en seguridad, persistencia y base de datos.
+
+Trabajar sobre `release/phase-0-final` y [PR #8](https://github.com/gonzalo-agostino/nba-stats/pull/8). El candidato técnico es `b57dd7e`. La rama puede publicarse con su preview automático. Pasaron el backup HF actual, el ensayo 003–007 con paridad sobre datos reales y la validación completa local del OCI Linux/amd64. Queda la autorización final para publicar la imagen, integrar el PR y desplegar con el procedimiento documentado.
+
+Mantener 2 vCPU / 2 GiB, `minScale=0`, `maxScale=1` y el presupuesto de sync actual. [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md) conserva su carácter temporal y `DEPLOY-02` sigue abierto como deuda operativa sin condicionar el lanzamiento a rollback activo. Seguir [el plan de despliegue y pruebas en producción](DEPLOYMENT.md#ventana-controlada-de-fase-0--plan-para-autorización). Fase 1 continúa planificada.
+
+## 1. Estado de ramas y commits (histórico)
+
+| Rama | SHA (HEAD comprobado) | Estado respecto a `origin` | Rol / Contenido |
+| --- | --- | --- | --- |
+| `main` | `831df22` | Sincronizada (`origin/main`) | Producción / base estable hasta PR #3 (Fase 0.5) |
+| `fix/pwa-api-contract` | `9e92a31` | Publicada (`origin/fix/pwa-api-contract`) | PR #5 (Draft) — DEPLOY-01 compatibilidad API/PWA |
+| `feat/odds-history` | `69dce7d` | Publicada (`origin/feat/odds-history`) | PR #4 (Draft) — Fase 0.6a historial Point-in-Time de cuotas |
+| `feat/phase-0-integration` | `bec7f75` | Publicada (`origin/feat/phase-0-integration`) | Rama de integración que combina `main` + PR #5 (`4e674d3`) + PR #4 (`bec7f75`) |
+| `feat/injury-history` | `5f2d576` *(implementación `5087842` + docs/CI `2d0ec23` + registro CI `5f2d576`)* | Publicada (`origin/feat/injury-history`) | Fase 0.6b (Etapa B) — historial Point-in-Time de lesiones NBA + gobernanza/documentación |
+| `feat/prediction-history` | `384a5eb` *(base `2d0ec23`)* | Publicada (`origin/feat/prediction-history`) | Fase 0.6c (Etapa C) — historial Point-in-Time de predicciones y vínculos de mercado (`005_prediction_history`), CI verde |
+| `docs/restore-master-roadmap` | `c216990` *(base `5f2d576`)* | Publicada (`origin/docs/restore-master-roadmap`) | Restauración del roadmap maestro (25 implementaciones) y auditoría histórica sin alterar código |
+| `feat/paper-trading-temporal-integrity` | `b809861` (merge docs) → `96643e0` (DATA-04) → `43330a9` (Etapa D) | En publicación (`origin/feat/paper-trading-temporal-integrity`) | Reconciliación documental + cierre `DATA-04` (`006_odds_line_provenance`) + Etapa D (`007_paper_trading_temporal_integrity`, política prepartido centralizada y auditoría de exclusiones) |
+
+## 2. Pull Requests activos en GitHub (comprobado vía API pública)
+
+- **PR #5 (Draft, abierto):** `fix/pwa-api-contract` → `main` — *DEPLOY-01 · Compatibilidad del contrato API y actualización PWA* — https://github.com/gonzalo-agostino/nba-stats/pull/5
+- **PR #4 (Draft, abierto):** `feat/odds-history` → `main` — *Fase 0.6a: historial Point-in-Time de cuotas* — https://github.com/gonzalo-agostino/nba-stats/pull/4
+- **PR de `feat/injury-history` (Fase 0.6b):** Pendiente de apertura como Draft PR (`gh` CLI no autenticado localmente):
+  - URL sugerida (contra `feat/phase-0-integration`): `https://github.com/gonzalo-agostino/nba-stats/compare/feat/phase-0-integration...feat/injury-history?expand=1`
+- **PR de `feat/prediction-history` (Fase 0.6c):** Pendiente de apertura como Draft PR (`gh` CLI no autenticado localmente):
+  - URL sugerida (contra `feat/injury-history`): `https://github.com/gonzalo-agostino/nba-stats/compare/feat/injury-history...feat/prediction-history?expand=1`
+- **PR de `docs/restore-master-roadmap`:** Pendiente de apertura como Draft PR (`gh` CLI no autenticado localmente):
+  - URL sugerida (contra `feat/injury-history`): `https://github.com/gonzalo-agostino/nba-stats/compare/feat/injury-history...docs/restore-master-roadmap?expand=1`
+- **PR de `feat/paper-trading-temporal-integrity` (Cierre Etapa C + Etapa D):** Pendiente de apertura como Draft PR (`gh` CLI no autenticado localmente):
+  - URL sugerida (contra `feat/prediction-history`): `https://github.com/gonzalo-agostino/nba-stats/compare/feat/prediction-history...feat/paper-trading-temporal-integrity?expand=1`
+
+## 3. Estado de CI (comprobado)
+
+- `main` (`831df22`): Run #14 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47088534665
+- `fix/pwa-api-contract` (`9e92a31`): Run #18 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47096953271
+- `feat/odds-history` (`69dce7d`): Run #16 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47090389187
+- `feat/phase-0-integration` (`bec7f75`): Run #19 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47106653915
+- `feat/injury-history` (`5087842`): Run #20 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47109268052
+- `feat/injury-history` (`2d0ec23`, docs + Ruff CI): Run #21 `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47110391709
+- `feat/injury-history` (`5f2d576`, registro CI): Run `47110806281` `success` — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47110806281
+- `feat/prediction-history` (`384a5eb`, Fase 0.6c): Run `47114828551` `success` (Backend `pytest & ruff` + Frontend `tsc & vite build`) — https://github.com/gonzalo-agostino/nba-stats/actions/runs/47114828551
+
+## 4. Validaciones locales comprobadas
+
+- `feat/injury-history` (`5087842`/`2d0ec23`): `uv run pytest -v` **199 passed**, Ruff y build PWA en verde.
+- `feat/prediction-history` (`384a5eb`): `uv run pytest -q` **207 passed**, Ruff y `git diff --check` en verde. Informe técnico: [`docs/reports/2026-12-03-fase-0.6c-prediction-history.md`](reports/2026-12-03-fase-0.6c-prediction-history.md).
+- `docs/restore-master-roadmap` (`c216990`): diff exclusivamente documental (4 archivos: `docs/ROADMAP.md`, `docs/AUDIT.md`, `AGENTS.md`, `docs/HANDOFF.md`); `git diff --check` verificado.
+- `feat/paper-trading-temporal-integrity` (`b809861` / `96643e0` / `43330a9`): `uv run pytest -v` **214 passed** (Python 3.12.16, Windows, `APP_ENV=test`, sin HF ni APIs pagas), `uv run ruff check` en alcance CI ampliado (**All checks passed**), `npx.cmd tsc --noEmit` + `npm.cmd run build` (PWA OK en 3.07 s), `git diff --check` OK. Informe técnico: [`docs/reports/2026-12-03-fase-0.6d-paper-trading-temporal-integrity.md`](reports/2026-12-03-fase-0.6d-paper-trading-temporal-integrity.md).
+
+## 5. Próxima tarea recomendada
+
+1. Revisar y aprobar el cierre de **Etapa C (`DATA-04`)** y **Etapa D (Integridad temporal de Paper Trading)** en `feat/paper-trading-temporal-integrity`.
+2. Abrir Draft PR contra `feat/prediction-history` (ver URL en sección 2).
+3. Solo tras aprobación explícita, iniciar **Etapa E — Quality Gates (Fase 0.7)**. Sin merge a `main` ni despliegue sin aprobación.
+
+## 6. Bloqueantes y observaciones operativas
+
+- **GitHub CLI sin autenticar en esta máquina:** `gh` responde `To get started with GitHub CLI, please run: gh auth login`. Por ello, los PRs deben abrirse desde GitHub Web o tras autenticar `gh` con un token autorizado.
+- **Directorio local no versionado `nba-stats/`:** En el entorno local donde se generó este handoff existe un subdirectorio untracked `nba-stats/` (aparente copia anidada local). **No debe commitearse ni agregarse al repositorio.**
+- **Restricciones vigentes:** No hacer merge automático a `main`, no desplegar a producción, no escribir en Hugging Face real y no consumir APIs pagas sin autorización explícita.
+
+## 7. Nota de continuidad — restauración del roadmap maestro
+
+El roadmap original contiene 25 implementaciones principales en cuatro fases (0: 7; 1: 7; 2: 5; 3: 6). Consultar `docs/ROADMAP.md` para el plan completo y `docs/AUDIT.md` para el registro histórico de hallazgos. Los estados de implementación, CI, merge y despliegue deben mantenerse separados. No borrar tareas futuras cuando se actualice el handoff.
+
+Base histórica comprobada al 2026-12-03: `feat/injury-history` en `5f2d576fa45fa0697c27da8c7d040ed52375aaa3`, CI [47110806281](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47110806281) verde; avance posterior en GitHub: `feat/prediction-history` en `384a5eb40c67428d6f65145947fc7948cbfd1f77`, CI [47114828551](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47114828551) verde (pendiente de revisión/aprobación). Etapas D/E/F pendientes. Rollback 003 local `cd62cd8ac7ebf2fd2d270902dd49a46fbd7921a8`, digest `sha256:20968237308d3401fdaf152c5bddd62dca039d92e368b89e7d8373e9c7b48801` reportado, no disponible remotamente al corte; recuperar/ensayar sustituto y validar 004/005 antes del cierre operativo. Sin merge a main ni despliegue sin aprobación.
+
+## Continuidad F-STORE-007 ? fix/storage-history-preservation
+
+Base aprobada c2b7d9ed3936aac9158f6c5ab16e88c8fa5e5e9a, worktree independiente storage-history-preservation. Recuperados solamente informe y gate de evidencia e1da7b3. No se modifican Docker ni Quality Gates de agente 2. Implementaci?n y l?mites en [informe](reports/2026-12-03-storage-history-preservation.md). Pr?ximo: integrar correcci?n tras revisi?n y repetir Etapa F sobre candidato definitivo, manteniendo NO-GO de producci?n hasta esa validaci?n. Recuperaci?n core divergente requiere preservar/reconciliar ambas copias; no forzar un escritor anterior ni restaurar snapshot antiguo perdiendo informaci?n.
+
+Validaci?n final local: **263 passed en 143.40 s**, gate original **2 passed**, Ruff de todos los archivos de alcance aprobado, TypeScript/build PWA aprobados, git diff --check aprobado. Sin modificaciones a Docker, lockfiles, frontend ni workflows de Quality Gates. CI y SHA de publicaci?n se registrar?n tras el push.
+
+Publicaci?n comprobada: c?digo en `1701d33614d668c983c7f732de956328988f763b`, rama `fix/storage-history-preservation`, [Draft PR #7](https://github.com/gonzalo-agostino/nba-stats/pull/7). [CI 47151043149](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47151043149) **success** (Backend pytest/Ruff + Frontend TypeScript/build). F-STORE-007 corregido y validado en esta rama; pendiente revisi?n/integraci?n y repetici?n de Etapa F sobre candidato definitivo. No implica merge ni despliegue ni GO operativo.
+
+
+## Integraci?n final Fase 0 (2026-12-03)
+
+Rama `release/phase-0-final`: merges storage ? quality gates ? release, sin conflictos. Estado: integrada en rama, validaci?n conjunta en curso; NO-GO t?cnico/producci?n por evidencias pendientes. QG-01/F-STORE-007 preservados; OPS-01/DEPLOY-01/DEPLOY-02 requieren cierre. Ver [informe de integraci?n](reports/2026-12-03-phase-0-final-integration.md) para resultados, l?mites, recuperaci?n y protocolo manual. No implica merge, despliegue ni cierre operativo.
+
+Draft PR final: https://github.com/gonzalo-agostino/nba-stats/pull/8 . C?digo inicial validado `22414a63e2cb55525c830df7a438652a8449432c`; HEAD documental posterior requiere repetici?n CI/OCI autom?tica. Benchmark audit 1M: 187,607 s, pico Python 847,7 MB; sin aprobaci?n de presupuesto operativo.
+
+
+## Cierre de evidencias pendientes de Fase 0
+
+Base `4200904`, rama `release/phase-0-final`, Draft PR #8. Se amplían fixture integral pre-001/001–007 (16 casos, incluida coexistencia de conexión DuckDB en `build_parlay` corregida en `app.py`; 290 tests locales), benchmark fanout mixto con consultas concurrentes, construcción con versiones/hashes y doble build limpio, y laboratorio PWA HTTPS con ejercicio completo de la PWA en Playwright. Ver [informe y matriz](reports/2026-12-03-phase-0-evidence-closure.md) y [protocolo físico](reports/2026-12-03-pwa-physical-protocol.md).
+
+**Candidato de código y OCI verificado:** `b57dd7e5a051c5d3d80fc95a586b2a54222f1ffe` — CI [47175077407](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47175077407) (`success`, 290/290, 81,23%/68,37%) y OCI [47175077371](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47175077371) (`success`, digest `sha256:43a084cb08c90cfb627d7afa589c7cd681c013a1205f0df66bc4312c58312301`, artifact `15762499504`).
+
+**Inventario operativo y decisiones aprobadas (commits documentales + script de ensayo offline sin alterar código productivo ni OCI `b57dd7e`):** ver [inventario operativo y guía web](reports/2026-12-03-phase-0-operational-inventory.md), [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md) (**Aceptado temporalmente y condicionado** por el propietario el 2026-12-03: drenar pendientes antes de retirar cualquier escritor, sin asumir que una URL directa o tag mantenga viva la instancia en Cloud Run) y script reproducible [`scripts/rehearse_adr0002_recovery.py`](../scripts/rehearse_adr0002_recovery.py) (9/9 checkpoints PASS offline, Ruff limpio). Investigación `keepalive-and-sync.yml`: existe en `main` (`77c5904`, YAML válido, `active`, `actions.enabled=True`, `private=False`, secrets `BACKEND_URL`/`CRON_API_TOKEN` presentes), `updated_at=2026-12-03T02:05:38Z`, **`0` corridas registradas** pese a 6 slots transcurridos (sin disparo manual). Decisiones aprobadas preliminarmente: `minScale=0`, `maxScale=1`, sin aumento de CPU/RAM todavía, Artifact Registry como destino OCI principal condicionado a confirmar proyecto/región/permisos/costos (expira `2027-01-02`, sin recursos creados). `DEPLOY-02` sigue NO-GO / deuda operativa abierta. Pendiente del propietario: consultas por interfaz web (Cloud Run, HF, Vercel), pruebas físicas PWA y autorización final de Artifact Registry/merge/despliegue. No se cierra Fase 0, no hubo merge ni despliegue. Este estado amplía, sin borrar, los hallazgos y evidencias históricos.
+
+**Actualización inventario en vivo (solo lectura, computadora personal, 2026-12-03):** comprobado en vivo vía `gcloud`, `gh` y `HfApi` (sin modificar infraestructura ni exponer secretos) — ver detalle en [inventario operativo](reports/2026-12-03-phase-0-operational-inventory.md):
+- **Cloud Run (`nba-stats-api`, `project-ef97d99c-fa46-42c1-80d`, `us-central1`):** revisión activa `nba-stats-api-00028-lob` (`100%` tráfico, `2 vCPU / 2 GiB`, `minScale=0`, `maxScale=1`, `timeout=300 s`, `startupProbe=240 s`, `AUTO_SYNC_ENABLED=false`, `STORAGE_REQUIRE_MANIFEST=true`, `STORAGE_ALLOW_EMPTY_BOOTSTRAP=false`, `CORS_ORIGINS=https://nba-stats-blond-phi.vercel.app`, `STORAGE_SYNC_BUDGET_SECONDS` sin definir → default `60.0` s).
+- **Artifact Registry (`us-central1`):** repositorio existente `cloud-run-source-deploy` con **20 imágenes / 4,43 GiB** (`4.760.756.538` B, por encima de 0,5 GiB gratis); sin crear nuevos repos ni publicar imágenes.
+- **Cloud Scheduler:** API `cloudscheduler.googleapis.com` **deshabilitada (`SERVICE_DISABLED`)** — no existen jobs en GCP.
+- **Hugging Face (`gonzalo-agostino/nba-stats-data`, `private=true`):** HEAD `5d443e407a293fc98a3240d4d9bc04bea6034d13` (`2026-12-03 12:31:06 UTC`), `nba.duckdb` = **`18,36 MB`** (`18.362.368` B), SHA-256 verificado 100% contra manifiesto, migraciones `001`/`002`, `740` picks, `88` `grading_audit_log`, `60.073` `player_game_logs`, **2 escrituras legítimas post-0.4** confirmadas (`10:37 UTC` grade + `12:31 UTC` snapshot); `0` HF Spaces.
+- **Laboratorio PWA físico:** preparado en local (`reports/pwa-lab/old-dist`, `new-dist`, DBs sintéticas y `state.json`); pendiente instalar `mkcert`, emitir certificado LAN, abrir regla firewall 8443 y ejecutar casos físicos + verificación puntual en Vercel Web UI y banner de `keepalive-and-sync.yml` en GitHub Web. Sin merge a `main`, sin despliegues y sin iniciar Fase 1.
+
+**Reanudación desde la PC de escritorio (2026-12-04 UTC):** laboratorio sintético reconstruido con Python 3.12 y Node 22, CA exclusiva y HTTPS verificado en loopback. Pendientes la confianza de CA, el firewall LAN temporal y la matriz física. GitHub confirmó scheduler `active` con cero corridas y el artefacto OCI vigente. El bundle de producción contiene la URL Cloud Run. Falta verificar los ajustes efectivos y evitar el despliegue automático de Vercel antes del push de evidencia. Ver [evidencia de escritorio y propuesta de publicación](reports/2026-12-03-phase-0-operational-inventory.md#7-reanudación-en-la-pc-de-escritorio-2026-12-04-utc).
+
+**Decisión posterior del propietario (2026-12-03 ART):** se suspendió el laboratorio local. El verificador de snapshot y migraciones pasó con un fixture sintético 002, incluidas la idempotencia y la paridad de filas. La verificación real sigue pendiente de acceso de solo lectura a HF (HTTP 401 en esta PC). Actions confirmó el run OCI y los metadatos del artefacto, con descarga completa y verificación local pendientes. El estado vigente de esta página reemplaza la espera de confirmación de previews antes del push.

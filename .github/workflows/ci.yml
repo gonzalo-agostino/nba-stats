@@ -2,9 +2,9 @@ name: CI — Backend & Frontend Validation
 
 on:
   pull_request:
-    branches: [main]
+    branches: [main, "feat/**"]
   push:
-    branches: [main, "fix/**", "feat/**"]
+    branches: [main, "fix/**", "feat/**", "release/**"]
 
 permissions:
   contents: read
@@ -26,10 +26,10 @@ jobs:
       THE_ODDS_API_KEY: ""
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install uv
-        uses: astral-sh/setup-uv@v5
+        uses: astral-sh/setup-uv@v7
         with:
           enable-cache: true
 
@@ -41,7 +41,7 @@ jobs:
 
       - name: Verify ZoneInfo America/New_York (EST & EDT)
         run: |
-          uv run python -c "
+          uv run --no-sync python -c "
           from datetime import UTC, datetime
           from zoneinfo import ZoneInfo
           tz = ZoneInfo('America/New_York')
@@ -53,11 +53,14 @@ jobs:
           "
 
       - name: Run full pytest suite (security, paper trading, API, agent, parlay)
-        run: uv run pytest -v
+        run: uv run --no-sync pytest -v --cov --cov-report=xml --cov-report=json --cov-report=html --junitxml=reports/pytest.xml
 
-      - name: Run Ruff on Paper Trading, Integrity, Cache Efficiency & AI Copilot modules
+      - name: Enforce measured coverage floors
+        run: uv run --no-sync python scripts/check_coverage.py
+
+      - name: Run Ruff on Paper Trading, Integrity, Point-in-Time History, Cache Efficiency & AI Copilot modules
         run: |
-          uv run ruff check \
+          uv run --no-sync ruff check \
             src/nba_stats/api/paper_trading.py \
             src/nba_stats/api/odds.py \
             src/nba_stats/api/parlay.py \
@@ -68,8 +71,18 @@ jobs:
             src/nba_stats/data/migrations.py \
             src/nba_stats/data/schema.py \
             src/nba_stats/data/cdn_sync.py \
+            src/nba_stats/data/preservation.py \
+            tests/test_storage_preservation.py \
+            tests/integral_fixture.py \
+            tests/test_integral_recovery.py \
+            scripts/release \
+            scripts/benchmark_preservation.py \
             src/nba_stats/data/storage.py \
             src/nba_stats/data/hf_sync.py \
+            src/nba_stats/data/odds_history.py \
+            src/nba_stats/data/injury_history.py \
+            src/nba_stats/data/prediction_history.py \
+            src/nba_stats/data/temporal_integrity.py \
             src/nba_stats/agent/chat.py \
             src/nba_stats/agent/chat_verifier.py \
             src/nba_stats/agent/verifier.py \
@@ -80,7 +93,40 @@ jobs:
             tests/test_agent.py \
             tests/test_storage_reliability.py \
             tests/test_cache_efficiency.py \
+            tests/test_odds_history.py \
+            tests/test_injury_history.py \
+            tests/test_prediction_history.py \
+            tests/test_paper_trading_temporal_integrity.py \
+            tests/conftest.py \
+            tests/test_network_policy.py \
+            scripts/check_coverage.py \
+            scripts/check_browser_contract.py \
+            scripts/run_browser_contract.py \
             scripts/verify_migration.py
+
+      - name: Upload backend reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-reports
+          path: reports/
+
+  dependency-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@v7
+      - run: uv sync --locked --python 3.12
+      - run: mkdir -p reports
+      - name: Audit Python dependencies
+        run: uv run --no-sync pip-audit --format=json --output=reports/python-audit.json
+      - name: Audit pinned build dependencies
+        run: uv run --no-sync pip-audit -r scripts/release/build-requirements.txt --no-deps --disable-pip --format=json --output=reports/build-audit.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: python-audit
+          path: reports/
 
   frontend:
     name: Frontend (Node 22 · tsc & vite build)
@@ -90,10 +136,10 @@ jobs:
         working-directory: frontend
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Set up Node 22
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
@@ -107,3 +153,45 @@ jobs:
 
       - name: Production build
         run: npm run build
+
+      - run: mkdir -p ../reports
+
+      - name: Audit npm dependencies (all severities)
+        run: npm audit --json > ../reports/npm-audit.json
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: frontend-audit
+          path: reports/
+
+  chromium:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v7
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+      - run: uv sync --locked --python 3.12
+      - run: npm --prefix frontend ci
+      - run: uv run --no-sync playwright install --with-deps chromium
+      - run: npm --prefix frontend run build
+      - name: Cross-version API contracts in Chromium
+        run: uv run --no-sync python scripts/run_browser_contract.py
+      - name: Prepare isolated physical PWA lab and verify HTTPS matrix
+        run: |
+          uv run --no-sync python scripts/release/pwa_lab.py prepare > reports/pwa-prepare.log 2>&1
+          uv run --no-sync python scripts/release/check_pwa_lab.py > reports/pwa-lab-smoke.log 2>&1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: chromium-reports
+          path: |
+            reports/chromium*
+            reports/ui.json
+            reports/browser*
+            reports/pwa-prepare.log
+            reports/pwa-lab-smoke*
