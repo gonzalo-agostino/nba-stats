@@ -26,7 +26,7 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 1.3 | Feature Builder unificado | Integrada en `main` vía PR #12 (`20eefe7`) con contrato `nba-pregame-v1`, lector legado y paridad sintética | P1 |
 | 1.4 | Validación temporal y baselines | Integrada en `main` (`9231ea8`) tras revisión focalizada y CI verde (`d9affcb`) | P1 |
 | 1.5 | Versionado y reentrenamiento | Implementada en `feat/ml-model-versioning`; candidato `lgbm-v1-phase14-20261123` publicado inmutablemente en HF privado (`50fffc83`), modo sombra operativo y vista experimental Vercel listos; despliegue Cloud Run pendiente de consola `gcloud` | P1 |
-| 1.6 | Distribuciones predictivas | Planificada | P1 |
+| 1.6 | Distribuciones predictivas | Implementada y evaluada sobre snapshot real congelado (`e10c0756`) en `feat/ml-predictive-distributions` (`nba-dist-v1`, residuos OOF/heterocedásticos, Quantile LightGBM, conteo Poisson/NB/ZINB incl. `3PM`, compuestos multivariados); calibración pendiente en 1.7 | P1 |
 | 1.7 | Calibración de probabilidades | Planificada | P1 |
 | 2.1 | Backtesting Lab | Planificada | P2 |
 | 2.2 | Monitorización de salud del modelo | Planificada | P2 |
@@ -270,6 +270,8 @@ No se incorporará un modelo nuevo solamente porque sea más complejo o tenga me
 **Criterio de aceptación propuesto:** Artefactos y metadatos reproducibles, hashes, datos/código/configuración y resultados fuera de muestra identificados, promoción por evidencia y rollback ensayado. No reentrenar definitivamente antes de 1.2/1.3/1.4.
 
 ### 1.6 — Distribuciones predictivas
+
+**Estado al 2026-12-04.** Implementada y evaluada offline sobre el snapshot congelado `e10c0756` en `feat/ml-predictive-distributions` (`src/nba_stats/ml/distributions.py`, `scripts/run_phase16_distributions.py`, contrato `nba-dist-v1`). `quantile_lgbm` lidera Pinball en `MIN/PTS/REB`, `heteroscedastic_oof` logra cobertura casi exacta `50/80/90/95%`, `count_negbin`/`count_zinb` dominan en conteos bajos (`STL/BLK/TOV` y `3PM/fg3m`), y los residuos conjuntos multivariados preservan coherencia en `PRA/PR/PA/RA` frente a independencia y suma de cuantiles. Probabilidades marcadas experimentales (`is_calibrated=False`) hasta Fase 1.7. [Informe de Fase 1.6](reports/2026-12-04-phase-1.6-predictive-distributions.md).
 
 **Prioridad: alta.**
 
