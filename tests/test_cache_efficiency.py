@@ -1628,13 +1628,19 @@ def test_ask_graph_enforces_global_deadline_across_parse_and_explain(tmp_path: P
     assert "Nikola Jokic" in str(r2.get("final_response", ""))
 
 
-def test_field_by_field_equivalence_board_and_snapshot_fast_vs_full(tmp_path: Path) -> None:
+def test_field_by_field_equivalence_board_and_snapshot_fast_vs_full(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Compare board/capture plumbing with stub projections. Model parity is tested separately."""
     db_fast = _init_temp_db(tmp_path / "fast") if (tmp_path / "fast").mkdir() is None else tmp_path / "fast" / "db"
     db_full = _init_temp_db(tmp_path / "full") if (tmp_path / "full").mkdir() is None else tmp_path / "full" / "db"
-    today = nba_today()
-    now_ts = datetime.now(UTC).replace(tzinfo=None)
-    future_tipoff = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
+    fixed_now = datetime(2026, 12, 3, 21, tzinfo=UTC)
+    today = nba_today(fixed_now)
+    now_ts = fixed_now.replace(tzinfo=None)
+    future_tipoff = (fixed_now + timedelta(hours=3)).isoformat()
+    monkeypatch.setattr("nba_stats.api.odds.utc_now", lambda: fixed_now)
+    monkeypatch.setattr("nba_stats.api.odds.utc_now_naive", lambda: now_ts)
+    monkeypatch.setattr("nba_stats.api.odds.nba_today", lambda: today)
 
     for dbp in (db_fast, db_full):
         with duckdb.connect(str(dbp)) as con:
@@ -1712,7 +1718,7 @@ def test_field_by_field_equivalence_board_and_snapshot_fast_vs_full(tmp_path: Pa
     sim_full = _FullOnlyStub()
 
     # Exercise capture and the same legacy projection with history recording suppressed.
-    events = [{"id": "ev_1", "commence_time": f"{today}T23:00:00Z"}]
+    events = [{"id": "ev_1", "commence_time": future_tipoff}]
     quotes = {"bookmakers": [
         {"key": "fanduel", "markets": [{
             "key": "player_points",
@@ -1751,8 +1757,6 @@ def test_field_by_field_equivalence_board_and_snapshot_fast_vs_full(tmp_path: Pa
     assert board_fast["items"] == board_full["items"]
 
     # Compare Snapshot + tracked_picks rows field by field
-    fixed_now = datetime.now(UTC)
-    events = [{"id": "ev_1", "commence_time": future_tipoff}]
     with (
         patch.object(OddsService, "_fetch_events", return_value=events),
         patch.object(OddsService, "_fetch_event_props", side_effect=AssertionError("Quotes are fresh")),

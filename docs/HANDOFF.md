@@ -6,9 +6,11 @@
 
 ## Estado vigente — cierre de Fase 0
 
+**Producción (2026-12-04 ART).** PR #8 integrado en `main` @ `0dfaac1`. Cloud Run `nba-stats-api-p0-rw-b57dd7e` y Vercel quedaron públicos. El OCI publicado coincide por digest con el candidato `b57dd7e`. La verificación posterior confirmó snapshot durable `e10c0756`, 001–007, paridad del historial original y ausencia de pendientes en el corte. Pasaron los checks de API, CORS y service worker en navegador. Pendientes las pruebas físicas en dispositivos y el seguimiento de la CI post-merge, que detectó un fallo de fixture dependiente de la hora. Scheduler GitHub pausado, sin ejecuciones. Fase 1 sigue planificada. [Resultado de la ventana](DEPLOYMENT.md#resultado-de-la-ventana-del-2026-12-04-art).
+
 El propietario aprobó el flujo habitual **desarrollo → tests → commit → push → integración → despliegue → pruebas en producción**. Las pruebas físicas PWA se hacen en el dominio productivo de Vercel después del despliegue. El laboratorio, los certificados locales y el firewall quedan fuera de este flujo. El propietario acepta detectar durante la validación posterior diferencias de instalación, actualización, sesión y reconexión. Aplicar validación proporcional en cambios de bajo riesgo y controles reforzados en seguridad, persistencia y base de datos.
 
-Trabajar sobre `release/phase-0-final` y [PR #8](https://github.com/gonzalo-agostino/nba-stats/pull/8). El candidato técnico es `b57dd7e`. La rama puede publicarse con su preview automático. Pasaron el backup HF actual, el ensayo 003–007 con paridad sobre datos reales y la validación completa local del OCI Linux/amd64. Queda la autorización final para publicar la imagen, integrar el PR y desplegar con el procedimiento documentado.
+La evidencia previa al corte está en `release/phase-0-final` y [PR #8](https://github.com/gonzalo-agostino/nba-stats/pull/8). El candidato técnico fue `b57dd7e` y pasaron el backup HF, el ensayo 003–007 con paridad sobre datos reales y la validación local completa del OCI Linux/amd64 antes de la autorización de producción.
 
 Mantener 2 vCPU / 2 GiB, `minScale=0`, `maxScale=1` y el presupuesto de sync actual. [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md) conserva su carácter temporal y `DEPLOY-02` sigue abierto como deuda operativa sin condicionar el lanzamiento a rollback activo. Seguir [el plan de despliegue y pruebas en producción](DEPLOYMENT.md#ventana-controlada-de-fase-0--plan-para-autorización). Fase 1 continúa planificada.
 
