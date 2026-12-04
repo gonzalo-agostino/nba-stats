@@ -1468,7 +1468,7 @@ class WhatIfSimulator:
             game_date_str=eff_date,
             team_id=player.team_id,
             opponent_team_id=opp_team_id,
-            prediction_cutoff=prediction_cutoff,
+            prediction_cutoff=boundary.cutoff if unified else prediction_cutoff,
             generated_at=datetime.now(UTC),
             config_dict={
                 "is_home": bool(request.is_home),
@@ -1478,8 +1478,9 @@ class WhatIfSimulator:
                 "opp_out_players_resolved": list(opp_resolved_out),
                 "apply_team_minutes_budget": False,
                 "history_basis": result.history_basis,
+                "feature_contract": self.feature_contract if unified else "legacy-unversioned",
             },
-            injury_context=injury_context,
+            injury_context={"source": "archived_feature_context"} if unified else injury_context,
             player_entries=[
                 {
                     "player_id": player.player_id,
@@ -2151,7 +2152,7 @@ class WhatIfSimulator:
             team_rest = self._team_rest_as_of(con, team_id, boundary) if historical else None
             if team_rest is not None:
                 is_back_to_back = team_rest == 0
-            if replay_injuries:
+            if replay_injuries or (unified and live_injuries):
                 confirmed = confirmed_out_by_team(con, boundary)
                 out_id_set = set(confirmed.get(team_abbr, {}))
                 opp_out_id_set = set(confirmed.get(opp_abbr, {}))
@@ -2429,7 +2430,7 @@ class WhatIfSimulator:
                 game_date_str=eff_date,
                 team_id=team_id,
                 opponent_team_id=opponent_team_id,
-                prediction_cutoff=prediction_cutoff,
+                prediction_cutoff=boundary.cutoff if unified else prediction_cutoff,
                 generated_at=datetime.now(UTC),
                 config_dict={
                     "is_home": bool(is_home),
@@ -2441,8 +2442,9 @@ class WhatIfSimulator:
                     "opponent_out_player_ids": sorted(int(x) for x in opp_out_id_set),
                     "apply_team_minutes_budget": not unified,
                     "history_basis": team_result["history_basis"],
+                    "feature_contract": self.feature_contract if unified else "legacy-unversioned",
                 },
-                injury_context=injury_context,
+                injury_context={"source": "archived_feature_context"} if unified else injury_context,
                 player_entries=[
                     {
                         "player_id": int(pid),

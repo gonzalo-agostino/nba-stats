@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -87,7 +87,9 @@ def test_intraday_availability_and_scenario_are_separate_from_cold_start() -> No
         assert pd.isna(early.loc[999, "min_ewma_10"])
 
 
-def test_versioned_artifact_uses_shared_vector_and_rejects_incompatibility(tmp_path: Path) -> None:
+def test_versioned_artifact_uses_shared_vector_and_rejects_incompatibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     settings = Settings(project_root=tmp_path, nba_stats_data_dir=tmp_path / "data")
     settings.ensure_dirs()
     features_config = FeaturesConfig()
@@ -119,6 +121,20 @@ def test_versioned_artifact_uses_shared_vector_and_rejects_incompatibility(tmp_p
     assert player["scenario"] == predictions[0]
     with duckdb.connect(str(settings.duckdb_path)) as con:
         assert con.execute("SELECT count(*) FROM prediction_runs").fetchone() == (0,)
+    monkeypatch.setattr("nba_stats.simulator.what_if.nba_today", lambda: date(2025, 11, 19))
+    live_cutoff = datetime(2025, 11, 19, 14, tzinfo=UTC)
+    simulator.simulate_team(
+        1, 2, is_home=False, game_date="2025-11-19", game_id="G0009",
+        prediction_cutoff=live_cutoff, source="props_board",
+        injury_context={"history_provenance": {"capture_id": "fake-live-payload"}},
+    )
+    with duckdb.connect(str(settings.duckdb_path)) as con:
+        actual_cutoff, injury_status, config_json = con.execute(
+            "SELECT prediction_cutoff, injury_provenance_status, config_json FROM prediction_runs",
+        ).fetchone()
+    assert actual_cutoff == live_cutoff
+    assert injury_status == "missing_reference"
+    assert json.loads(config_json)["feature_contract"] == FEATURE_CONTRACT
     with pytest.raises(ValueError, match="Incompatible LightGBM"):
         WhatIfSimulator(settings=settings, features_config=FeaturesConfig(wowy={"shrinkage_k": 15}))
     metadata["stage1_features"] = list(reversed(metadata["stage1_features"]))

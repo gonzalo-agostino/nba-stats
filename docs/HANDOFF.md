@@ -8,7 +8,7 @@
 
 - 1.2 integrada vía [PR #11](https://github.com/gonzalo-agostino/nba-stats/pull/11), merge `fa57a376e85f556cf490db8902f62c9b29986a3b`. [CI de la revisión focalizada](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47338557538) aprobada. Replays de solo lectura, lectores actuales legados preservados.
 - Vercel registró un [despliegue automático del frontend al integrar #11](https://vercel.com/elgunzas-projects/nba-stats/8cEvSqUsqzkaN5k6XWXLzJJp1QyM). El backend y los modelos productivos no se desplegaron desde esta sesión.
-- Implementación 1.3 en [`feat/ml-unified-features`](https://github.com/gonzalo-agostino/nba-stats/tree/feat/ml-unified-features). [Informe e inventario](reports/2026-12-04-phase-1.3-unified-features.md). [CI de la rama](https://github.com/gonzalo-agostino/nba-stats/actions?query=branch%3Afeat%2Fml-unified-features).
+- Implementación 1.3 en [`feat/ml-unified-features`](https://github.com/gonzalo-agostino/nba-stats/tree/feat/ml-unified-features). [Informe e inventario](reports/2026-12-04-phase-1.3-unified-features.md). [Draft PR #12](https://github.com/gonzalo-agostino/nba-stats/pull/12) y [CI de la rama](https://github.com/gonzalo-agostino/nba-stats/actions?query=branch%3Afeat%2Fml-unified-features).
 - Próxima implementación: 1.1 (What-if, WOWY y presupuesto de minutos). Después corresponde ejecutar el diseño congelado de 1.4, seguido de 1.5, 1.6 y 1.7. Queda pendiente materializar el manifiesto real de 1.4 desde el snapshot fijado. DEPLOY-02 y scheduler siguen como seguimiento separado.
 
 ## Registro de continuidad — Fase 1.2
