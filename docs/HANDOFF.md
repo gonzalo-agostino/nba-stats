@@ -4,15 +4,21 @@
 > **Rama activa de trabajo:** `feat/ml-probability-calibration`, desde `main` @ `3d86973`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
-## Continuidad vigente — Fase 1.7 (cierre de implementación de Fase 1)
+## Continuidad vigente — Cierre técnico de Fase 1 (1.1–1.7) y preparación para PC personal
 
-- **1.6 integrada en `main` (`3d86973`):** revisión focalizada completada en `c1f70aa` (minutos OOF causales en cuantiles y `fg3m`, EWMA excluyendo toda la jornada, líneas sintéticas por constante, cuadratura trapezoidal exacta en CRPS, soporte discreto ampliado y bundle completo), 5/5 checks de CI en verde.
-- **1.7 implementada y evaluada sobre datos reales en `feat/ml-probability-calibration`:**
-  - Contrato `nba-prob-v1` ([src/nba_stats/ml/calibration.py](../src/nba_stats/ml/calibration.py)): calibradores monótonos (`uncalibrated`, `platt`, `isotonic`, `beta`) sobre supervivencia garantizando `P(OVER)+P(UNDER)+P(PUSH)=1` y 0 inversiones entre líneas; `ConformalQuantileCalibrator` (CQR) separado para intervalos; `PricingEdgeContract` diferenciando edge en unidades, probabilidad, cuota implícita, no-vig, edge probabilístico y EV sin inventar cuotas ni tocar el ranking oficial.
-  - Resultados reales ([scripts/run_phase17_calibration.py](../scripts/run_phase17_calibration.py)): `10/12` stats conservan `uncalibrated` (ECE `0,62%–3,16%`, ej. `MIN 0,62%`, `BLK 0,79%`, `FG3M 0,94%`), `PR` y `RA` adoptan `platt` con IC 95% `< 0` (`RA` ECE `4,55% → 1,09%`); CQR lleva la cobertura de `quantile_lgbm` exactamente a `50/80/90/95%` en `MIN/PTS/REB/AST`.
-  - Candidato probabilístico `lgbm-v1-prob-phase17-20261123` registrado en `configs/model_registry.json` y empaquetado localmente fuera de Git (sin escritura en HF). `lgbm-v1-phase14-20261123` (HF `50fffc83`) y `legacy-prod-20261126` permanecen intactos.
+- **Estado diferenciado al 2026-12-04:**
+  - **Fase 1 implementada:** 1.1–1.7 completadas (1.7 revisada focalizadamente en puntos A.1–A.7: caché de features vinculado por sidecar `.meta.json` a snapshot+manifiesto+contrato+config, compatibilidad entre fits documentada, líneas enteras con PUSH y Brier/LogLoss multiclase verificados con coherencia `1,11e-16`, tablas contrastadas contra `phase17_results.json`, carga e inferencia en proceso limpio bit-a-bit determinista, anidamiento estricto CQR `50% ⊆ 80% ⊆ 90% ⊆ 95%` y respeto de soporte).
+  - **Evaluación retrospectiva realizada:** sobre el snapshot congelado `e10c0756` (manifiesto `9ccc9abb`). **No se declara demostrada mejora de ROI ni rentabilidad.**
+  - **Candidatos preservados (privados e inmutables en HF `gonzalo-agostino/nba-stats-data`):**
+    - Sombra puntual `lgbm-v1-phase14-20261123`: commit HF **`50fffc839eb85fc723fdbf31ff70b65676ae92e5`**.
+    - Probabilístico `lgbm-v1-prob-phase17-20261123`: commit HF **`7b78106300181f46e862ccd56493d92c3ba79030`** (CAS `parent_commit: 50fffc83`, 27 archivos productivos + `phase14` verificados intactos, descarga y verificación `4/4 + cohort_manifest.json` comprobadas).
+  - **Despliegue pendiente:** Cloud Run permanece en `nba-stats-api-p0-rw-b57dd7e` (despliegue pendiente desde PC personal con `gcloud` o Cloud Shell; guía completa en [docs/DEPLOYMENT.md](DEPLOYMENT.md#guía-de-continuación-desde-pc-personal--cierre-técnico-de-fase-1-11–17)).
+  - **Validación prospectiva pendiente:** ventana sombra (14 jornadas / >=2.000 filas prepartido) no iniciada hasta primera captura durable en producción.
+  - **Activación oficial pendiente:** `legacy-prod-20261126` sigue siendo el único modelo activo; ranking oficial intacto.
+  - **Scheduler:** `keepalive-and-sync.yml` permanece `disabled_manually`.
+  - **Licencia:** verificado que `README.md` no contiene declaración MIT y mantiene reserva de propiedad intelectual preservando licencias de terceros.
+  - **Próxima acción (desde PC personal):** desplegar Cloud Run desde `main`, comprobar modo sombra en Vercel e iniciar capturas prospectivas. **No iniciar Fase 2 todavía.**
   - Informe técnico: [docs/reports/2026-12-04-phase-1.7-probability-calibration.md](reports/2026-12-04-phase-1.7-probability-calibration.md).
-- **Estado operativo:** el despliegue de Cloud Run para iniciar la ventana prospectiva del modo sombra sigue pendiente de consola personal/Cloud Shell. No iniciar todavía Fase 2 hasta revisar 1.7 y validar los candidatos desde Vercel.
 
 ## Continuidad anterior — Fase 1.6
 

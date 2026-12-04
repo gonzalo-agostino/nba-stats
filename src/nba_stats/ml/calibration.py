@@ -280,11 +280,18 @@ class ConformalQuantileCalibrator:
         q_idx = {k: i for i, k in enumerate(QUANTILE_KEYS)}
         qm = np.asarray(q_matrix, dtype="float64")
         out: dict[str, tuple[np.ndarray, np.ndarray]] = {}
-        for label, (lo_k, hi_k, _) in INTERVAL_SPECS.items():
+        prev_lo: np.ndarray | None = None
+        prev_hi: np.ndarray | None = None
+        for label in ("50%", "80%", "90%", "95%"):
+            lo_k, hi_k, _ = INTERVAL_SPECS[label]
             m = self.margins[label]
             lo = np.clip(qm[:, q_idx[lo_k]] - m, 0.0, self.upper_bound)
             hi = np.clip(qm[:, q_idx[hi_k]] + m, 0.0, self.upper_bound)
             hi = np.maximum(lo, hi)
+            if prev_lo is not None and prev_hi is not None:
+                lo = np.minimum(lo, prev_lo)
+                hi = np.maximum(hi, prev_hi)
+            prev_lo, prev_hi = lo, hi
             out[label] = (lo, hi)
         return out
 
@@ -432,4 +439,44 @@ def evaluate_probability_calibration(
         "calibration_slope": slope,
         "calibration_intercept": intercept,
         "reliability_bins": reliability,
+    }
+
+
+def evaluate_multiclass_line_calibration(
+    y_true: np.ndarray,
+    lines: np.ndarray,
+    p_under: np.ndarray,
+    p_push: np.ndarray,
+    p_over: np.ndarray,
+) -> dict[str, Any]:
+    """Compute 3-class Brier and LogLoss (UNDER / PUSH / OVER) for integer lines."""
+    y = np.asarray(y_true, dtype="float64")
+    ln = np.asarray(lines, dtype="float64")
+    pu = np.asarray(p_under, dtype="float64")
+    pp = np.asarray(p_push, dtype="float64")
+    po = np.asarray(p_over, dtype="float64")
+    mask = np.isfinite(y) & np.isfinite(ln) & np.isfinite(pu) & np.isfinite(pp) & np.isfinite(po)
+    n = int(mask.sum())
+    if n == 0:
+        return {"n": 0}
+    y, ln, pu, pp, po = y[mask], ln[mask], pu[mask], pp[mask], po[mask]
+    probs = np.column_stack([pu, pp, po])
+    probs = np.clip(probs, _EPS, 1.0)
+    probs = probs / probs.sum(axis=1, keepdims=True)
+
+    obs_under = (y < ln).astype("float64")
+    obs_push = np.isclose(y, ln, atol=1e-9).astype("float64")
+    obs_over = (y > ln).astype("float64")
+    targets = np.column_stack([obs_under, obs_push, obs_over])
+
+    brier_mc = float(np.mean(np.sum((probs - targets) ** 2, axis=1)))
+    logloss_mc = float(-np.mean(np.sum(targets * np.log(probs), axis=1)))
+    return {
+        "n": n,
+        "multiclass_brier": round(brier_mc, 4),
+        "multiclass_log_loss": round(logloss_mc, 4),
+        "empirical_push_rate": round(float(np.mean(obs_push)), 4),
+        "mean_pred_push_prob": round(float(np.mean(probs[:, 1])), 4),
+        "empirical_over_rate": round(float(np.mean(obs_over)), 4),
+        "mean_pred_over_prob": round(float(np.mean(probs[:, 2])), 4),
     }

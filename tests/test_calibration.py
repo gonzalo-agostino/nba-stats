@@ -10,6 +10,7 @@ from nba_stats.ml.calibration import (
     ConformalQuantileCalibrator,
     MonotoneProbabilityCalibrator,
     build_pricing_edge_contract,
+    evaluate_multiclass_line_calibration,
     evaluate_probability_calibration,
 )
 
@@ -116,3 +117,104 @@ def test_evaluate_probability_calibration_metrics_reliability_and_bootstrap() ->
     assert res["brier_ci95"] is not None
     assert res["log_loss_ci95"] is not None
     assert 0.0 <= res["ece_10bin"] <= 1.0
+
+
+def test_cqr_enforces_strict_interval_nesting_and_support_bounds() -> None:
+    # Margin for 50% larger than 80% (can happen on real data, e.g. PTS/REB)
+    cqr = ConformalQuantileCalibrator(
+        stat="min",
+        margins={"50%": 2.5, "80%": 0.2, "90%": 0.1, "95%": 0.05},
+        upper_bound=48.0,
+    )
+    q_mat = np.array([
+        [0.5, 1.0, 2.0, 3.0, 10.0, 12.0, 12.5, 13.0, 47.9],
+        [40.0, 41.0, 42.0, 44.0, 45.0, 46.5, 47.0, 47.5, 48.0],
+    ])
+    adj = cqr.adjust_intervals(q_mat)
+    for lbl in ("50%", "80%", "90%", "95%"):
+        lo, hi = adj[lbl]
+        assert np.all(lo >= 0.0)
+        assert np.all(hi <= 48.0)
+        assert np.all(lo <= hi)
+    # Strict nesting: 50% ⊆ 80% ⊆ 90% ⊆ 95%
+    for narrow, wide in (("50%", "80%"), ("80%", "90%"), ("90%", "95%")):
+        lo_n, hi_n = adj[narrow]
+        lo_w, hi_w = adj[wide]
+        assert np.all(lo_w <= lo_n + 1e-12)
+        assert np.all(hi_w >= hi_n - 1e-12)
+
+
+def test_integer_line_multiclass_brier_logloss_and_half_point_coherence() -> None:
+    cal = MonotoneProbabilityCalibrator.fit(np.array([]), np.array([]), "uncalibrated")
+    # Integer line k=2 vs half-point lines k-0.5=1.5 and k+0.5=2.5
+    ev_int = cal.calibrate_discrete_line(
+        stat="fg3m", line=2.0, raw_p_over_k=0.30, raw_p_over_k_minus_1=0.55, discrete=True
+    )
+    ev_lo_half = cal.calibrate_discrete_line(
+        stat="fg3m", line=1.5, raw_p_over_k=0.55, discrete=True
+    )
+    ev_hi_half = cal.calibrate_discrete_line(
+        stat="fg3m", line=2.5, raw_p_over_k=0.30, discrete=True
+    )
+    # Exact coherence between integer line and adjacent half-point lines
+    assert ev_int.p_over == pytest.approx(ev_hi_half.p_over, abs=1e-6)
+    assert ev_int.p_over + ev_int.p_push == pytest.approx(ev_lo_half.p_over, abs=1e-6)
+    assert ev_int.p_under == pytest.approx(ev_lo_half.p_under, abs=1e-6)
+
+    mc = evaluate_multiclass_line_calibration(
+        y_true=np.array([1.0, 2.0, 3.0, 2.0]),
+        lines=np.array([2.0, 2.0, 2.0, 2.0]),
+        p_under=np.full(4, ev_int.p_under),
+        p_push=np.full(4, ev_int.p_push),
+        p_over=np.full(4, ev_int.p_over),
+    )
+    assert mc["n"] == 4
+    assert mc["empirical_push_rate"] == pytest.approx(0.5)
+    assert mc["mean_pred_push_prob"] == pytest.approx(ev_int.p_push, abs=1e-4)
+    assert mc["multiclass_brier"] > 0.0
+    assert mc["multiclass_log_loss"] > 0.0
+
+
+def test_feature_cache_requires_bound_metadata_sidecar(tmp_path) -> None:
+    import json
+
+    import pandas as pd
+
+    from scripts.run_phase17_calibration import _load_or_build_verified_features
+
+    pq = tmp_path / "features.parquet"
+    pd.DataFrame({"features_config_sha256": ["cfg1"], "x": [1]}).to_parquet(pq, index=False)
+
+    # Missing sidecar must raise ValueError (not accept Parquet solely by FeaturesConfig)
+    with pytest.raises(ValueError, match="sidecar metadata missing"):
+        _load_or_build_verified_features(
+            tmp_path / "dummy.duckdb",
+            None,
+            snap_sha="snap1",
+            manifest_sha="mf1",
+            expected_cfg_sha="cfg1",
+            cached_features_path=pq,
+            n_jobs=1,
+        )
+
+    # Mismatched snapshot hash must also raise ValueError
+    pq.with_suffix(".meta.json").write_text(
+        json.dumps({
+            "snapshot_sha256": "WRONG_SNAP",
+            "cohort_manifest_sha256": "mf1",
+            "feature_contract": "nba-features-v1",
+            "features_config_sha256": "cfg1",
+            "row_count": 1,
+        }),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="snapshot_sha256"):
+        _load_or_build_verified_features(
+            tmp_path / "dummy.duckdb",
+            None,
+            snap_sha="snap1",
+            manifest_sha="mf1",
+            expected_cfg_sha="cfg1",
+            cached_features_path=pq,
+            n_jobs=1,
+        )

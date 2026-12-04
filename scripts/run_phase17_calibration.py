@@ -135,6 +135,57 @@ def _evaluate_intervals(
     return out
 
 
+def _load_or_build_verified_features(
+    snapshot_path: Path,
+    features_cfg: Any,
+    *,
+    snap_sha: str,
+    manifest_sha: str,
+    expected_cfg_sha: str,
+    cached_features_path: Path | None,
+    n_jobs: int,
+) -> pd.DataFrame:
+    """Load cached features ONLY when bound sidecar matches snapshot, manifest, contract, and config hashes."""
+    expected_meta = {
+        "snapshot_sha256": snap_sha,
+        "cohort_manifest_sha256": manifest_sha,
+        "feature_contract": FEATURE_CONTRACT,
+        "features_config_sha256": expected_cfg_sha,
+    }
+    if cached_features_path and cached_features_path.exists():
+        meta_path = cached_features_path.with_suffix(".meta.json")
+        if not meta_path.exists():
+            raise ValueError(
+                f"Cached features sidecar metadata missing: {meta_path}. "
+                "Refusing to accept Parquet bound only by FeaturesConfig."
+            )
+        meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        for key, expected_val in expected_meta.items():
+            if meta.get(key) != expected_val:
+                raise ValueError(
+                    f"Cached features metadata mismatch for {key}: "
+                    f"got {meta.get(key)!r}, expected {expected_val!r}."
+                )
+        full_df = pd.read_parquet(cached_features_path)
+        if full_df["features_config_sha256"].iloc[0] != expected_cfg_sha:
+            raise ValueError("Cached features Parquet config SHA mismatch.")
+        if meta.get("row_count") is not None and int(meta["row_count"]) != len(full_df):
+            raise ValueError("Cached features Parquet row_count mismatch.")
+        return full_df
+
+    with duckdb.connect(str(snapshot_path), read_only=True) as con:
+        con.execute(f"SET threads TO {max(1, n_jobs)}")
+        full_df = training_frame(con, features_cfg)
+    if cached_features_path:
+        cached_features_path.parent.mkdir(parents=True, exist_ok=True)
+        full_df.to_parquet(cached_features_path, index=False)
+        meta_payload = {**expected_meta, "row_count": len(full_df)}
+        cached_features_path.with_suffix(".meta.json").write_text(
+            json.dumps(meta_payload, indent=2), encoding="utf-8"
+        )
+    return full_df
+
+
 def run_phase17_calibration(
     snapshot_path: Path,
     manifest_path: Path,
@@ -162,16 +213,15 @@ def run_phase17_calibration(
         raise ValueError("Snapshot SHA-256 mismatch.")
 
     expected_cfg_sha = config_fingerprint(features_cfg)
-    if cached_features_path and cached_features_path.exists():
-        full_df = pd.read_parquet(cached_features_path)
-        if full_df["features_config_sha256"].iloc[0] != expected_cfg_sha:
-            raise ValueError("Cached features config SHA mismatch.")
-    else:
-        with duckdb.connect(str(snapshot_path), read_only=True) as con:
-            con.execute(f"SET threads TO {max(1, n_jobs)}")
-            full_df = training_frame(con, features_cfg)
-        if cached_features_path:
-            full_df.to_parquet(cached_features_path, index=False)
+    full_df = _load_or_build_verified_features(
+        snapshot_path,
+        features_cfg,
+        snap_sha=snap_sha,
+        manifest_sha=manifest_sha,
+        expected_cfg_sha=expected_cfg_sha,
+        cached_features_path=cached_features_path,
+        n_jobs=n_jobs,
+    )
 
     with duckdb.connect(str(snapshot_path), read_only=True) as con:
         con.execute(f"SET threads TO {max(1, n_jobs)}")
@@ -509,6 +559,12 @@ def run_phase17_calibration(
         "snapshot_sha256": snap_sha,
         "cohort_manifest_sha256": manifest_sha,
         "embargo_policy": "d9affcb_internal_and_outer_embargo_days_1",
+        "artifact_compatibility_note": (
+            "point_models.joblib was fit on train+development (ho_point_models), whereas "
+            "distribution_models.joblib was fit on b1_base->b2_dist residuals and "
+            "calibrators.joblib on b1_base->b3_cal predictions. Calibration is NOT assumed "
+            "to transfer automatically across distinct fits; prospective validation is required."
+        ),
         "preserves_shadow_candidate": "lgbm-v1-phase14-20261123 (HF 50fffc839eb85fc723fdbf31ff70b65676ae92e5)",
         "calibrator_selection": calibrator_selection,
         "cqr_margins": {s: cqr_results[s]["cqr_margins"] for s in CQR_STATS},

@@ -230,11 +230,10 @@
       "train_max_date": "2026-11-23",
       "train_rows": 55092,
       "selected_iterations": {},
-      "artifact_location": "local://nba-stats-phase17/prob_candidate_bundle/lgbm-v1-prob-phase17-20261123/",
-      "artifact_remote_commit": null,
+      "artifact_location": "hf://datasets/gonzalo-agostino/nba-stats-data/artifacts/candidates/lgbm-v1-prob-phase17-20261123/",
+      "artifact_remote_commit": "7b78106300181f46e862ccd56493d92c3ba79030",
       "artifact_sha256": {
         "calibrators.joblib": "3dfefcd20a22802a0a921b7a6fa6cc3034bc0a6a6e72f5bedc51d38c46bc7241",
-        "candidate_manifest.json": "9268f8f8a59d115f2ef8ef54b8085d0b4c3f44ad053f9862226f9f709a7c057e",
         "distribution_models.joblib": "493d6d7a4d949556c3bff862c1c72b9b2e2893dbe4ce861a4625ffe39c19765e",
         "point_models.joblib": "875ada46688142cb7d97c540e934702baaccd78813a86af9d3c0556ddac7dee4",
         "quantile_and_cqr_models.joblib": "50eeda942b7a6e5d9a0f3408f136565ece04ff06c8b13b73bc614d9db475aa81"
@@ -249,7 +248,7 @@
         "ra": {"brier": 0.2286, "log_loss": 0.6486, "ece_10bin": 0.0109, "calibrator": "platt"}
       },
       "metrics_holdout": {
-        "min": {"brier": 0.2187, "log_loss": 0.6282, "ece_10bin": 0.0146, "retrospective_known": true},
+        "min": {"brier": 0.2111, "log_loss": 0.6121, "ece_10bin": 0.0366, "retrospective_known": true},
         "pts": {"brier": 0.2187, "log_loss": 0.6282, "ece_10bin": 0.0146, "retrospective_known": true},
         "fg3m": {"brier": 0.1512, "log_loss": 0.4546, "ece_10bin": 0.0116, "retrospective_known": true},
         "pr": {"brier": 0.2252, "log_loss": 0.6418, "ece_10bin": 0.0117, "retrospective_known": true},
@@ -260,7 +259,7 @@
         "experimental_variants": ["budget", "wowy", "availability_role", "full"],
         "role_multipliers_enabled_by_default": false,
         "ex_post_inputs_forbidden": true,
-        "note": "Conditioned on playing; availability/DNP tracked separately. Pending private HF publication authorization."
+        "note": "Conditioned on playing; availability/DNP tracked separately. Preserved immutably in private HF commit 7b78106300181f46e862ccd56493d92c3ba79030."
       },
       "stat_selection": {},
       "dependency_versions": {
@@ -273,7 +272,7 @@
         "scikit-learn": "1.9.1",
         "joblib": "1.6.0"
       },
-      "notes": "Phase 1.7 probabilistic candidate (post-d9affcb internal embargo + nba-dist-v1 + nba-prob-v1 + CQR). Separate from untouched shadow candidate lgbm-v1-phase14-20261123 (HF 50fffc83). Staged locally outside Git; not published to HF."
+      "notes": "Phase 1.7 probabilistic candidate (post-d9affcb internal embargo + nba-dist-v1 + nba-prob-v1 + CQR). Preserved immutably in private HF at commit 7b78106300181f46e862ccd56493d92c3ba79030 (CAS parent_commit 50fffc83; 27 production + phase14 files untouched). Artifact compatibility note: point_models.joblib was fit on train+dev whereas distribution_models.joblib (b1->b2) and calibrators.joblib (b1->b3) were fit on earlier chronological splits; calibration does not automatically transfer across distinct fits and requires independent prospective validation before any ranking or Phase 2 use."
     }
   }
 }
