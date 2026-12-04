@@ -141,6 +141,11 @@ def test_run_phase14_evaluation_end_to_end_on_synthetic_warehouse(tmp_path: Path
     assert report["provenance"]["snapshot_sha256"] == snapshot_sha
     assert report["development_main"]["min"]["n_rows"] > 0
     assert report["holdout_main"]["min"]["n_rows"] > 0
+    assert (
+        report["holdout_main"]["min"]["best_simple_baseline"]
+        == report["development_main"]["min"]["best_simple_baseline"]
+    )
+    assert report["ablations_universe_provenance"]["budget_universe"] == "ex_post_played_cohort_min_gt_0"
     assert set(report["ablations_development_main"]["min"]["methods"]) >= {
         "raw", "budget", "wowy", "availability_role", "full", "stage2_on_budget_min",
     }

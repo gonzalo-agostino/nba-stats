@@ -30,8 +30,7 @@ from nba_stats.features.unified import (
 from nba_stats.ml.rotation_evaluation import COMPOSITES, ridge_baseline
 from nba_stats.ml.train import (
     RESIDUAL_ANCHORS,
-    _fit_before_block,
-    _generate_causal_oof_minutes,
+    _build_lgbm,
     _params_for_target,
 )
 from nba_stats.simulator.rotation import RotationPlayer, allocate_rotation
@@ -270,11 +269,80 @@ def compute_causal_roles_and_game_types(
     return merged[["game_id", "player_id", "role", "game_type", "team_actual_min", "team_played_count"]]
 
 
+def _fit_before_block_embargoed(
+    history: pd.DataFrame,
+    features: list[str],
+    target: pd.Series,
+    params: dict[str, Any],
+    embargo_days: int = 1,
+) -> tuple[Any, int]:
+    """Select iterations on a trailing slice respecting calendar embargo, then refit."""
+    import lightgbm as lgb
+
+    known = target.notna()
+    history, target = history.loc[known], target.loc[known]
+    dates = sorted(history["game_date"].unique())
+    if not dates:
+        raise ValueError("No available training labels before the prediction block.")
+    iterations = int(params["n_estimators"])
+    if len(dates) > 1:
+        first_val_date = pd.Timestamp(dates[max(1, int(len(dates) * 0.8))])
+        max_fit_date = first_val_date - timedelta(days=embargo_days + 1)
+        fit = history["game_date"] <= max_fit_date
+        val = history["game_date"] >= first_val_date
+        if fit.any() and val.any():
+            tuner, patience = _build_lgbm(params)
+            tuner.fit(
+                history.loc[fit, features],
+                target.loc[fit],
+                eval_X=history.loc[val, features],
+                eval_y=target.loc[val],
+                callbacks=[lgb.early_stopping(patience, verbose=False)],
+            )
+            iterations = int(tuner.best_iteration_ or iterations)
+    model, _ = _build_lgbm({**params, "n_estimators": iterations})
+    model.fit(history[features], target)
+    return model, iterations
+
+
+def _generate_causal_oof_minutes_embargoed(
+    df_subset: pd.DataFrame,
+    feature_cols: list[str],
+    params: dict[str, Any],
+    *,
+    embargo_days: int = 1,
+    n_inner_splits: int = 3,
+) -> pd.Series:
+    """Generate strictly causal out-of-fold pred_min respecting calendar embargo."""
+    oof_min = pd.Series(np.nan, index=df_subset.index, dtype="float64")
+    sub_reset = df_subset.reset_index(drop=True)
+    n_dates = sub_reset["game_date"].nunique()
+    if n_dates < 2:
+        return oof_min
+    first = max(1, int(n_dates * 0.30))
+    dates = sorted(sub_reset["game_date"].unique())
+    for block in np.array_split(dates[first:], min(n_inner_splits, n_dates - first)):
+        block_start = pd.Timestamp(block[0])
+        max_hist_date = block_start - timedelta(days=embargo_days + 1)
+        history = sub_reset[sub_reset["game_date"] <= max_hist_date]
+        va_idx = np.flatnonzero(sub_reset["game_date"].isin(block))
+        if not history["target_min"].notna().any():
+            continue
+        model, _ = _fit_before_block_embargoed(
+            history, feature_cols, history["target_min"], params, embargo_days=embargo_days
+        )
+        preds = np.clip(model.predict(sub_reset.iloc[va_idx][feature_cols]), 0.0, 48.0)
+        oof_min.iloc[va_idx] = preds
+    return oof_min
+
+
 def fit_and_predict_lgbm_v1(
     train_df: pd.DataFrame,
     eval_df: pd.DataFrame,
     training_cfg: TrainingConfig,
     stage1_cols: list[str],
+    *,
+    embargo_days: int = 1,
 ) -> tuple[pd.DataFrame, dict[str, Any], dict[str, int]]:
     """Train causal two-stage LightGBM on train_df and predict on eval_df."""
     stage2_cols = [*stage1_cols, "pred_min"]
@@ -284,13 +352,13 @@ def fit_and_predict_lgbm_v1(
     models: dict[str, Any] = {}
     iterations: dict[str, int] = {}
 
-    models["min"], iterations["min"] = _fit_before_block(
-        train_work, stage1_cols, train_work["target_min"], training_cfg.lightgbm
+    models["min"], iterations["min"] = _fit_before_block_embargoed(
+        train_work, stage1_cols, train_work["target_min"], training_cfg.lightgbm, embargo_days=embargo_days
     )
     eval_work["pred_min"] = np.clip(models["min"].predict(eval_work[stage1_cols]), 0.0, 48.0)
 
-    train_work["pred_min"] = _generate_causal_oof_minutes(
-        train_work, stage1_cols, training_cfg.lightgbm
+    train_work["pred_min"] = _generate_causal_oof_minutes_embargoed(
+        train_work, stage1_cols, training_cfg.lightgbm, embargo_days=embargo_days
     )
     stage2_train = train_work[train_work["pred_min"].notna()]
 
@@ -304,8 +372,8 @@ def fit_and_predict_lgbm_v1(
         if anchor in stage2_train.columns:
             y_train = y_train - stage2_train[anchor].fillna(0.0)
             anchor_pred = eval_work[anchor].fillna(0.0).to_numpy(dtype="float64")
-        models[target], iterations[target] = _fit_before_block(
-            stage2_train, stage2_cols, y_train, _params_for_target(training_cfg, target)
+        models[target], iterations[target] = _fit_before_block_embargoed(
+            stage2_train, stage2_cols, y_train, _params_for_target(training_cfg, target), embargo_days=embargo_days
         )
         raw_pred = anchor_pred + models[target].predict(eval_work[stage2_cols])
         preds[target] = np.clip(raw_pred, 0.0, None)
@@ -477,6 +545,7 @@ def evaluate_paired_cohort(
     forecasts: Mapping[str, pd.DataFrame],
     targets: Sequence[str] = ALL_TARGETS,
     reference_candidates: Sequence[str] = SIMPLE_BASELINES,
+    fixed_reference_by_stat: Mapping[str, str | None] | None = None,
     bootstrap_replicas: int = BOOTSTRAP_REPLICAS,
     bootstrap_seed: int = BOOTSTRAP_SEED,
     with_bootstrap: bool = True,
@@ -499,17 +568,22 @@ def evaluate_paired_cohort(
         n_dates = int(sub_meta["game_date"].nunique()) if n_paired else 0
         dates_arr = pd.to_datetime(sub_meta["game_date"]).dt.strftime("%Y-%m-%d").to_numpy()
 
-        # Identify best simple baseline on this exact paired mask
+        # Use fixed reference baseline from development when supplied; otherwise select best simple baseline
         best_base_name = None
-        best_base_mae = float("inf")
         y_true = actual[paired_mask]
-        for bname in reference_candidates:
-            if bname not in pred_mat or n_paired == 0:
-                continue
-            b_mae = float(np.mean(np.abs(pred_mat[bname][paired_mask] - y_true)))
-            if b_mae < best_base_mae:
-                best_base_mae = b_mae
-                best_base_name = bname
+        if fixed_reference_by_stat is not None and stat in fixed_reference_by_stat:
+            candidate_ref = fixed_reference_by_stat[stat]
+            if candidate_ref in pred_mat and n_paired > 0:
+                best_base_name = candidate_ref
+        else:
+            best_base_mae = float("inf")
+            for bname in reference_candidates:
+                if bname not in pred_mat or n_paired == 0:
+                    continue
+                b_mae = float(np.mean(np.abs(pred_mat[bname][paired_mask] - y_true)))
+                if b_mae < best_base_mae:
+                    best_base_mae = b_mae
+                    best_base_name = bname
 
         ref_abs_err = (
             np.abs(pred_mat[best_base_name][paired_mask] - y_true)
@@ -876,7 +950,9 @@ def run_phase14_evaluation(
             ridge_pred = ridge_baseline(fit_df, fit_labels, val_df)
             ridge_oof.loc[val_mask, list(ALL_TARGETS)] = ridge_pred[list(ALL_TARGETS)].to_numpy()
 
-            lgbm_pred, fold_models, fold_iters = fit_and_predict_lgbm_v1(fit_df, val_df, training_cfg, stage1_cols)
+            lgbm_pred, fold_models, fold_iters = fit_and_predict_lgbm_v1(
+                fit_df, val_df, training_cfg, stage1_cols, embargo_days=embargo_days
+            )
             lgbm_oof.loc[val_mask, list(ALL_TARGETS)] = lgbm_pred[list(ALL_TARGETS)].to_numpy()
 
             # Compute budgeted minutes for this fold and test Stage 2 conditioned on budgeted minutes
@@ -914,7 +990,7 @@ def run_phase14_evaluation(
 
     ho_ridge = ridge_baseline(ho_fit_df, ho_fit_labels, holdout_part)
     ho_lgbm, frozen_models, frozen_iters = fit_and_predict_lgbm_v1(
-        ho_fit_df, holdout_part, training_cfg, stage1_cols
+        ho_fit_df, holdout_part, training_cfg, stage1_cols, embargo_days=eval_cfg.embargo_days
     )
     t_train_sec = time.perf_counter() - t_train_start
 
@@ -965,11 +1041,15 @@ def run_phase14_evaluation(
         PRIMARY_TARGETS,
         with_bootstrap=False,
     )
+    dev_fixed_baselines = {
+        stat: dev_main_metrics[stat]["best_simple_baseline"] for stat in ALL_TARGETS
+    }
     ho_main_metrics = evaluate_paired_cohort(
         holdout_part.loc[ho_main_mask],
         ho_labels.loc[ho_main_mask],
         _slice_forecasts(ho_all_forecasts, ho_main_mask),
         ALL_TARGETS,
+        fixed_reference_by_stat=dev_fixed_baselines,
         bootstrap_replicas=eval_cfg.bootstrap_replicas,
         bootstrap_seed=eval_cfg.bootstrap_seed,
     )
@@ -1180,6 +1260,11 @@ def run_phase14_evaluation(
         "development_sensitivity_embargo_plus_1": dev_sensitivity_metrics,
         "holdout_main": ho_main_metrics,
         "holdout_cold_start": ho_cold_metrics,
+        "ablations_universe_provenance": {
+            "raw_inputs": "strictly_pregame_nba_pregame_v1_no_ex_post_info",
+            "budget_universe": "ex_post_played_cohort_min_gt_0",
+            "caveat": "Budget improvement is an upper bound conditioned on ex-post played roster; not pregame roster.",
+        },
         "ablations_development_main": dev_ablation_metrics,
         "ablations_holdout_main": ho_ablation_metrics,
         "ablations_by_role_development": role_ablation_metrics,
