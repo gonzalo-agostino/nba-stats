@@ -1,18 +1,20 @@
 # Handoff — Estado Actual del Proyecto
 
-> **Última actualización:** 2026-12-03 (UTC-3)
-> **Rama activa de trabajo:** `feat/paper-trading-temporal-integrity` (basada en `feat/prediction-history` @ `384a5eb` + merge documental de `docs/restore-master-roadmap` @ `c216990`)
+> **Última actualización:** 2026-12-04 (UTC-3)
+> **Rama activa de trabajo:** `feat/phase-1-ml-diagnostic`, desde `main` @ `098561b`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
 ## Estado vigente — cierre de Fase 0
 
-**Producción (2026-12-04 ART).** PR #8 integrado en `main` @ `0dfaac1`. Cloud Run `nba-stats-api-p0-rw-b57dd7e` y Vercel quedaron públicos. El OCI publicado coincide por digest con el candidato `b57dd7e`. La verificación posterior confirmó snapshot durable `e10c0756`, 001–007, paridad del historial original y ausencia de pendientes en el corte. Pasaron los checks de API, CORS y service worker en navegador. Pendientes las pruebas físicas en dispositivos y el seguimiento de la CI post-merge, que detectó un fallo de fixture dependiente de la hora. Scheduler GitHub pausado, sin ejecuciones. Fase 1 sigue planificada. [Resultado de la ventana](DEPLOYMENT.md#resultado-de-la-ventana-del-2026-12-04-art).
+**Fase 0 cerrada por aceptación del propietario (2026-12-04 ART).** PR #8 integrado en `0dfaac1` y PR #9, limitado a tests y documentación, integrado en `098561b`. [CI posterior a #9](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47257970298) pasó sus cuatro jobs y 290 tests. Cloud Run sigue al 100 % en `nba-stats-api-p0-rw-b57dd7e`, con el OCI aprobado y sin reconstrucción ni redespliegue de backend tras #9. Vercel registró un despliegue automático exitoso en el merge #9. El snapshot durable comprobado es `e10c0756` con 001–007 y paridad del historial. El propietario hará las pruebas físicas desde Vercel. [Resultado de la ventana](DEPLOYMENT.md#resultado-de-la-ventana-del-2026-12-04-art).
 
 El propietario aprobó el flujo habitual **desarrollo → tests → commit → push → integración → despliegue → pruebas en producción**. Las pruebas físicas PWA se hacen en el dominio productivo de Vercel después del despliegue. El laboratorio, los certificados locales y el firewall quedan fuera de este flujo. El propietario acepta detectar durante la validación posterior diferencias de instalación, actualización, sesión y reconexión. Aplicar validación proporcional en cambios de bajo riesgo y controles reforzados en seguridad, persistencia y base de datos.
 
 La evidencia previa al corte está en `release/phase-0-final` y [PR #8](https://github.com/gonzalo-agostino/nba-stats/pull/8). El candidato técnico fue `b57dd7e` y pasaron el backup HF, el ensayo 003–007 con paridad sobre datos reales y la validación local completa del OCI Linux/amd64 antes de la autorización de producción.
 
-Mantener 2 vCPU / 2 GiB, `minScale=0`, `maxScale=1` y el presupuesto de sync actual. [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md) conserva su carácter temporal y `DEPLOY-02` sigue abierto como deuda operativa sin condicionar el lanzamiento a rollback activo. Seguir [el plan de despliegue y pruebas en producción](DEPLOYMENT.md#ventana-controlada-de-fase-0--plan-para-autorización). Fase 1 continúa planificada.
+Mantener 2 vCPU / 2 GiB, `minScale=0`, `maxScale=1` y presupuesto de sync de 120 s. [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md) conserva su carácter temporal y `DEPLOY-02` sigue abierto como deuda operativa aceptada. El workflow `keepalive-and-sync.yml` permanece pausado (`disabled_manually`), con cero ejecuciones y causa original sin determinar. Verificar su comportamiento en seco o en un entorno aislado antes de solicitar autorización para reactivarlo. Mantener deshabilitado `AUTO_SYNC_ENABLED` y evitar llamadas pagas.
+
+**Fase 1 iniciada con diagnóstico.** ML-01/05, ML-02 y ML-03 presentan rutas de fuga confirmadas. ML-04 tiene diferencias semánticas verificadas entre entrenamiento e inferencia. La primera implementación propuesta es 1.2, seguida del contrato de features 1.3 y de la validación causal 1.4, incorporando antes de la comparación final los cambios de What-If/WOWY de 1.1. Los resultados de picks son descriptivos. No hay entrenamiento ni promoción. [Diagnóstico y plan](reports/2026-12-04-phase-1-ml-diagnostic.md).
 
 ## 1. Estado de ramas y commits (histórico)
 

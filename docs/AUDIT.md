@@ -1,5 +1,11 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Corte de Fase 0 e inicio del diagnóstico ML (2026-12-04 ART)
+
+Fase 0 cerrada por el propietario. PR #8 desplegado con el OCI aprobado y snapshot 001–007 verificado; PR #9 corrigió un fixture temporal y pasó CI tras integrarse en `main` @ `098561b`. El backend quedó en `nba-stats-api-p0-rw-b57dd7e`, sin nuevo build por #9. `DEPLOY-02` permanece como deuda aceptada bajo ADR-0002. El scheduler GitHub está pausado con cero ejecuciones y causa previa indeterminada. Verificar su comportamiento sin llamadas pagas y obtener autorización antes de cualquier reactivación. Las pruebas físicas quedan a cargo del propietario desde Vercel.
+
+El [diagnóstico inicial de Fase 1](reports/2026-12-04-phase-1-ml-diagnostic.md) confirma las rutas de fuga ML-01 y ML-05 en el código vigente, observa dependencia del boxscore objetivo en ML-02 y reproduce dependencia del warehouse posterior en ML-03. ML-04 presenta diferencias medibles de semántica de features y tratamiento de minutos. La magnitud de su impacto en métricas causales sigue pendiente. Se reportan errores descriptivos de picks y baselines por fecha con sus limitaciones; todavía faltan pronósticos y cuotas verificables unidos a resultados para medir causalmente el modelo desplegado.
+
 > **Regla:** Solo se incluyen hallazgos confirmados por inspección directa del código, tests, migraciones o CI del repositorio.
 
 ## 1. Hallazgos resueltos y verificados

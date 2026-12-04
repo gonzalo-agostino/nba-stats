@@ -1,6 +1,6 @@
 # Roadmap maestro — NBA Stats
 
-**Corte documental: 2026-12-03.** Plan de 25 implementaciones principales (7 + 7 + 5 + 6), recuperado del informe general de desarrollo del 02-12-2026 y actualizado con las decisiones e informes posteriores de las etapas A y B. El roadmap es el plan maestro, no un changelog. Las funcionalidades futuras se conservan aunque todavía no exista código para ellas. Consultar `HANDOFF.md` para el último SHA y `AUDIT.md` para hallazgos y riesgos.
+**Corte documental: 2026-12-04.** Plan de 25 implementaciones principales (7 + 7 + 5 + 6), recuperado del informe general de desarrollo del 02-12-2026 y actualizado con los resultados de Fase 0 y el diagnóstico inicial de Fase 1. Consultar `HANDOFF.md` para el último SHA y `AUDIT.md` para hallazgos y riesgos.
 
 ## 1. Visión, alcance y estados
 
@@ -8,7 +8,7 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 
 **Estados:** planificada; en implementación; implementada; validada localmente; CI aprobada; integrada en rama; integrada en `main`; desplegada; cerrada operativamente. Un estado posterior requiere evidencia propia. Los resultados reportados por agentes no equivalen a una repetición independiente ni a mediciones de producción. Los criterios de aceptación de este documento desarrollan los objetivos acordados; no autorizan ampliar alcance, merge, deploy ni consumo pago.
 
-**Progreso de referencia:** 4/25 cerradas según los informes históricos (16%); 0.5 integrada pendiente de cierre operativo; 0.6 y 0.7 parciales; 18 pendientes. Fase 0: 4/7 cerradas (57,1%). Plan de cierre A–F: A y B aprobadas para continuar (2/6), C siguiente. Estos porcentajes cuentan tareas principales con igual peso, no esfuerzo ni porcentaje de la aplicación construida. No contar hotfixes o subdivisiones como fases adicionales. Las fases 1–3 permanecen planificadas; algunos componentes ya existen en la aplicación, pero sus mejoras y validaciones no están cerradas.
+**Estado al 2026-12-04 ART.** Fase 0 cerrada por aceptación del propietario tras el despliegue de PR #8 y la CI verde de `main` posterior a PR #9. El propietario realizará la comprobación física desde Vercel. `DEPLOY-02` queda como deuda operativa aceptada y el scheduler pausado como incidencia pendiente. Fase 1 iniciada en diagnóstico, sin cambios al modelo productivo. Las 25 implementaciones principales y su trazabilidad se conservan. [Diagnóstico y orden propuesto](reports/2026-12-04-phase-1-ml-diagnostic.md).
 
 ## 2. Índice y trazabilidad
 
@@ -18,13 +18,13 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 0.2 | Integridad del Paper Trading | Cerrada según informe; integrada | P0 |
 | 0.3 | Confiabilidad del Copiloto IA | Cerrada según informe; integrada | P1 |
 | 0.4 | Persistencia DuckDB + Hugging Face | Cerrada según informe; integrada | P0 |
-| 0.5 | Caché, rendimiento y consumo de APIs | Integrada en main; backend pendiente | P1 |
-| 0.6 | Snapshots históricos Point-in-Time | 0.6a, 0.6b, 0.6c (incl. cierre `DATA-04`) y 0.6d (Etapa D) implementadas y validadas en `feat/paper-trading-temporal-integrity`; pendientes de revisión, Etapa E y despliegue | P0 |
-| 0.7 | Testing, CI y Quality Gates | Parcial; CI operativa | P2 |
-| 1.1 | Corrección de What-If y WOWY | Planificada | P1 |
-| 1.2 | Eliminación de Data Leakage | Planificada; defectos confirmados | P0 |
-| 1.3 | Feature Builder unificado | Planificada | P1 |
-| 1.4 | Validación temporal y baselines | Planificada | P1 |
+| 0.5 | Caché, rendimiento y consumo de APIs | Integrada y desplegada en Fase 0 | P1 |
+| 0.6 | Snapshots históricos Point-in-Time | 0.6a–0.6d integradas y desplegadas; esquema 001–007 durable y preservado, cohorte causal aún insuficiente | P0 |
+| 0.7 | Testing, CI y Quality Gates | CI de `main` verde tras PR #9; evidencia automatizada y despliegue aceptados | P2 |
+| 1.1 | Corrección de What-If y WOWY | Diagnóstico de cutoff, rotación y minutos; pendiente implementación | P1 |
+| 1.2 | Eliminación de Data Leakage | Diagnóstico confirmado; siguiente implementación propuesta | P0 |
+| 1.3 | Feature Builder unificado | Diferencias entrenamiento/inferencia confirmadas; pendiente contrato y paridad | P1 |
+| 1.4 | Validación temporal y baselines | Baselines descriptivos calculados; pendiente evaluación causal del modelo | P1 |
 | 1.5 | Versionado y reentrenamiento | Planificada | P1 |
 | 1.6 | Distribuciones predictivas | Planificada | P1 |
 | 1.7 | Calibración de probabilidades | Planificada | P1 |
@@ -40,7 +40,7 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 3.5 | Automatización de despliegues | Planificada | P3 |
 | 3.6 | Evaluación de PostgreSQL | Planificada; no implica migrar | P3 |
 
-Referencias remotas comprobadas al preparar esta restauración (actualizar si avanzaron):
+Referencias remotas históricas de la restauración (el estado vigente está en `HANDOFF.md`):
 
 | Rama / PR | SHA | Evidencia |
 |---|---|---|
@@ -569,7 +569,7 @@ No migrar únicamente por alcanzar un tamaño determinado de base de datos.
 
 P0: eliminar leakage, preservar integridad histórica, capturar Point-in-Time, verificar primeras escrituras reales. P1: finalizar 0.5, What-If/WOWY, feature builder, validación temporal/baselines, distribuciones y calibración. P2: Backtesting Lab, salud del modelo, correlaciones, Monte Carlo, CLV, Copiloto LangGraph, CI. P3: Player Profile, frontend/PWA, Live Game Center, automatización avanzada, evaluar PostgreSQL. Prioridad puede cambiar por dependencias o defectos críticos, no por moda.
 
-Orden principal: cerrar Fase 0 (A→F); 1.1/1.2 (orden interno por dependencia, priorizar fuga confirmada); 1.3; 1.4/1.5; 1.6/1.7; Fase 2; Fase 3. Backtesting de mercado y CLV dependen de cobertura contemporánea suficiente; Monte Carlo de distribuciones y dependencias validadas; calibración no puede compensar datos contaminados; producto avanzado depende de fundamentos estadísticos. Se pueden investigar en solo lectura hallazgos posteriores, pero no comenzar su implementación sin aprobación.
+Orden vigente: Fase 0 cerrada; **1.2 → 1.3 y diseño de 1.4 → 1.1 → ejecución de 1.4 → 1.5 → 1.6 → 1.7**. Diseñar la medición antes de los cambios y realizar la comparación emparejada con 1.1/1.2/1.3 corregidos. Backtesting de mercado y CLV dependen de cobertura contemporánea suficiente; Monte Carlo de distribuciones y dependencias validadas; calibración no puede compensar datos contaminados. Fases 2 y 3 permanecen planificadas. [Dependencias y criterios](reports/2026-12-04-phase-1-ml-diagnostic.md#orden-propuesto-para-las-11–17).
 
 ## 9. Contexto histórico que no debe perderse
 
