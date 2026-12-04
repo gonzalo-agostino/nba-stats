@@ -69,6 +69,13 @@ jobs:
             src/nba_stats/api/injuries.py \
             src/nba_stats/api/slate.py \
             src/nba_stats/data/migrations.py \
+            src/nba_stats/data/historical_context.py \
+            src/nba_stats/features \
+            src/nba_stats/ml/train.py \
+            src/nba_stats/simulator/what_if.py \
+            src/nba_stats/simulator/schemas.py \
+            tests/test_leakage.py \
+            tests/test_ml_pipeline.py \
             src/nba_stats/data/schema.py \
             src/nba_stats/data/cdn_sync.py \
             src/nba_stats/data/preservation.py \

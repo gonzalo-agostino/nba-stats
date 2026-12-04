@@ -132,6 +132,8 @@ class SimulationResult(BaseModel):
     is_home: bool
     is_back_to_back: bool
     rest_days: int
+    history_basis: str = "live"
+    injury_evidence: str = "scenario"
     out_players_resolved: list[str] = Field(default_factory=list)
     out_players_unresolved: list[str] = Field(default_factory=list)
     opp_out_players_resolved: list[str] = Field(default_factory=list)

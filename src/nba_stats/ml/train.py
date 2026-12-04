@@ -56,25 +56,34 @@ def _build_lgbm(params: dict[str, Any]) -> tuple[lgb.LGBMRegressor, int]:
     return lgb.LGBMRegressor(**clean), early_stopping
 
 
-def _fit_lgbm(
-    X_train: pd.DataFrame,
-    y_train: pd.Series,
-    X_val: pd.DataFrame | None,
-    y_val: pd.Series | None,
+def _fit_before_block(
+    history: pd.DataFrame,
+    features: list[str],
+    target: pd.Series,
     params: dict[str, Any],
-) -> lgb.LGBMRegressor:
-    model, early_stopping = _build_lgbm(params)
-    if X_val is not None and y_val is not None and len(X_val) > 0:
-        model.fit(
-            X_train,
-            y_train,
-            eval_X=X_val,
-            eval_y=y_val,
-            callbacks=[lgb.early_stopping(early_stopping, verbose=False)],
+) -> tuple[lgb.LGBMRegressor, int]:
+    """Select iterations on a trailing slice of history, then refit on all history."""
+    known = target.notna()
+    history, target = history.loc[known], target.loc[known]
+    dates = sorted(history["game_date"].unique())
+    if not dates:
+        raise ValueError("No available training labels before the prediction block.")
+    iterations = int(params["n_estimators"])
+    if len(dates) > 1:
+        first_validation_date = dates[max(1, int(len(dates) * 0.8))]
+        fit = history["game_date"] < first_validation_date
+        tuner, patience = _build_lgbm(params)
+        tuner.fit(
+            history.loc[fit, features],
+            target.loc[fit],
+            eval_X=history.loc[~fit, features],
+            eval_y=target.loc[~fit],
+            callbacks=[lgb.early_stopping(patience, verbose=False)],
         )
-    else:
-        model.fit(X_train, y_train)
-    return model
+        iterations = int(tuner.best_iteration_ or iterations)
+    model, _ = _build_lgbm({**params, "n_estimators": iterations})
+    model.fit(history[features], target)
+    return model, iterations
 
 
 def _generate_causal_oof_minutes(
@@ -86,19 +95,17 @@ def _generate_causal_oof_minutes(
     """Generate strictly causal out-of-fold pred_min within a training slice."""
     oof_min = pd.Series(np.nan, index=df_subset.index, dtype="float64")
     sub_reset = df_subset.reset_index(drop=True)
-    inner_splits = expanding_date_splits(
-        sub_reset["game_date"],
-        n_splits=n_inner_splits,
-        min_train_fraction=0.30,
-    )
-    for tr_idx, va_idx in inner_splits:
-        model = _fit_lgbm(
-            sub_reset.iloc[tr_idx][feature_cols],
-            sub_reset.iloc[tr_idx]["target_min"],
-            sub_reset.iloc[va_idx][feature_cols],
-            sub_reset.iloc[va_idx]["target_min"],
-            params,
-        )
+    n_dates = sub_reset["game_date"].nunique()
+    if n_dates < 2:
+        return oof_min
+    first = max(1, int(n_dates * 0.30))
+    dates = sorted(sub_reset["game_date"].unique())
+    for block in np.array_split(dates[first:], min(n_inner_splits, n_dates - first)):
+        history = sub_reset[sub_reset["game_date"] < block[0]]
+        va_idx = np.flatnonzero(sub_reset["game_date"].isin(block))
+        if not history["target_min"].notna().any():
+            continue
+        model, _ = _fit_before_block(history, feature_cols, history["target_min"], params)
         preds = np.clip(model.predict(sub_reset.iloc[va_idx][feature_cols]), 0.0, 48.0)
         oof_min.iloc[va_idx] = preds
     return oof_min
@@ -109,7 +116,7 @@ def train_and_backtest(
     settings: Settings | None = None,
     config: TrainingConfig | None = None,
 ) -> TrainingResult:
-    """Run temporal expanding-window backtest and train production two-stage LightGBM models."""
+    """Run expanding-window evaluation and save the fit evaluated on the final holdout."""
     settings = settings or Settings()
     settings.ensure_dirs()
     cfg = config or load_training_config(settings)
@@ -121,103 +128,75 @@ def train_and_backtest(
                 f"Feature dataset not found at {feat_path}. Run `nba-stats build-features` first."
             )
         features_df = pd.read_parquet(feat_path)
+        if "history_basis" not in features_df or not features_df["history_basis"].eq(
+            "nba_date_approximation_v1"
+        ).all():
+            raise ValueError("Rebuild features with the current temporal policy before training.")
 
     stage1_cols = [c for c in BASE_FEATURE_COLUMNS if c in features_df.columns]
     stage2_cols = [*stage1_cols, "pred_min"]
 
-    # Filter out cold-start rows with fewer than min_prior_games and non-null base targets
-    target_mask = features_df["games_played_prior"] >= cfg.validation.min_prior_games
-    for t in [cfg.stage1_target, *cfg.stage2_targets]:
-        target_mask &= features_df[f"target_{t}"].notna()
-
     eligible = (
-        features_df[target_mask]
+        features_df.loc[features_df["games_played_prior"] >= cfg.validation.min_prior_games]
+        .assign(game_date=lambda rows: pd.to_datetime(rows["game_date"]).dt.normalize())
         .sort_values(["game_date", "game_id", "player_id"])
         .reset_index(drop=True)
     )
-
+    if eligible["game_date"].isna().any():
+        raise ValueError("Every eligible row must have an NBA game date.")
     splits = expanding_date_splits(
         eligible["game_date"],
         n_splits=cfg.validation.n_splits,
         min_train_fraction=cfg.validation.min_train_fraction,
     )
-    logger.info("Running %d-fold temporal backtest on %d rows...", len(splits), len(eligible))
-
+    if len(splits) < 2:
+        raise ValueError("Training requires development folds and a distinct final holdout.")
     oof_frames: list[pd.DataFrame] = []
-    best_iterations: dict[str, list[int]] = {
-        "min": [],
-        **{t: [] for t in cfg.stage2_targets},
-    }
+    models: dict[str, lgb.LGBMRegressor] = {}
+    iterations: dict[str, int] = {}
 
     for fold_idx, (train_idx, val_idx) in enumerate(splits, start=1):
         train_df = eligible.iloc[train_idx].copy()
         val_df = eligible.iloc[val_idx].copy()
-
-        # Stage 1: predict MIN on val_df
-        min_model = _fit_lgbm(
-            train_df[stage1_cols],
-            train_df["target_min"],
-            val_df[stage1_cols],
-            val_df["target_min"],
-            cfg.lightgbm,
+        models["min"], iterations["min"] = _fit_before_block(
+            train_df, stage1_cols, train_df["target_min"], cfg.lightgbm,
         )
-        best_iterations["min"].append(int(min_model.best_iteration_ or cfg.lightgbm["n_estimators"]))
-        val_df["pred_min"] = np.clip(min_model.predict(val_df[stage1_cols]), 0.0, 48.0)
-
-        # Causal OOF pred_min on train_df for Stage 2 (prevents leakage & train/serve skew)
-        train_df["pred_min"] = _generate_causal_oof_minutes(
-            train_df,
-            feature_cols=stage1_cols,
-            params=cfg.lightgbm,
-            n_inner_splits=3,
-        )
+        val_df["pred_min"] = np.clip(models["min"].predict(val_df[stage1_cols]), 0.0, 48.0)
+        train_df["pred_min"] = _generate_causal_oof_minutes(train_df, stage1_cols, cfg.lightgbm)
         stage2_train = train_df[train_df["pred_min"].notna()]
 
-        # Stage 2: predict all base stats conditioned on pred_min
         for target in cfg.stage2_targets:
-            t_params = _params_for_target(cfg, target)
-            anchor_col = RESIDUAL_ANCHORS.get(target)
-            if anchor_col and anchor_col in stage2_train.columns:
-                y_tr = stage2_train[f"target_{target}"] - stage2_train[anchor_col].fillna(0.0)
-                y_va = val_df[f"target_{target}"] - val_df[anchor_col].fillna(0.0)
-                model = _fit_lgbm(
-                    stage2_train[stage2_cols],
-                    y_tr,
-                    val_df[stage2_cols],
-                    y_va,
-                    t_params,
-                )
-                raw_pred = val_df[anchor_col].fillna(0.0).to_numpy() + model.predict(val_df[stage2_cols])
-            else:
-                model = _fit_lgbm(
-                    stage2_train[stage2_cols],
-                    stage2_train[f"target_{target}"],
-                    val_df[stage2_cols],
-                    val_df[f"target_{target}"],
-                    t_params,
-                )
-                raw_pred = model.predict(val_df[stage2_cols])
-            best_iterations[target].append(
-                int(model.best_iteration_ or t_params["n_estimators"])
+            anchor = RESIDUAL_ANCHORS.get(target)
+            y_train = stage2_train[f"target_{target}"]
+            anchor_prediction = 0.0
+            if anchor in stage2_train.columns:
+                y_train = y_train - stage2_train[anchor].fillna(0.0)
+                anchor_prediction = val_df[anchor].fillna(0.0).to_numpy()
+            models[target], iterations[target] = _fit_before_block(
+                stage2_train, stage2_cols, y_train, _params_for_target(cfg, target),
             )
+            raw_pred = anchor_prediction + models[target].predict(val_df[stage2_cols])
             val_df[f"pred_{target}"] = np.clip(raw_pred, 0.0, None)
 
-        # Derived composites (PRA = PTS + REB + AST)
         for comp_name, parts in cfg.derived_targets.items():
             val_df[f"pred_{comp_name}"] = sum(val_df[f"pred_{p}"] for p in parts)
-
+        for target, count in iterations.items():
+            val_df[f"iterations_{target}"] = count
         val_df["fold"] = fold_idx
+        val_df["is_holdout"] = fold_idx == len(splits)
         oof_frames.append(val_df)
-        logger.info("Completed fold %d/%d (val_rows=%d).", fold_idx, len(splits), len(val_df))
 
     oof_df = pd.concat(oof_frames, ignore_index=True)
     eval_targets = [cfg.stage1_target, *cfg.stage2_targets, *cfg.derived_targets.keys()]
-    metrics = evaluate_backtest(oof_df, targets=eval_targets)
+    metrics = evaluate_backtest(oof_df.loc[~oof_df["is_holdout"]], targets=eval_targets)
+    holdout_metrics = evaluate_backtest(oof_frames[-1], targets=eval_targets)
 
     # Save OOF predictions
     oof_path = settings.artifacts_dir / "backtest_oof.parquet"
     keep_cols = [
         "fold",
+        "is_holdout",
+        *[f"iterations_{t}" for t in models],
         "game_id",
         "player_id",
         "player_name",
@@ -232,50 +211,16 @@ def train_and_backtest(
     ]
     oof_df[keep_cols].to_parquet(oof_path, index=False)
 
-    # Fit final production models on all eligible data
-    logger.info("Fitting final production models on %d rows...", len(eligible))
-    final_min_params = dict(cfg.lightgbm)
-    final_min_params["n_estimators"] = max(50, int(np.median(best_iterations["min"])))
-    final_min_model = _fit_lgbm(
-        eligible[stage1_cols],
-        eligible["target_min"],
-        None,
-        None,
-        final_min_params,
-    )
-    joblib.dump(final_min_model, settings.models_dir / "min_model.joblib")
-
-    # Causal OOF pred_min across all eligible rows for final Stage 2 models
-    full_oof_min = _generate_causal_oof_minutes(
-        eligible,
-        feature_cols=stage1_cols,
-        params=cfg.lightgbm,
-        n_inner_splits=4,
-    )
-    eligible_s2 = eligible.copy()
-    eligible_s2["pred_min"] = full_oof_min
-    eligible_s2 = eligible_s2[eligible_s2["pred_min"].notna()]
-
-    for target in cfg.stage2_targets:
-        t_params = _params_for_target(cfg, target)
-        t_params["n_estimators"] = max(50, int(np.median(best_iterations[target])))
-        anchor_col = RESIDUAL_ANCHORS.get(target)
-        if anchor_col and anchor_col in eligible_s2.columns:
-            y_full = eligible_s2[f"target_{target}"] - eligible_s2[anchor_col].fillna(0.0)
-        else:
-            y_full = eligible_s2[f"target_{target}"]
-        t_model = _fit_lgbm(
-            eligible_s2[stage2_cols],
-            y_full,
-            None,
-            None,
-            t_params,
-        )
-        joblib.dump(t_model, settings.models_dir / f"{target}_model.joblib")
+    # The saved fit is the one evaluated on the holdout. Its labels never enter a fit.
+    for target, model in models.items():
+        joblib.dump(model, settings.models_dir / f"{target}_model.joblib")
 
     metadata = {
         "trained_at_utc": datetime.now(UTC).isoformat(),
-        "train_rows": len(eligible),
+        "train_rows": len(splits[-1][0]),
+        "holdout_start": oof_frames[-1]["game_date"].min().date().isoformat(),
+        "holdout_metrics": holdout_metrics,
+        "selected_iterations": iterations,
         "oof_rows": len(oof_df),
         "stage1_features": stage1_cols,
         "stage2_features": stage2_cols,
@@ -293,7 +238,7 @@ def train_and_backtest(
     return TrainingResult(
         metrics=metrics,
         oof_rows=len(oof_df),
-        train_rows=len(eligible),
+        train_rows=len(splits[-1][0]),
         models_dir=settings.models_dir,
         oof_path=oof_path,
     )

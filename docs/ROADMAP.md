@@ -22,7 +22,7 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 0.6 | Snapshots históricos Point-in-Time | 0.6a–0.6d integradas y desplegadas; esquema 001–007 durable y preservado, cohorte causal aún insuficiente | P0 |
 | 0.7 | Testing, CI y Quality Gates | CI de `main` verde tras PR #9; evidencia automatizada y despliegue aceptados | P2 |
 | 1.1 | Corrección de What-If y WOWY | Diagnóstico de cutoff, rotación y minutos; pendiente implementación | P1 |
-| 1.2 | Eliminación de Data Leakage | Diagnóstico confirmado; siguiente implementación propuesta | P0 |
+| 1.2 | Eliminación de Data Leakage | Implementada en rama. Aproximación por fecha para boxscores legados. | P0 |
 | 1.3 | Feature Builder unificado | Diferencias entrenamiento/inferencia confirmadas; pendiente contrato y paridad | P1 |
 | 1.4 | Validación temporal y baselines | Baselines descriptivos calculados; pendiente evaluación causal del modelo | P1 |
 | 1.5 | Versionado y reentrenamiento | Planificada | P1 |
@@ -168,6 +168,8 @@ Actualmente existe un motor predictivo con LightGBM, pero todavía debemos verif
 **Criterio de aceptación propuesto:** Comparar simulate() y simulate_team() bajo idéntico contexto; validar presupuesto reglamentario de minutos, redistribución, conservación y escenarios; controlar overtime por separado si aplica. Agregar datos futuros no debe alterar un escenario pasado. No usar DNP posterior como lesión conocida. Auditar ML-02/03 y efecto duplicado; alinear SHAP o documentar limitación.
 
 ### 1.2 — Eliminación de Data Leakage
+
+**Estado al 2026-12-04.** Implementación en `feat/ml-causal-training` sobre `main` @ `2eb8ebb`. Se separaron selección de iteraciones, bloques OOF y holdout. [Informe, pruebas y contrato preliminar](reports/2026-12-04-phase-1.2-causal-training.md). Orden aprobado: 1.2 → 1.3 y diseño de 1.4 → 1.1 → ejecución de 1.4 → 1.5 → 1.6 → 1.7.
 
 **Prioridad: crítica.**
 

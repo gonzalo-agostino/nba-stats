@@ -143,7 +143,7 @@ def _add_shifted_ewma_features(
     con: duckdb.DuckDBPyConnection,
     span: int = 10,
 ) -> pd.DataFrame:
-    """Compute strictly shifted (shift(1)) EWMA features per player."""
+    """Compute player EWMA through the last completed NBA date."""
     raw = con.execute(
         """
         SELECT game_id, player_id, game_date, min, pts, reb, ast, fga, usg_pct
@@ -161,22 +161,26 @@ def _add_shifted_ewma_features(
     ewma_cols: dict[str, pd.Series] = {}
     grouped = raw.groupby("player_id", sort=False)
     ewma_cols["min_ewma_3"] = grouped["min"].transform(
-        lambda s: s.shift(1).ewm(span=3, adjust=False, min_periods=1).mean()
+        lambda s: s.ewm(span=3, adjust=False, min_periods=1).mean()
     )
     for col in ["min", "pts", "reb", "ast", "fga", "usg_pct"]:
         ewma_cols[f"{col}_ewma_{span}"] = grouped[col].transform(
-            lambda s: s.shift(1).ewm(span=span, adjust=False, min_periods=1).mean()
+            lambda s: s.ewm(span=span, adjust=False, min_periods=1).mean()
         )
 
-    ewma_df = pd.concat([raw[["game_id", "player_id"]], pd.DataFrame(ewma_cols)], axis=1)
-    return df.merge(ewma_df, on=["game_id", "player_id"], how="left")
+    # Final state of the preceding NBA date is shared by all games on the next date.
+    states = pd.concat([raw[["player_id", "game_date"]], pd.DataFrame(ewma_cols)], axis=1)
+    states = states.drop_duplicates(["player_id", "game_date"], keep="last")
+    states[list(ewma_cols)] = states.groupby("player_id", sort=False)[list(ewma_cols)].shift(1)
+    return df.merge(states, on=["player_id", "game_date"], how="left", validate="many_to_one")
+
 
 
 def build_feature_dataframe(
     con: duckdb.DuckDBPyConnection,
     config: FeaturesConfig | None = None,
 ) -> pd.DataFrame:
-    """Build the complete leak-free feature matrix directly from a DuckDB connection."""
+    """Build the training matrix using prior NBA dates and archived injury availability."""
     cfg = config or FeaturesConfig()
     logger.info("Computing base SQL features (fatigue, rolling, matchup, DvP)...")
     base_df = compute_base_sql_features(con)
@@ -190,6 +194,7 @@ def build_feature_dataframe(
     wowy_df = compute_wowy_features(con, config=cfg)
     df = df.merge(wowy_df, on=["game_id", "player_id"], how="left")
 
+    df["history_basis"] = "nba_date_approximation_v1"
     df["pos_group_code"] = df["pos_group"].map(POS_GROUP_MAP).fillna(-1).astype("int64")
     df["game_date"] = pd.to_datetime(df["game_date"])
     df = df.sort_values(["game_date", "game_id", "player_id"]).reset_index(drop=True)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -12,7 +13,7 @@ import pandas as pd
 from nba_stats.config import Settings, TrainingConfig, ValidationConfig
 from nba_stats.features.pipeline import BASE_FEATURE_COLUMNS
 from nba_stats.ml.explain import explain_prediction
-from nba_stats.ml.train import train_and_backtest
+from nba_stats.ml.train import _generate_causal_oof_minutes, train_and_backtest
 
 
 def _synthetic_features_df(n_dates: int = 30, players_per_date: int = 12) -> pd.DataFrame:
@@ -117,3 +118,52 @@ def test_two_stage_training_and_shap(tmp_path: Path) -> None:
     drivers = explain_prediction(min_model, df.iloc[[0]][BASE_FEATURE_COLUMNS], top_k=3)
     assert len(drivers) == 3
     assert all("feature" in d and "shap_value" in d for d in drivers)
+
+
+def test_external_and_holdout_labels_do_not_change_fold_fit(tmp_path: Path) -> None:
+    cfg = TrainingConfig(
+        validation=ValidationConfig(n_splits=3, min_train_fraction=0.5),
+        stage2_targets=["pts"], derived_targets={},
+        lightgbm={
+            "n_estimators": 12, "early_stopping_rounds": 3, "min_child_samples": 5,
+            "random_state": 17, "n_jobs": 1, "verbosity": -1,
+        },
+    )
+    df = _synthetic_features_df(players_per_date=4)
+
+    def run(frame, prefix):
+        root = tmp_path / prefix
+        settings = Settings(nba_stats_data_dir=root / "data", project_root=root)
+        result = train_and_backtest(frame, settings, cfg)
+        metadata = json.loads((result.models_dir / "metadata.json").read_text())
+        return pd.read_parquet(result.oof_path), metadata, result.models_dir
+
+    original, meta, original_dir = run(df, "original")
+    changed = df.copy()
+    labels = ["target_min", "target_pts"]
+    changed.loc[changed.game_date >= meta["holdout_start"], labels] += 200
+    holdout_mutated, other_meta, changed_dir = run(changed, "mutated")
+    cols = ["pred_min", "pred_pts", "iterations_min", "iterations_pts"]
+    pd.testing.assert_frame_equal(original[cols], holdout_mutated[cols])
+    assert meta["selected_iterations"] == other_meta["selected_iterations"]
+    assert meta["holdout_metrics"]["all"]["pts"] != other_meta["holdout_metrics"]["all"]["pts"]
+    for target in ("min", "pts"):
+        a = joblib.load(original_dir / f"{target}_model.joblib")
+        b = joblib.load(changed_dir / f"{target}_model.joblib")
+        assert a.booster_.dump_model() == b.booster_.dump_model()
+
+    first_fold = original.loc[original.fold == 1]
+    first_mutation = df.copy()
+    first_mutation.loc[first_mutation.game_date.isin(first_fold.game_date), labels] += 100
+    mutated_fold, _, _ = run(first_mutation, "development")
+    pd.testing.assert_frame_equal(first_fold[cols], mutated_fold.loc[mutated_fold.fold == 1, cols])
+
+    columns = ["min_avg_10", "is_back_to_back"]
+    oof = _generate_causal_oof_minutes(df, columns, cfg.lightgbm)
+    first_oof_day = df.loc[oof.notna(), "game_date"].min()
+    mutated = df.copy()
+    affected = mutated.game_date == first_oof_day
+    mutated.loc[affected, "target_min"] += 300
+    altered_oof = _generate_causal_oof_minutes(mutated, columns, cfg.lightgbm)
+    assert affected.any()
+    pd.testing.assert_series_equal(oof.loc[affected], altered_oof.loc[affected])

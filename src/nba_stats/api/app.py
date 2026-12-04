@@ -41,6 +41,7 @@ from nba_stats.api.paper_trading import (
     utc_now,
 )
 from nba_stats.api.parlay import ParlayService, build_parlay_recommendations
+from nba_stats.data.historical_context import HistoryBoundary
 from nba_stats.data.schema import init_schema
 from nba_stats.data.temporal_integrity import append_paper_trading_exclusions
 from nba_stats.api.schemas import (
@@ -1311,9 +1312,18 @@ def create_app(
         side: str = Query(default="OVER"),
         without_player_id: int | None = Query(default=None),
         limit: int = Query(default=20, ge=5, le=30),
+        game_date: date | None = None,
+        prediction_cutoff: datetime | None = None,
     ) -> dict[str, Any]:
         """Recalculate real historical Hit Rates and bar chart for custom line or WOWY teammate filter."""
         svc: OddsService = state["odds_service"]
+        try:
+            boundary = (
+                HistoryBoundary.build((game_date or nba_today()).isoformat(), prediction_cutoff)
+                if game_date is not None or prediction_cutoff is not None else None
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         return svc.get_player_chart_data(
             player_id=player_id,
             stat=stat,
@@ -1321,6 +1331,7 @@ def create_app(
             side=side,
             without_player_id=without_player_id,
             limit=limit,
+            **({"boundary": boundary} if boundary is not None else {}),
         )
 
     @app.get("/api/v1/slate/today", response_model=TodaySlateResponse)

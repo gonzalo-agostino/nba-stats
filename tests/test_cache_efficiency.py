@@ -809,6 +809,7 @@ def test_simulator_cache_isolates_team_vs_individual_injuries_date_and_model(tmp
 
     # Confirm ScenarioRequest cache hit returns a copy without touching DB
     req = ScenarioRequest(player_name="Nikola Jokic", opponent_team="LAL", is_home=True, is_back_to_back=False, rest_days=1)
+    sim._sim_cache_set((*k_indiv, sim._current_db_sig()), indiv_res)
     cached_hit = sim.simulate(req, game_date="2026-03-15")
     assert cached_hit.player_name == "Nikola Jokic"
 

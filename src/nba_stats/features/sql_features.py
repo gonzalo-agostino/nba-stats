@@ -22,9 +22,10 @@ WITH team_schedule AS (
         t.off_rating,
         t.def_rating,
         t.net_rating,
-        LAG(t.game_date, 1) OVER (
+        MAX(t.game_date) OVER (
             PARTITION BY t.team_id, t.season
-            ORDER BY t.game_date, t.game_id
+            ORDER BY t.game_date
+            GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
         ) AS prev_team_game_date,
         COUNT(*) OVER (
             PARTITION BY t.team_id
@@ -38,23 +39,23 @@ WITH team_schedule AS (
         ) AS games_in_last_14_days,
         AVG(t.pace) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS team_pace_10,
         AVG(t.off_rating) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS team_off_rating_10,
         AVG(t.def_rating) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS team_def_rating_10,
         AVG(COALESCE(t.net_rating, t.off_rating - t.def_rating)) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS team_net_rating_10
     FROM team_game_logs t
 ),
@@ -65,43 +66,43 @@ team_allowed AS (
         t.game_date,
         AVG(opp.pts) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS opp_pts_allowed_10,
         AVG(opp.reb) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS opp_reb_allowed_10,
         AVG(opp.ast) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS opp_ast_allowed_10,
         AVG(opp.fta) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS opp_fta_allowed_10,
         AVG(opp.efg_pct) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS opp_efg_allowed_10,
         AVG(opp.fg3a) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS opp_fg3a_allowed_10,
         AVG(opp.tov) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS opp_tov_forced_10,
         AVG(opp.oreb) OVER (
             PARTITION BY t.team_id
-            ORDER BY t.game_date, t.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY t.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ) AS opp_oreb_allowed_10
     FROM team_game_logs t
     JOIN team_game_logs opp
@@ -143,67 +144,23 @@ team_context AS (
       ON ts.game_id = ta.game_id
      AND ts.team_id = ta.team_id
 ),
-road_streaks AS (
-    SELECT
-        game_id,
-        team_id,
-        is_home,
-        SUM(CASE WHEN is_home THEN 1 ELSE 0 END) OVER (
-            PARTITION BY team_id, season
-            ORDER BY game_date, game_id
-            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-        ) AS home_grp,
-        game_date
+last_home_date AS (
+    SELECT game_id, team_id, season, is_home, game_date,
+           MAX(game_date) FILTER (WHERE is_home) OVER (
+               PARTITION BY team_id, season ORDER BY game_date
+               GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+           ) AS last_home
     FROM team_schedule
 ),
 road_trip_num AS (
-    SELECT
-        game_id,
-        team_id,
-        CASE
-            WHEN is_home THEN 0
-            ELSE ROW_NUMBER() OVER (
-                PARTITION BY team_id, home_grp
-                ORDER BY game_date, game_id
-            ) - CASE WHEN home_grp > 0 THEN 1 ELSE 0 END
-        END AS road_trip_game_num
-    FROM road_streaks
-),
-dvp_game AS (
-    SELECT
-        p.game_id,
-        p.opp_team_id,
-        p.game_date,
-        COALESCE(pl.pos_group, 'UNK') AS pos_group,
-        SUM(p.pts) AS pos_pts_allowed,
-        SUM(p.reb) AS pos_reb_allowed,
-        SUM(p.ast) AS pos_ast_allowed
-    FROM player_game_logs p
-    LEFT JOIN players pl ON p.player_id = pl.player_id
-    WHERE p.opp_team_id IS NOT NULL
-    GROUP BY p.game_id, p.opp_team_id, p.game_date, COALESCE(pl.pos_group, 'UNK')
-),
-dvp_rolling AS (
-    SELECT
-        game_id,
-        opp_team_id,
-        pos_group,
-        AVG(pos_pts_allowed) OVER (
-            PARTITION BY opp_team_id, pos_group
-            ORDER BY game_date, game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
-        ) AS opp_dvp_pts_10,
-        AVG(pos_reb_allowed) OVER (
-            PARTITION BY opp_team_id, pos_group
-            ORDER BY game_date, game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
-        ) AS opp_dvp_reb_10,
-        AVG(pos_ast_allowed) OVER (
-            PARTITION BY opp_team_id, pos_group
-            ORDER BY game_date, game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
-        ) AS opp_dvp_ast_10
-    FROM dvp_game
+    SELECT r.game_id, r.team_id,
+           CASE WHEN r.is_home THEN 0 ELSE 1 + (
+               SELECT COUNT(*) FROM team_game_logs h
+               WHERE h.team_id = r.team_id AND h.season = r.season
+                 AND h.game_date < r.game_date AND NOT h.is_home
+                 AND (r.last_home IS NULL OR h.game_date > r.last_home)
+           ) END AS road_trip_game_num
+    FROM last_home_date r
 ),
 player_base AS (
     SELECT
@@ -216,7 +173,7 @@ player_base AS (
         p.season,
         p.game_date,
         CAST(p.is_home AS INTEGER) AS is_home,
-        COALESCE(pl.pos_group, 'UNK') AS pos_group,
+        'UNK' AS pos_group,
         -- All 13 targets (10 base + 3 derived)
         p.min AS target_min,
         p.pts AS target_pts,
@@ -234,16 +191,18 @@ player_base AS (
         -- Prior games count & player rest
         COUNT(*) OVER (
             PARTITION BY p.player_id
-            ORDER BY p.game_date, p.game_id
-            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
+            ORDER BY p.game_date
+            GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
         ) AS games_played_prior,
-        LAG(p.game_date, 1) OVER (
+        MAX(p.game_date) OVER (
             PARTITION BY p.player_id
-            ORDER BY p.game_date, p.game_id
+            ORDER BY p.game_date
+            GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
         ) AS prev_player_game_date,
-        LAG(p.min, 1) OVER (
+        ARG_MAX(p.min, p.game_date ORDER BY p.game_id DESC) OVER (
             PARTITION BY p.player_id
-            ORDER BY p.game_date, p.game_id
+            ORDER BY p.game_date
+            GROUPS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
         ) AS min_last_game,
         -- Rolling 5
         AVG(p.min) OVER w5 AS min_avg_5,
@@ -300,22 +259,21 @@ player_base AS (
         AVG(p.usg_pct) OVER w20 AS usg_pct_avg_20,
         AVG(p.ts_pct) OVER w20 AS ts_pct_avg_20
     FROM player_game_logs p
-    LEFT JOIN players pl ON p.player_id = pl.player_id
     WINDOW
         w5 AS (
             PARTITION BY p.player_id
-            ORDER BY p.game_date, p.game_id
-            ROWS BETWEEN 5 PRECEDING AND 1 PRECEDING
+            ORDER BY p.game_date
+            GROUPS BETWEEN 5 PRECEDING AND 1 PRECEDING
         ),
         w10 AS (
             PARTITION BY p.player_id
-            ORDER BY p.game_date, p.game_id
-            ROWS BETWEEN 10 PRECEDING AND 1 PRECEDING
+            ORDER BY p.game_date
+            GROUPS BETWEEN 10 PRECEDING AND 1 PRECEDING
         ),
         w20 AS (
             PARTITION BY p.player_id
-            ORDER BY p.game_date, p.game_id
-            ROWS BETWEEN 20 PRECEDING AND 1 PRECEDING
+            ORDER BY p.game_date
+            GROUPS BETWEEN 20 PRECEDING AND 1 PRECEDING
         )
 )
 SELECT
@@ -436,9 +394,9 @@ SELECT
     opp_tc.opp_tov_forced_10,
     opp_tc.opp_oreb_allowed_10,
     -- Defense vs Position
-    dvp.opp_dvp_pts_10,
-    dvp.opp_dvp_reb_10,
-    dvp.opp_dvp_ast_10
+    CAST(NULL AS DOUBLE) AS opp_dvp_pts_10,
+    CAST(NULL AS DOUBLE) AS opp_dvp_reb_10,
+    CAST(NULL AS DOUBLE) AS opp_dvp_ast_10
 FROM player_base pb
 LEFT JOIN team_context tc
   ON pb.game_id = tc.game_id
@@ -449,10 +407,6 @@ LEFT JOIN team_context opp_tc
 LEFT JOIN road_trip_num rt
   ON pb.game_id = rt.game_id
  AND pb.team_id = rt.team_id
-LEFT JOIN dvp_rolling dvp
-  ON pb.game_id = dvp.game_id
- AND pb.opp_team_id = dvp.opp_team_id
- AND pb.pos_group = dvp.pos_group
 ORDER BY pb.game_date, pb.game_id, pb.player_id
 """
 
