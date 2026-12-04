@@ -4,6 +4,12 @@
 > **Rama activa de trabajo:** `feat/ml-probability-calibration`, desde `main` @ `3d86973`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
+## Incidente de producción — Capturar sombra
+
+**Comprobado el 2026-12-04 a las 16:25 ART.** El bundle público de Vercel `/assets/index-D6MkU6fa.js` apunta a `https://nba-stats-api-198552486473.us-central1.run.app`. En ese destino, `curl.exe -i` a `GET /api/v1/health` devolvió HTTP 200 con `status=degraded` y `storage_ready=false`. El preflight `OPTIONS /api/v1/models/shadow/capture` desde el origen de Vercel con `authorization,content-type` devolvió 200 y el origen permitido. El `POST` sin credenciales devolvió 401 con el mismo origen permitido y no ejecutó una captura.
+
+En el código de `main` en `1b26999`, ambos estados que degradan la salud (`RECOVERY_REQUIRED` y `CONFLICT`) bloquean la escritura al inicio de la captura (503 o 409, respectivamente). El endpoint público no distingue el estado exacto. Queda consultar `GET /api/v1/storage/status` con una sesión autorizada y correlacionar los logs del POST original en Cloud Run para explicar el mensaje del navegador «Failed to fetch». La corrección de errores de ejecución de captura `c5f5f89` está integrada en `main`; su presencia en la revisión activa de Cloud Run no se verificó.
+
 ## Continuidad vigente — Cierre técnico de Fase 1 (1.1–1.7) y preparación para PC personal
 
 - **Estado diferenciado al 2026-12-04:**
