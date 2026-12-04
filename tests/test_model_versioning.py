@@ -280,3 +280,186 @@ def test_shadow_mode_persists_in_pit_history_grades_strata_and_serves_readonly_a
     assert client.get("/api/v1/models/shadow/compare").status_code == 401
     assert client.get("/api/v1/models/shadow/grade").status_code == 401
     assert client.post("/api/v1/models/shadow/capture").status_code == 401
+
+
+def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_official_picks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end offline regression test for POST /api/v1/models/shadow/capture (exercises _get_shadow_simulator)."""
+    import shutil
+
+    from nba_stats.data.schema import init_schema
+    from nba_stats.data.storage import PersistenceState, SyncResult
+    from nba_stats.ml.registry import ModelRegistry, ModelRegistryEntry
+
+    data_dir = tmp_path / "data"
+    artifacts_dir = tmp_path / "artifacts"
+    settings = Settings(
+        project_root=tmp_path,
+        nba_stats_data_dir=data_dir,
+        nba_stats_artifacts_dir=artifacts_dir,
+        app_env="test",
+        cron_api_token="test-cron-token-1234567890",
+        hf_dataset_repo="offline-test/nba-stats-data",
+        hf_token="",
+        storage_write_enabled=True,
+        storage_require_remote_durability=False,
+    )
+    settings.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    settings.models_dir.mkdir(parents=True, exist_ok=True)
+
+    with duckdb.connect(str(settings.duckdb_path)) as con:
+        init_schema(con)
+        _seed_synthetic_warehouse(con, n_games=20)
+        con.execute("UPDATE player_game_logs SET stl=1, blk=1, tov=1, pf=2, fga=10, ftm=2")
+        create_injury_history(con)
+        create_prediction_history(con)
+        con.execute(
+            """
+            INSERT INTO tracked_picks (
+                pick_id, game_date, game_id, player_id, player_name,
+                team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                line, side, odds_decimal, projected_value, edge, status, created_at
+            ) VALUES (
+                'official-pick-1', '2025-12-05', 'G0018', 101, 'Star Center',
+                'AAA', 'BBB', 'pts', 'testbook',
+                19.5, 'OVER', 1.91, 21.0, 1.5, 'PENDING', CURRENT_TIMESTAMP
+            )
+            """
+        )
+        df = training_frame(con, FeaturesConfig())
+
+    train_and_backtest(
+        df,
+        settings,
+        TrainingConfig(
+            stage2_targets=["pts", "reb", "ast", "stl", "blk", "tov", "pf", "fga", "ftm"],
+            derived_targets={"pra": ["pts", "reb", "ast"], "pr": ["pts", "reb"], "pa": ["pts", "ast"]},
+            validation=ValidationConfig(n_splits=3, min_train_fraction=0.5, min_prior_games=2),
+            lightgbm={"n_estimators": 6, "min_child_samples": 2, "n_jobs": 1, "verbosity": -1},
+        ),
+    )
+
+    # Place candidate bundle in a separate offline "remote" folder; leave artifacts/candidates/<id> empty
+    # so _get_shadow_simulator MUST execute the hf_hub_download -> Path(...) -> SHA-256 verification path.
+    remote_src = tmp_path / "offline_hf_remote"
+    remote_src.mkdir()
+    artifact_hashes: dict[str, str] = {}
+    for p in sorted(settings.models_dir.iterdir()):
+        if p.is_file():
+            dst = remote_src / p.name
+            shutil.copy2(p, dst)
+            artifact_hashes[p.name] = hashlib.sha256(dst.read_bytes()).hexdigest()
+
+    cand_id = "lgbm-v1-offline-shadow-test"
+    registry = ModelRegistry(
+        schema_version="1.0",
+        active_model_id="legacy-prod-test",
+        shadow_model_ids=[cand_id],
+        models={
+            "legacy-prod-test": ModelRegistryEntry(
+                model_id="legacy-prod-test",
+                status="active",
+                data_snapshot_commit="offline-snap",
+                data_snapshot_sha256="0" * 64,
+                feature_contract="nba-pregame-v1",
+                artifact_location="local://models",
+                artifact_sha256=artifact_hashes,
+            ),
+            cand_id: ModelRegistryEntry(
+                model_id=cand_id,
+                status="shadow",
+                data_snapshot_commit="offline-snap",
+                data_snapshot_sha256="0" * 64,
+                feature_contract="nba-pregame-v1",
+                artifact_location=f"hf://datasets/offline-test/nba-stats-data/artifacts/candidates/{cand_id}/",
+                artifact_remote_commit="offline-rev-0001",
+                artifact_sha256=artifact_hashes,
+            ),
+        },
+    )
+
+    # Stub ONLY external network/HF boundaries; do NOT mock _get_shadow_simulator or _run_shadow_capture_for_date
+    import huggingface_hub
+
+    import nba_stats.ml.registry as reg_mod
+    from nba_stats.api.injuries import InjuryService
+    from nba_stats.api.slate import SlateService
+    from nba_stats.data.storage import StorageManager
+
+    download_calls: list[str] = []
+
+    def _offline_hf_download(repo_id: str, filename: str, **kwargs: object) -> str:
+        download_calls.append(filename)
+        fname = Path(filename).name
+        return str(remote_src / fname)
+
+    tipoff_future = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", _offline_hf_download)
+    monkeypatch.setattr(reg_mod, "load_registry", lambda *_a, **_kw: registry)
+    monkeypatch.setattr(
+        SlateService,
+        "get_today_slate",
+        lambda _self, game_date=None, force_refresh=False: {
+            "games": [
+                {
+                    "game_id": "G0018",
+                    "home_team_id": 1,
+                    "home_abbr": "AAA",
+                    "away_team_id": 2,
+                    "away_abbr": "BBB",
+                    "game_status": "7:30 PM EST",
+                    "status_name": "STATUS_SCHEDULED",
+                    "commence_time_utc": tipoff_future,
+                    "game_state": "pre",
+                    "schedule_source": "espn_scoreboard",
+                }
+            ]
+        },
+    )
+    monkeypatch.setattr(
+        InjuryService,
+        "get_injuries",
+        lambda _self, force_refresh=False: {
+            "out_by_team": {},
+            "questionable_by_team": {},
+            "capture_id": None,
+        },
+    )
+    monkeypatch.setattr(
+        StorageManager,
+        "sync_to_remote",
+        lambda _self, **_kw: SyncResult(
+            durable=True,
+            status="SYNCED",
+            state=PersistenceState.CLEAN,
+            operation_id="op-offline-test",
+            local_generation=1,
+            synced_generation=1,
+        ),
+    )
+
+    app = create_app(settings=settings, enable_scheduler=False)
+
+    client = TestClient(app)
+    resp = client.post(
+        "/api/v1/models/shadow/capture?game_date=2025-12-05",
+        headers={"X-Cron-Token": "test-cron-token-1234567890"},
+    )
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["captured_runs"] >= 1
+    assert len(download_calls) == len(artifact_hashes)
+    assert (settings.artifacts_dir / "candidates" / cand_id / "min_model.joblib").is_file()
+
+    # Verify shadow predictions persisted AND official tracked_picks untouched
+    with duckdb.connect(str(settings.duckdb_path), read_only=True) as con:
+        shadow_runs = con.execute(
+            "SELECT COUNT(*) FROM prediction_runs WHERE source = 'shadow_candidate'"
+        ).fetchone()[0]
+        assert shadow_runs >= 1
+        picks = con.execute(
+            "SELECT pick_id, status, projected_value, edge FROM tracked_picks"
+        ).fetchall()
+        assert picks == [("official-pick-1", "PENDING", 21.0, 1.5)]

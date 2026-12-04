@@ -9,6 +9,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import duckdb
@@ -2543,9 +2544,13 @@ def create_app(
 
         cand_sim, cand_entry = _get_shadow_simulator(target_id)
         slate_svc: SlateService = state["slate_service"]
-        slate = slate_svc.get_slate(game_date_str[:10])
+        slate = slate_svc.get_today_slate(game_date=game_date_str[:10])
         games = list(slate.get("games") or [])
-        inj_ctx = injury_context if injury_context is not None else state["injury_service"].get_today_injuries(force_refresh=False)
+        inj_ctx = (
+            injury_context
+            if injury_context is not None
+            else state["injury_service"].get_injuries(force_refresh=False)
+        )
 
         with duckdb.connect(str(cfg.duckdb_path)) as con:
             return capture_slate_shadow_predictions(

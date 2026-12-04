@@ -922,9 +922,21 @@ def capture_slate_shadow_predictions(
 
     for game in games:
         gid = str(game.get("game_id") or "")
-        status = str(game.get("status") or game.get("game_status") or "UNKNOWN").upper()
-        tipoff_dt = _to_utc(game.get("tipoff_utc") or game.get("commence_time"))
-        if not gid or status not in {"SCHEDULED", "PREGAME", "PRE"}:
+        raw_state = str(game.get("game_state") or "").strip().lower()
+        status_name = str(game.get("status_name") or "").strip().upper()
+        status = str(game.get("status") or game.get("game_status") or "UNKNOWN").strip().upper()
+        tipoff_dt = _to_utc(
+            game.get("tipoff_utc")
+            or game.get("commence_time_utc")
+            or game.get("commence_time")
+            or game.get("game_time_utc")
+        )
+        is_pregame_status = (
+            raw_state == "pre"
+            or status_name == "STATUS_SCHEDULED"
+            or status in {"SCHEDULED", "PREGAME", "PRE"}
+        )
+        if not gid or not is_pregame_status:
             skipped_games.append({"game_id": gid, "reason": f"status_{status.lower()}"})
             continue
         if tipoff_dt is None or now_utc >= tipoff_dt:
