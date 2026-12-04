@@ -171,6 +171,7 @@ def test_idempotency_exact_cutoff_and_future_exclusion(
     trained_template: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Replaying the same run_id is idempotent; cutoff is inclusive UTC; future runs excluded."""
+    monkeypatch.setattr("nba_stats.simulator.what_if.nba_today", lambda: date(2026, 1, 15))
     cfg = _clone_env(trained_template, tmp_path / "cutoff")
     sim = WhatIfSimulator(settings=cfg)
     sim.record_prediction_history = True
@@ -919,7 +920,7 @@ def test_replay_uses_scoped_roster_boxscores_and_intraday_cache(trained_template
         create_injury_history(con)
         con.execute("""
             INSERT INTO player_game_logs
-            SELECT * REPLACE ('FUTURE' AS game_id, DATE '2025-12-24' AS game_date,
+            SELECT * REPLACE ('FUTURE' AS game_id, DATE '2025-12-31' AS game_date,
                               2 AS team_id, 'LAL' AS team_abbreviation, 90 AS pts)
               FROM player_game_logs WHERE player_id = 102
               ORDER BY game_date DESC LIMIT 1
