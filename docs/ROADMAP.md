@@ -25,7 +25,7 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 1.2 | Eliminación de Data Leakage | Integrada en `main` vía PR #11 (`fa57a37`); aproximación por fecha para boxscores legados | P0 |
 | 1.3 | Feature Builder unificado | Integrada en `main` vía PR #12 (`20eefe7`) con contrato `nba-pregame-v1`, lector legado y paridad sintética | P1 |
 | 1.4 | Validación temporal y baselines | Integrada en `main` (`9231ea8`) tras revisión focalizada y CI verde (`d9affcb`) | P1 |
-| 1.5 | Versionado y reentrenamiento | Implementada en `feat/ml-model-versioning`; candidato `lgbm-v1-phase14-20261123` publicado inmutablemente en HF privado (`50fffc83`), modo sombra operativo y vista experimental Vercel listos; despliegue Cloud Run pendiente de consola `gcloud` | P1 |
+| 1.5 | Versionado y reentrenamiento | Candidato `lgbm-v1-phase14-20261123` publicado de forma inmutable en HF privado (`50fffc83`). Captura manual desplegada y guardada de forma durable en Cloud Run (`f12c46a3`). Las ejecuciones quedaron excluidas de la evaluación prospectiva por el estado recibido del slate. | P1 |
 | 1.6 | Distribuciones predictivas | Integrada en `main` (`3d86973`) tras revisión focalizada y CI verde (`c1f70aa`) | P1 |
 | 1.7 | Calibración de probabilidades | Implementada, revisada focalizadamente y preservada en HF privado (`lgbm-v1-prob-phase17-20261123` @ `7b781063`); pendiente de despliegue Cloud Run, validación prospectiva y activación oficial (sin declarar mejora de ROI) | P1 |
 | 2.1 | Backtesting Lab | Planificada | P2 |
@@ -248,6 +248,8 @@ MAE, RMSE, MedAE, Pinball Loss y otras métricas apropiadas para cada objetivo.
 ### 1.5 — Versionado y reentrenamiento
 
 **Estado al 2026-12-04.** Implementada en `feat/ml-model-versioning` sobre `main` @ `9231ea8`: registro versionado (`configs/model_registry.json`, `src/nba_stats/ml/registry.py`), empaquetado/verificación SHA-256 inmutable en seco (`scripts/package_candidate_model.py`), selección explícita por estadística (`lgbm_v1`, `median_l10` para `STL/BLK`, compuestos coherentes, `3PM` no evaluado), política `raw` por defecto, modo sombra sobre historial Point-in-Time existente (`src/nba_stats/ml/shadow.py`) y endpoints read-only autenticados (`/api/v1/models/registry`, `/api/v1/models/shadow/compare`). Modelo legado permanece activo; publicación privada en HF y despliegue pendientes de autorización. [Informe de Fase 1.5](reports/2026-12-04-phase-1.5-model-versioning.md).
+
+**Verificación en producción del 2026-12-04 ART.** `nba-stats-api-pr14-rw-49d7729` atendió la captura manual desde la API usada por Vercel. En `f12c46a3` se comprobaron cuatro ejecuciones experimentales en dos partidos, con el modelo legado activo y el historial oficial intacto. Los textos de hora del slate quedaron como motivos de exclusión prospectiva. [Evidencia del incidente y la recuperación](HANDOFF.md#incidente-de-producción--capturar-sombra).
 
 **Prioridad: alta.**
 
