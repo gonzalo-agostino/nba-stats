@@ -41,6 +41,13 @@ from nba_stats.data.prediction_history import (
 from nba_stats.data.schema import init_schema
 from nba_stats.data.storage import STORAGE_WRITE_LOCK, sanitize_error_message
 from nba_stats.features.pipeline import POS_GROUP_MAP
+from nba_stats.features.unified import (
+    FEATURE_CONTRACT,
+    PregameContext,
+    model_contract,
+    model_matrix,
+    pregame_frame,
+)
 from nba_stats.ml.explain import explain_prediction
 from nba_stats.simulator.schemas import (
     ALL_STAT_KEYS,
@@ -95,6 +102,8 @@ class WhatIfSimulator:
         with meta_path.open("r", encoding="utf-8") as fh:
             self.metadata: dict[str, Any] = json.load(fh)
 
+        self.feature_contract = model_contract(self.metadata, self.features_config)
+
         self.stage1_features: list[str] = list(self.metadata["stage1_features"])
         self.stage2_features: list[str] = list(self.metadata["stage2_features"])
         self.stage2_targets: list[str] = list(
@@ -107,6 +116,16 @@ class WhatIfSimulator:
             for t in self.stage2_targets
             if (self.models_dir / f"{t}_model.joblib").exists()
         }
+
+        if self.feature_contract == FEATURE_CONTRACT and (
+            list(self.min_model.feature_name_) != self.stage1_features
+            or any(
+                t not in self.stage2_models
+                or list(self.stage2_models[t].feature_name_) != self.stage2_features
+                for t in self.stage2_targets
+            )
+        ):
+            raise ValueError("LightGBM artifact columns do not match its declared feature contract.")
 
         # Model & data version fingerprints for safe simulation cache identity (Fase 0.5 & 0.6c)
         self.model_version: str = self._compute_model_version(meta_path)
@@ -123,6 +142,10 @@ class WhatIfSimulator:
             list(self.stage2_models.keys()),
             self.residual_anchors,
         )
+        if self.feature_contract == FEATURE_CONTRACT:
+            self.feature_version = hashlib.sha256(
+                f"{self.feature_version}:{self.feature_contract}:{self.metadata['features_config_sha256']}".encode()
+            ).hexdigest()[:16]
         self.record_prediction_history: bool = False
         self.history_storage_repo: str | None = None
         self.on_prediction_commit: Callable[[], None] | None = None
@@ -248,6 +271,7 @@ class WhatIfSimulator:
 
     def _extract_model_features(self, row: dict[str, float], pred_min: float) -> dict[str, float | None]:
         """Extract exact stage-1 and stage-2 feature values delivered to LightGBM without recomputing."""
+        pred_min = row.get("pred_min", pred_min)
         out: dict[str, float | None] = {}
         for col in self.stage1_features:
             val = row.get(col)
@@ -1165,6 +1189,9 @@ class WhatIfSimulator:
         x1 = pd.DataFrame([{c: row_dict.get(c, np.nan) for c in self.stage1_features}])
         pred_min = float(np.clip(self.min_model.predict(x1)[0], 0.0, 48.0))
 
+        if getattr(self, "feature_contract", None) == FEATURE_CONTRACT:
+            row_dict["pred_min"] = pred_min
+
         x2 = x1.copy()
         x2["pred_min"] = pred_min
         x2 = x2[self.stage2_features]
@@ -1200,6 +1227,43 @@ class WhatIfSimulator:
 
         return StatProjection(**preds), drivers
 
+    def predict_scheduled(self, context: PregameContext) -> tuple[list[StatProjection], pd.DataFrame]:
+        """Evaluate a scheduled cohort with the versioned contract, without recording predictions."""
+        if self.feature_contract != FEATURE_CONTRACT:
+            raise ValueError("Scheduled feature evaluation requires a versioned LightGBM artifact.")
+        with self._connect() as con:
+            frame = pregame_frame(con, context, self.features_config)
+        matrix = model_matrix(frame)
+        predictions, _ = self._predict_batch(matrix.to_dict("records"), with_pts_shap=False)
+        return predictions, matrix
+
+    def _contract_rows(
+        self,
+        game_id: str | None,
+        boundary: HistoryBoundary,
+        team_id: int,
+        opponent_id: int | None,
+        is_home: bool,
+        players: list[tuple[int, str]],
+        hypothetical_out: dict[int, list[int]] | None = None,
+    ) -> dict[int, dict[str, float]]:
+        day = boundary.game_date
+        first_year = day.year if day.month >= 7 else day.year - 1
+        season = f"{first_year}-{(first_year + 1) % 100:02d}"
+        context = PregameContext(
+            game_id=game_id or "__scheduled_matchup__",
+            boundary=boundary,
+            season=season,
+            team_id=team_id,
+            opponent_id=opponent_id,
+            is_home=is_home,
+            players=tuple(players),
+            hypothetical_out=hypothetical_out,
+        )
+        with self._connect() as con:
+            frame = pregame_frame(con, context, self.features_config)
+        return model_matrix(frame).to_dict("index")
+
     def simulate(
         self,
         request: ScenarioRequest,
@@ -1223,7 +1287,10 @@ class WhatIfSimulator:
         live_injuries = not historical and source in {"props_board", "props_snapshot"}
         replay = historical or (prediction_cutoff is not None and not live_injuries)
         replay_injuries = replay and (prediction_cutoff is not None or injury_context is not None)
-        if not replay:
+        unified = getattr(self, "feature_contract", None) == FEATURE_CONTRACT
+        if unified and not replay:
+            boundary = HistoryBoundary.build(eff_date, prediction_cutoff or datetime.now(UTC))
+        if not replay and not unified:
             # Existing artifacts keep the original live feature readers until a
             # versioned contract has an evaluated candidate.
             boundary = None
@@ -1241,7 +1308,7 @@ class WhatIfSimulator:
             self.model_version,
             self.data_version,
         )
-        if prediction_cutoff is not None or injury_context is not None or game_id is not None or run_id is not None:
+        if unified or prediction_cutoff is not None or injury_context is not None or game_id is not None or run_id is not None:
             sim_key += (boundary, game_id, _canonical_json(injury_context), source, run_id)
         if replay:
             sim_key += (self._current_db_sig(),)
@@ -1332,6 +1399,28 @@ class WhatIfSimulator:
             scenario_row["is_returning_from_absence"] = 1.0 if effective_rest >= 7 else 0.0
         if effective_b2b:
             scenario_row["games_in_last_7_days"] = 4.0
+
+        if unified:
+            players = [(player.player_id, player.full_name)]
+            base_row = self._contract_rows(
+                game_id, boundary, player.team_id, opp_team_id, request.is_home, players, {},
+            )[player.player_id]
+            hypothetical = None
+            if not replay_injuries and (request.out_players or request.opponent_out_players):
+                with warehouse_history(self._connect, boundary, hide_positions=True) as con:
+                    hypothetical = {
+                        player.team_id: [self.resolve_player(con, name, player.team_id).player_id for name in resolved_out],
+                    }
+                    if opp_team_id is not None:
+                        hypothetical[opp_team_id] = [
+                            self.resolve_player(con, name, opp_team_id).player_id for name in opp_resolved_out
+                        ]
+            scenario_row = self._contract_rows(
+                game_id, boundary, player.team_id, opp_team_id, request.is_home, players, hypothetical,
+            )[player.player_id]
+            if not replay_injuries and (request.rest_days is not None or request.is_back_to_back):
+                scenario_row["rest_days"] = float(min(3, effective_rest))
+                scenario_row["is_back_to_back"] = float(effective_b2b)
 
         base_proj, _ = self._predict_row(base_row, with_shap=False)
         scen_proj, shap_drivers = self._predict_row(scenario_row, with_shap=True)
@@ -1793,8 +1882,12 @@ class WhatIfSimulator:
             min_booster.predict(x1_np) if min_booster is not None else self.min_model.predict(x1_np)
         )
         pred_mins = np.clip(np.asarray(raw_mins, dtype=float), 0.0, 48.0)
-        if apply_team_minutes_budget:
+        if apply_team_minutes_budget and getattr(self, "feature_contract", None) != FEATURE_CONTRACT:
             pred_mins = self._apply_team_minutes_budget(pred_mins)
+
+        if getattr(self, "feature_contract", None) == FEATURE_CONTRACT:
+            for row, minutes in zip(rows, pred_mins, strict=True):
+                row["pred_min"] = float(minutes)
 
         s1_idx = {c: j for j, c in enumerate(self.stage1_features)}
         s2_idx = {c: j for j, c in enumerate(self.stage2_features)}
@@ -1991,7 +2084,10 @@ class WhatIfSimulator:
         live_injuries = not historical and source in {"props_board", "props_snapshot"}
         replay = historical or (prediction_cutoff is not None and not live_injuries)
         replay_injuries = replay and (prediction_cutoff is not None or injury_context is not None)
-        if not replay:
+        unified = getattr(self, "feature_contract", None) == FEATURE_CONTRACT
+        if unified and not replay:
+            boundary = HistoryBoundary.build(eff_date, prediction_cutoff or datetime.now(UTC))
+        if not replay and not unified:
             # Existing artifacts keep the original live feature readers until a
             # versioned contract has an evaluated candidate.
             boundary = None
@@ -2011,7 +2107,7 @@ class WhatIfSimulator:
             self.model_version,
             self.data_version,
         )
-        if prediction_cutoff is not None or injury_context is not None or game_id is not None or run_id is not None:
+        if unified or prediction_cutoff is not None or injury_context is not None or game_id is not None or run_id is not None:
             team_sim_key += (boundary, game_id, _canonical_json(injury_context), source, run_id)
         if replay:
             team_sim_key += (self._current_db_sig(),)
@@ -2237,6 +2333,23 @@ class WhatIfSimulator:
                 else {}
             )
 
+        if unified and roster_rows:
+            roster_names = [(pid, name) for pid, name, _, _ in roster_rows]
+            hypothetical = None
+            if not replay_injuries and not live_injuries and (out_id_set or opp_out_id_set):
+                hypothetical = {team_id: sorted(out_id_set)}
+                if opponent_team_id is not None:
+                    hypothetical[opponent_team_id] = sorted(opp_out_id_set)
+            shared_scenario = self._contract_rows(
+                game_id, boundary, team_id, opponent_team_id, is_home, roster_names, hypothetical,
+            )
+            scenario_rows = [shared_scenario[row[0]] for row in active_meta]
+            if include_base and cached_team_base is None:
+                shared_base = self._contract_rows(
+                    game_id, boundary, team_id, opponent_team_id, is_home, roster_names, {},
+                )
+                all_base_rows = [shared_base[pid] for pid in all_base_pids]
+
         # Vectorized batch inference (both Base and Scenario apply the same team minutes budget!)
         if include_base and cached_team_base is None:
             new_base_projs, _ = self._predict_batch(
@@ -2326,7 +2439,7 @@ class WhatIfSimulator:
                     "include_base": bool(include_base),
                     "out_player_ids": sorted(int(x) for x in out_id_set),
                     "opponent_out_player_ids": sorted(int(x) for x in opp_out_id_set),
-                    "apply_team_minutes_budget": True,
+                    "apply_team_minutes_budget": not unified,
                     "history_basis": team_result["history_basis"],
                 },
                 injury_context=injury_context,

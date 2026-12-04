@@ -76,6 +76,8 @@ jobs:
             src/nba_stats/simulator/schemas.py \
             tests/test_leakage.py \
             tests/test_ml_pipeline.py \
+            tests/test_unified_features.py \
+            scripts/freeze_phase14.py \
             src/nba_stats/data/schema.py \
             src/nba_stats/data/cdn_sync.py \
             src/nba_stats/data/preservation.py \

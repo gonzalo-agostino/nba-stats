@@ -1,13 +1,20 @@
 # Handoff — Estado Actual del Proyecto
 
 > **Última actualización:** 2026-12-04 (UTC-3)
-> **Rama activa de trabajo:** `feat/ml-causal-training`, desde `main` @ `2eb8ebb`
+> **Rama activa de trabajo:** `feat/ml-unified-features`, desde `main` @ `fa57a37`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
-## Continuidad vigente — Fase 1.2
+## Continuidad vigente — Fase 1.3
+
+- 1.2 integrada vía [PR #11](https://github.com/gonzalo-agostino/nba-stats/pull/11), merge `fa57a376e85f556cf490db8902f62c9b29986a3b`. [CI de la revisión focalizada](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47338557538) aprobada. Replays de solo lectura, lectores actuales legados preservados.
+- Vercel registró un [despliegue automático del frontend al integrar #11](https://vercel.com/elgunzas-projects/nba-stats/8cEvSqUsqzkaN5k6XWXLzJJp1QyM). El backend y los modelos productivos no se desplegaron desde esta sesión.
+- Implementación 1.3 en [`feat/ml-unified-features`](https://github.com/gonzalo-agostino/nba-stats/tree/feat/ml-unified-features). [Informe e inventario](reports/2026-12-04-phase-1.3-unified-features.md). [CI de la rama](https://github.com/gonzalo-agostino/nba-stats/actions?query=branch%3Afeat%2Fml-unified-features).
+- Próxima implementación: 1.1 (What-if, WOWY y presupuesto de minutos). Después corresponde ejecutar el diseño congelado de 1.4, seguido de 1.5, 1.6 y 1.7. Queda pendiente materializar el manifiesto real de 1.4 desde el snapshot fijado. DEPLOY-02 y scheduler siguen como seguimiento separado.
+
+## Registro de continuidad — Fase 1.2
 
 - [PR #10](https://github.com/gonzalo-agostino/nba-stats/pull/10) integrado en `2eb8ebb09fe145ececfd8ac89bb289fa4bf4a850` tras verificar el diff y [CI de `5949247`](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47259146920). PR #6/#7 cerrados administrativamente tras comprobar que sus SHAs ya eran ancestros de `main`.
-- El merge documental de #10 dispar? el [build autom?tico de Vercel](https://vercel.com/elgunzas-projects/nba-stats/CfMtANMZysnzYCw6B3TgD6mos5Ck). La implementaci?n 1.2 contin?a en la rama de desarrollo.
+- El merge documental de #10 disparó el [build automático de Vercel](https://vercel.com/elgunzas-projects/nba-stats/CfMtANMZysnzYCw6B3TgD6mos5Ck). La implementación 1.2 continúa en la rama de desarrollo.
 - Implementación 1.2 en `feat/ml-causal-training`, commit [`4d36526`](https://github.com/gonzalo-agostino/nba-stats/commit/4d365263241a6215fd857d94d4687f979140cb44) y [Draft PR #11](https://github.com/gonzalo-agostino/nba-stats/pull/11). [CI de implementación](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47334934997) aprobada (backend, pisos de cobertura, Ruff, frontend, auditoría de dependencias y Chromium). Suite local Windows/Python 3.12: 295 aprobados, más regresión de replay del último ajuste. TypeScript y build local aprobados. [Informe técnico y plan de 1.4](reports/2026-12-04-phase-1.2-causal-training.md).
 - Próximo trabajo tras revisión de 1.2: 1.3 y diseño de 1.4, luego 1.1, ejecución de 1.4, 1.5, 1.6 y 1.7. El bloqueo para una evaluación productiva causal es la cobertura histórica verificable. El scheduler y DEPLOY-02 siguen como deuda operativa independiente.
 

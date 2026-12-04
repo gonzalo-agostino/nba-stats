@@ -16,6 +16,7 @@ import pandas as pd
 
 from nba_stats.config import Settings, TrainingConfig, load_training_config
 from nba_stats.features.pipeline import BASE_FEATURE_COLUMNS
+from nba_stats.features.unified import FEATURE_CONTRACT, LEGACY_CONTRACT, model_matrix
 from nba_stats.ml.evaluate import evaluate_backtest, expanding_date_splits
 
 logger = logging.getLogger(__name__)
@@ -128,10 +129,18 @@ def train_and_backtest(
                 f"Feature dataset not found at {feat_path}. Run `nba-stats build-features` first."
             )
         features_df = pd.read_parquet(feat_path)
-        if "history_basis" not in features_df or not features_df["history_basis"].eq(
-            "nba_date_approximation_v1"
-        ).all():
-            raise ValueError("Rebuild features with the current temporal policy before training.")
+        if "feature_contract" not in features_df:
+            raise ValueError("Rebuild features with the versioned feature builder before training.")
+
+    version = LEGACY_CONTRACT
+    contract_config = None
+    if "feature_contract" in features_df:
+        versions = features_df["feature_contract"].drop_duplicates().tolist()
+        configs = features_df["features_config_sha256"].drop_duplicates().tolist()
+        if versions != [FEATURE_CONTRACT] or len(configs) != 1 or not isinstance(configs[0], str):
+            raise ValueError("The training frame must use one supported feature contract and configuration.")
+        version, contract_config = versions[0], configs[0]
+        features_df = features_df.assign(**model_matrix(features_df))
 
     stage1_cols = [c for c in BASE_FEATURE_COLUMNS if c in features_df.columns]
     stage2_cols = [*stage1_cols, "pred_min"]
@@ -222,6 +231,8 @@ def train_and_backtest(
         "holdout_metrics": holdout_metrics,
         "selected_iterations": iterations,
         "oof_rows": len(oof_df),
+        "feature_contract": version,
+        "features_config_sha256": contract_config,
         "stage1_features": stage1_cols,
         "stage2_features": stage2_cols,
         "stage1_target": cfg.stage1_target,

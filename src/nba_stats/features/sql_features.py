@@ -117,12 +117,12 @@ team_context AS (
         ts.game_date,
         ts.is_home,
         CASE
-            WHEN ts.prev_team_game_date IS NULL THEN 3
+            WHEN ts.prev_team_game_date IS NULL THEN NULL
             ELSE LEAST(3, GREATEST(0, DATEDIFF('day', ts.prev_team_game_date, ts.game_date) - 1))
         END AS rest_days,
         CASE
-            WHEN ts.prev_team_game_date IS NOT NULL
-             AND DATEDIFF('day', ts.prev_team_game_date, ts.game_date) = 1 THEN 1
+            WHEN ts.prev_team_game_date IS NULL THEN NULL
+            WHEN DATEDIFF('day', ts.prev_team_game_date, ts.game_date) = 1 THEN 1
             ELSE 0
         END AS is_back_to_back,
         ts.games_in_last_7_days,
@@ -302,15 +302,15 @@ SELECT
     pb.target_pa,
     pb.games_played_prior,
     -- Fatigue & schedule
-    COALESCE(tc.rest_days, 3) AS rest_days,
-    COALESCE(tc.is_back_to_back, 0) AS is_back_to_back,
+    tc.rest_days,
+    tc.is_back_to_back,
     CASE
-        WHEN pb.prev_player_game_date IS NULL THEN 5
+        WHEN pb.prev_player_game_date IS NULL THEN NULL
         ELSE LEAST(14, GREATEST(0, DATEDIFF('day', pb.prev_player_game_date, pb.game_date) - 1))
     END AS player_rest_days,
     CASE
-        WHEN pb.prev_player_game_date IS NOT NULL
-         AND DATEDIFF('day', pb.prev_player_game_date, pb.game_date) - 1 >= 7 THEN 1
+        WHEN pb.prev_player_game_date IS NULL THEN NULL
+        WHEN DATEDIFF('day', pb.prev_player_game_date, pb.game_date) - 1 >= 7 THEN 1
         ELSE 0
     END AS is_returning_from_absence,
     COALESCE(tc.games_in_last_7_days, 0) AS games_in_last_7_days,
