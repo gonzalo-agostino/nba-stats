@@ -1,5 +1,12 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Fase 1.2 (2026-12-04 ART)
+
+- **ML-01 / ML-05:** ajuste, validación interna, OOF de minutos y evaluación externa separados por fecha. El último bloque queda reservado para el holdout y no alimenta el fit guardado.
+- **ML-02:** OUT requiere captura disponible e identidad y equipo confirmados. Las features excluyen la participación real del partido objetivo.
+- **ML-03:** lectores históricos con cutoff, exclusión de toda la fecha objetivo, posición desconocida y cachés aisladas. Boxscores mutables sin disponibilidad por versión quedan como aproximación por fecha. Las correcciones tardías en capturas append-only respetan su disponibilidad.
+- **ML-04:** contrato preliminar y brechas inventariadas para 1.3. La magnitud del efecto predictivo queda para 1.4. [Matriz y limitaciones](reports/2026-12-04-phase-1.2-causal-training.md).
+
 ## Corte de Fase 0 e inicio del diagnóstico ML (2026-12-04 ART)
 
 Fase 0 cerrada por el propietario. PR #8 desplegado con el OCI aprobado y snapshot 001–007 verificado; PR #9 corrigió un fixture temporal y pasó CI tras integrarse en `main` @ `098561b`. El backend quedó en `nba-stats-api-p0-rw-b57dd7e`, sin nuevo build por #9. `DEPLOY-02` permanece como deuda aceptada bajo ADR-0002. El scheduler GitHub está pausado con cero ejecuciones y causa previa indeterminada. Verificar su comportamiento sin llamadas pagas y obtener autorización antes de cualquier reactivación. Las pruebas físicas quedan a cargo del propietario desde Vercel.

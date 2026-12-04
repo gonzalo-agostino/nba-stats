@@ -19,6 +19,42 @@ def compute_wowy_features(
     star_min = float(cfg.rotation.star_min_threshold)
     shrinkage_k = float(cfg.wowy.shrinkage_k)
 
+    tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
+    required = {"injury_captures", "injury_capture_availability", "injury_observations"}
+    confirmed = """
+        SELECT tg.game_id, tg.team_id, o.nba_player_id AS player_id
+        FROM team_games tg
+        JOIN day_capture dc USING (game_date)
+        JOIN injury_observations o USING (capture_id)
+        JOIN teams t ON t.team_id = tg.team_id AND t.abbreviation = o.team_abbreviation
+        WHERE dc.completeness IN ('complete', 'partial')
+          AND o.nba_player_id IS NOT NULL
+          AND (dc.provider_updated_at IS NULL OR dc.provider_updated_at <= dc.observed_at)
+          AND o.observed_at <= dc.observed_at
+          AND (o.provider_updated_at IS NULL OR o.provider_updated_at <= dc.observed_at)
+        GROUP BY tg.game_id, tg.team_id, o.nba_player_id
+        HAVING COUNT(*) = 1 AND bool_and(o.status = 'OUT')
+    """ if required <= tables else """
+        SELECT game_id, team_id, player_id FROM player_game_logs WHERE FALSE
+    """
+    capture_ctes = """
+    dates AS (
+        SELECT DISTINCT game_date, game_date::TIMESTAMP AT TIME ZONE 'America/New_York' AS cutoff
+        FROM team_games
+    ),
+    day_capture AS (
+        SELECT d.game_date, c.capture_id, c.observed_at, c.completeness, c.provider_updated_at
+        FROM dates d
+        JOIN injury_capture_availability a ON a.available_at <= d.cutoff
+        JOIN injury_captures c USING (capture_id)
+        WHERE c.provider = 'espn_injuries'
+          AND c.observed_at BETWEEN d.cutoff - INTERVAL 24 HOURS AND a.available_at
+        QUALIFY ROW_NUMBER() OVER (
+            PARTITION BY d.game_date ORDER BY a.available_at DESC, c.observed_at DESC, c.capture_id
+        ) = 1
+    ),
+    """ if required <= tables else ""
+
     query = f"""
     WITH player_rolling_15 AS (
         SELECT
@@ -27,7 +63,7 @@ def compute_wowy_features(
             p.season,
             p.game_id,
             p.game_date,
-            COALESCE(pl.pos_group, 'UNK') AS pos_group,
+            'UNK' AS pos_group,
             AVG(p.min) OVER (
                 PARTITION BY p.player_id
                 ORDER BY p.game_date, p.game_id
@@ -44,7 +80,6 @@ def compute_wowy_features(
                 ROWS BETWEEN 14 PRECEDING AND CURRENT ROW
             ) AS avg_stocks_15
         FROM player_game_logs p
-        LEFT JOIN players pl ON p.player_id = pl.player_id
     ),
     team_games AS (
         SELECT DISTINCT game_id, team_id, season, game_date
@@ -88,11 +123,8 @@ def compute_wowy_features(
           AND last_team_id = team_id
           AND avg_min_15 >= {min_rot}
     ),
-    played_in_game AS (
-        SELECT DISTINCT game_id, team_id, player_id
-        FROM player_game_logs
-        WHERE COALESCE(min, 0) > 0
-    ),
+    {capture_ctes}
+    confirmed_out AS ({confirmed}),
     missing_players AS (
         SELECT
             er.game_id,
@@ -109,11 +141,8 @@ def compute_wowy_features(
                 ELSE 0
             END AS is_star
         FROM expected_rotation er
-        LEFT JOIN played_in_game pg
-          ON er.game_id = pg.game_id
-         AND er.team_id = pg.team_id
-         AND er.player_id = pg.player_id
-        WHERE pg.player_id IS NULL
+        JOIN confirmed_out o
+          ON er.game_id = o.game_id AND er.team_id = o.team_id AND er.player_id = o.player_id
     ),
     team_missing_agg AS (
         SELECT
@@ -169,7 +198,8 @@ def compute_wowy_features(
         SELECT
             t.game_id,
             t.player_id,
-            CASE WHEN star_pg.player_id IS NULL THEN 1 ELSE 0 END AS star_was_out,
+            CASE WHEN star_pg.min > 0 THEN 0
+                 WHEN star_pg.min = 0 OR ho.player_id IS NOT NULL THEN 1 END AS star_was_out,
             hist.min AS h_min,
             COALESCE(hist.usg_pct, 0.18) AS h_usg,
             CASE WHEN hist.min > 0 THEN 36.0 * hist.pts / hist.min ELSE NULL END AS h_pts_p36,
@@ -180,10 +210,13 @@ def compute_wowy_features(
           ON hist.player_id = t.player_id
          AND hist.team_id = t.team_id
          AND hist.game_date < t.game_date
-        LEFT JOIN played_in_game star_pg
+        LEFT JOIN player_game_logs star_pg
           ON star_pg.game_id = hist.game_id
          AND star_pg.team_id = hist.team_id
          AND star_pg.player_id = t.primary_missing_star_id
+        LEFT JOIN confirmed_out ho
+          ON ho.game_id = hist.game_id AND ho.team_id = hist.team_id
+         AND ho.player_id = t.primary_missing_star_id
     ),
     wowy_agg AS (
         SELECT
@@ -207,64 +240,67 @@ def compute_wowy_features(
     SELECT
         p.game_id,
         p.player_id,
+        CASE WHEN tma.team_id IS NULL THEN 'unknown' ELSE 'confirmed_out' END
+            AS team_injury_evidence,
+        CASE WHEN oma.team_id IS NULL THEN 'unknown' ELSE 'confirmed_out' END
+            AS opponent_injury_evidence,
         -- Own team absences
-        COALESCE(tma.missing_team_minutes, 0.0) AS missing_team_minutes,
-        COALESCE(tma.missing_team_usage_pct, 0.0) AS missing_team_usage_pct,
-        COALESCE(tma.star_teammate_out, 0) AS star_teammate_out,
-        COALESCE(tma.num_rotation_players_out, 0) AS num_rotation_players_out,
-        CASE COALESCE(pl.pos_group, 'UNK')
-            WHEN 'G' THEN COALESCE(tma.missing_g_min, 0.0)
-            WHEN 'F' THEN COALESCE(tma.missing_f_min, 0.0)
-            WHEN 'C' THEN COALESCE(tma.missing_c_min, 0.0)
-            ELSE 0.0
+        tma.missing_team_minutes AS missing_team_minutes,
+        tma.missing_team_usage_pct AS missing_team_usage_pct,
+        tma.star_teammate_out AS star_teammate_out,
+        tma.num_rotation_players_out AS num_rotation_players_out,
+        CASE 'UNK'
+            WHEN 'G' THEN tma.missing_g_min
+            WHEN 'F' THEN tma.missing_f_min
+            WHEN 'C' THEN tma.missing_c_min
+            ELSE NULL
         END AS missing_same_pos_minutes,
-        CASE COALESCE(pl.pos_group, 'UNK')
-            WHEN 'G' THEN COALESCE(tma.missing_g_usg, 0.0)
-            WHEN 'F' THEN COALESCE(tma.missing_f_usg, 0.0)
-            WHEN 'C' THEN COALESCE(tma.missing_c_usg, 0.0)
-            ELSE 0.0
+        CASE 'UNK'
+            WHEN 'G' THEN tma.missing_g_usg
+            WHEN 'F' THEN tma.missing_f_usg
+            WHEN 'C' THEN tma.missing_c_usg
+            ELSE NULL
         END AS missing_same_pos_usage,
         -- Opponent absences (defense weakened / blowout risk)
-        COALESCE(oma.missing_team_minutes, 0.0) AS opp_missing_team_minutes,
-        COALESCE(oma.missing_team_usage_pct, 0.0) AS opp_missing_team_usage_pct,
-        COALESCE(oma.star_teammate_out, 0) AS opp_star_out,
-        COALESCE(oma.missing_c_min, 0.0) AS opp_missing_center_minutes,
-        COALESCE(oma.missing_def_stocks, 0.0) AS opp_missing_def_stocks,
-        CASE COALESCE(pl.pos_group, 'UNK')
-            WHEN 'G' THEN COALESCE(oma.missing_g_min, 0.0)
-            WHEN 'F' THEN COALESCE(oma.missing_f_min, 0.0)
-            WHEN 'C' THEN COALESCE(oma.missing_c_min, 0.0)
-            ELSE 0.0
+        oma.missing_team_minutes AS opp_missing_team_minutes,
+        oma.missing_team_usage_pct AS opp_missing_team_usage_pct,
+        oma.star_teammate_out AS opp_star_out,
+        oma.missing_c_min AS opp_missing_center_minutes,
+        oma.missing_def_stocks AS opp_missing_def_stocks,
+        CASE 'UNK'
+            WHEN 'G' THEN oma.missing_g_min
+            WHEN 'F' THEN oma.missing_f_min
+            WHEN 'C' THEN oma.missing_c_min
+            ELSE NULL
         END AS opp_missing_same_pos_minutes,
         -- Individual shrunken WOWY deltas
-        COALESCE(wa.n_out, 0) AS wowy_sample_games,
+        wa.n_out AS wowy_sample_games,
         CASE
             WHEN COALESCE(wa.n_out, 0) > 0 AND COALESCE(wa.n_in, 0) > 0
             THEN (wa.n_out / (wa.n_out + {shrinkage_k})) * (wa.min_out - wa.min_in)
-            ELSE 0.0
+            ELSE NULL
         END AS wowy_delta_min,
         CASE
             WHEN COALESCE(wa.n_out, 0) > 0 AND COALESCE(wa.n_in, 0) > 0
             THEN (wa.n_out / (wa.n_out + {shrinkage_k})) * (wa.usg_out - wa.usg_in)
-            ELSE 0.0
+            ELSE NULL
         END AS wowy_delta_usg,
         CASE
             WHEN COALESCE(wa.n_out, 0) > 0 AND COALESCE(wa.n_in, 0) > 0
             THEN (wa.n_out / (wa.n_out + {shrinkage_k})) * (wa.pts_p36_out - wa.pts_p36_in)
-            ELSE 0.0
+            ELSE NULL
         END AS wowy_delta_pts_p36,
         CASE
             WHEN COALESCE(wa.n_out, 0) > 0 AND COALESCE(wa.n_in, 0) > 0
             THEN (wa.n_out / (wa.n_out + {shrinkage_k})) * (wa.reb_p36_out - wa.reb_p36_in)
-            ELSE 0.0
+            ELSE NULL
         END AS wowy_delta_reb_p36,
         CASE
             WHEN COALESCE(wa.n_out, 0) > 0 AND COALESCE(wa.n_in, 0) > 0
             THEN (wa.n_out / (wa.n_out + {shrinkage_k})) * (wa.ast_p36_out - wa.ast_p36_in)
-            ELSE 0.0
+            ELSE NULL
         END AS wowy_delta_ast_p36
     FROM player_game_logs p
-    LEFT JOIN players pl ON p.player_id = pl.player_id
     LEFT JOIN team_missing_agg tma
       ON p.game_id = tma.game_id
      AND p.team_id = tma.team_id

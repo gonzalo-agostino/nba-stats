@@ -23,6 +23,11 @@ import pandas as pd
 
 from nba_stats.api.paper_trading import nba_today
 from nba_stats.config import FeaturesConfig, Settings, load_features_config
+from nba_stats.data.historical_context import (
+    HistoryBoundary,
+    confirmed_out_by_team,
+    warehouse_history,
+)
 from nba_stats.data.injury_history import normalize_name
 from nba_stats.data.prediction_history import (
     _canonical_json,
@@ -620,6 +625,7 @@ class WhatIfSimulator:
         self,
         con: duckdb.DuckDBPyConnection,
         player: ResolvedPlayer,
+        boundary: HistoryBoundary | None = None,
     ) -> dict[str, float]:
         logs = con.execute(
             """
@@ -648,7 +654,11 @@ class WhatIfSimulator:
         ).fetchall()
         team_latest_date = pd.to_datetime(team_latest_rows[0][0]) if team_latest_rows and team_latest_rows[0][0] is not None else None
         player_last_date = pd.to_datetime(logs.iloc[0]["game_date"])
-        if team_latest_date is not None and pd.notna(player_last_date):
+        if boundary is not None and (boundary.game_date < nba_today() or boundary.before_date < nba_today()):
+            real_player_rest_days = float(max(0, min(14, (
+                boundary.game_date - player_last_date.date()
+            ).days - 1)))
+        elif team_latest_date is not None and pd.notna(player_last_date):
             # Estimate rest days relative to the next scheduled game after the team's latest logged game
             gap_days = int((team_latest_date - player_last_date).days) + 1
             real_player_rest_days = float(min(14, max(0, gap_days)))
@@ -829,21 +839,23 @@ class WhatIfSimulator:
                 def_rank = int(rank_rows[0][0])
                 pace_rank = int(rank_rows[0][1])
 
-            dvp_row = con.execute(
-                """
-                SELECT AVG(pos_pts), AVG(pos_reb), AVG(pos_ast)
-                FROM (
-                    SELECT p.game_id, SUM(p.pts) AS pos_pts, SUM(p.reb) AS pos_reb, SUM(p.ast) AS pos_ast
-                    FROM player_game_logs p
-                    LEFT JOIN players pl ON p.player_id = pl.player_id
-                    WHERE p.opp_team_id = ? AND COALESCE(pl.pos_group, 'UNK') = ?
-                    GROUP BY p.game_id, p.game_date
-                    ORDER BY p.game_date DESC, p.game_id DESC
-                    LIMIT 10
-                )
-                """,
-                [opp_team_id, pos_group],
-            ).fetchall()[0]
+            dvp_row = (None, None, None)
+            if pos_group != "UNK":
+                dvp_row = con.execute(
+                    """
+                    SELECT AVG(pos_pts), AVG(pos_reb), AVG(pos_ast)
+                    FROM (
+                        SELECT p.game_id, SUM(p.pts) AS pos_pts, SUM(p.reb) AS pos_reb, SUM(p.ast) AS pos_ast
+                        FROM player_game_logs p
+                        LEFT JOIN players pl ON p.player_id = pl.player_id
+                        WHERE p.opp_team_id = ? AND COALESCE(pl.pos_group, 'UNK') = ?
+                        GROUP BY p.game_id, p.game_date
+                        ORDER BY p.game_date DESC, p.game_id DESC
+                        LIMIT 10
+                    )
+                    """,
+                    [opp_team_id, pos_group],
+                ).fetchall()[0]
         else:
             opp_row = con.execute(
                 """
@@ -933,6 +945,7 @@ class WhatIfSimulator:
         con: duckdb.DuckDBPyConnection,
         player: ResolvedPlayer,
         out_player_names: list[str],
+        confirmed_ids: set[int] | None = None,
     ) -> tuple[dict[str, float], list[str], list[str], WowyContext | None]:
         overrides: dict[str, float] = {
             "missing_team_minutes": 0.0,
@@ -954,7 +967,9 @@ class WhatIfSimulator:
         for raw_name in out_player_names:
             try:
                 rp = self.resolve_player(con, raw_name, team_id_hint=player.team_id)
-                if rp.player_id != player.player_id:
+                if confirmed_ids is not None and rp.player_id not in confirmed_ids:
+                    unresolved.append(raw_name)
+                elif rp.player_id != player.player_id:
                     resolved_out.append(rp)
             except EntityResolutionError:
                 unresolved.append(raw_name)
@@ -1083,6 +1098,7 @@ class WhatIfSimulator:
         player: ResolvedPlayer,
         opp_team_id: int | None,
         opp_out_names: list[str],
+        confirmed_ids: set[int] | None = None,
     ) -> tuple[dict[str, float], list[str], list[str]]:
         overrides: dict[str, float] = {
             "opp_missing_team_minutes": 0.0,
@@ -1104,6 +1120,10 @@ class WhatIfSimulator:
             try:
                 rp = self.resolve_player(con, raw_name, team_id_hint=opp_team_id)
             except EntityResolutionError:
+                unresolved.append(raw_name)
+                continue
+
+            if confirmed_ids is not None and rp.player_id not in confirmed_ids:
                 unresolved.append(raw_name)
                 continue
 
@@ -1193,6 +1213,21 @@ class WhatIfSimulator:
     ) -> SimulationResult:
         """Run Base (rested, healthy teams) vs What-If (B2B / team OUT / opponent OUT) simulation."""
         eff_date = (game_date or nba_today().isoformat())[:10]
+        boundary = (
+            HistoryBoundary.build(eff_date, prediction_cutoff)
+            if game_date is not None or prediction_cutoff is not None else None
+        )
+        historical = boundary is not None and (
+            boundary.game_date < nba_today() or boundary.before_date < nba_today()
+        )
+        live_injuries = not historical and source in {"props_board", "props_snapshot"}
+        replay = historical or (prediction_cutoff is not None and not live_injuries)
+        replay_injuries = replay and (prediction_cutoff is not None or injury_context is not None)
+        if not replay:
+            # Existing artifacts keep the original live feature readers until a
+            # versioned contract has an evaluated candidate.
+            boundary = None
+
         sim_key = (
             "individual",
             request.player_name.strip().lower(),
@@ -1206,15 +1241,30 @@ class WhatIfSimulator:
             self.model_version,
             self.data_version,
         )
+        if prediction_cutoff is not None or injury_context is not None or game_id is not None or run_id is not None:
+            sim_key += (boundary, game_id, _canonical_json(injury_context), source, run_id)
+        if replay:
+            sim_key += (self._current_db_sig(),)
         cached = self._sim_cache_get(sim_key)
         if cached is not None:
             return cached.model_copy(deep=True)
 
-        with self._connect() as con:
+        with warehouse_history(self._connect, boundary, hide_positions=historical) as con:
             player = self.resolve_player(con, request.player_name)
             opp_team_id, opp_abbr = self.resolve_team(con, request.opponent_team)
 
-            player_feats = self._fetch_player_recent_features(con, player)
+            player_feats = self._fetch_player_recent_features(con, player, boundary)
+            team_rest = self._team_rest_as_of(con, player.team_id, boundary) if historical else None
+            own_out_names = request.out_players
+            opp_out_names = request.opponent_out_players
+            own_confirmed = opp_confirmed = None
+            if replay_injuries:
+                confirmed = confirmed_out_by_team(con, boundary)
+                own_confirmed = confirmed.get(player.team_abbreviation, {})
+                opp_confirmed = confirmed.get(opp_abbr, {})
+                own_out_names = list(own_confirmed.values())
+                opp_out_names = list(opp_confirmed.values())
+                injury_context = None
             matchup_feats, opp_def_ctx = self._fetch_matchup_features(
                 con,
                 team_id=player.team_id,
@@ -1225,13 +1275,15 @@ class WhatIfSimulator:
             wowy_overrides, resolved_out, unresolved_out, wowy_ctx = self._compute_wowy_override(
                 con,
                 player=player,
-                out_player_names=request.out_players,
+                out_player_names=own_out_names,
+                confirmed_ids=set(own_confirmed) if own_confirmed is not None else None,
             )
             opp_overrides, opp_resolved_out, opp_unresolved_out = self._compute_opponent_out_override(
                 con,
                 player=player,
                 opp_team_id=opp_team_id,
-                opp_out_names=request.opponent_out_players,
+                opp_out_names=opp_out_names,
+                confirmed_ids=set(opp_confirmed) if opp_confirmed is not None else None,
             )
 
         base_row: dict[str, float] = {
@@ -1265,18 +1317,20 @@ class WhatIfSimulator:
             "wowy_delta_ast_p36": 0.0,
         }
 
-        effective_rest = 0 if request.is_back_to_back else (
-            request.rest_days if request.rest_days is not None else 1
+        effective_b2b = team_rest == 0 if team_rest is not None else request.is_back_to_back
+        effective_rest = (
+            max(0, team_rest) if team_rest is not None
+            else 0 if effective_b2b else request.rest_days if request.rest_days is not None else 1
         )
         scenario_row = dict(base_row)
         scenario_row.update(wowy_overrides)
         scenario_row.update(opp_overrides)
-        scenario_row["is_back_to_back"] = 1.0 if request.is_back_to_back else 0.0
+        scenario_row["is_back_to_back"] = 1.0 if effective_b2b else 0.0
         scenario_row["rest_days"] = float(min(3, effective_rest))
-        if request.is_back_to_back or request.rest_days is not None:
+        if effective_b2b or request.rest_days is not None:
             scenario_row["player_rest_days"] = float(effective_rest)
             scenario_row["is_returning_from_absence"] = 1.0 if effective_rest >= 7 else 0.0
-        if request.is_back_to_back:
+        if effective_b2b:
             scenario_row["games_in_last_7_days"] = 4.0
 
         base_proj, _ = self._predict_row(base_row, with_shap=False)
@@ -1300,7 +1354,7 @@ class WhatIfSimulator:
             team_abbreviation=player.team_abbreviation,
             opponent_abbreviation=opp_abbr,
             is_home=request.is_home,
-            is_back_to_back=request.is_back_to_back,
+            is_back_to_back=effective_b2b,
             rest_days=effective_rest,
             out_players_resolved=resolved_out,
             out_players_unresolved=unresolved_out,
@@ -1313,11 +1367,12 @@ class WhatIfSimulator:
             scenario_projection=scen_proj,
             deltas=deltas,
             shap_drivers=shap_drivers,
+            history_basis="nba_date_approximation" if boundary is not None else "live",
+            injury_evidence="confirmed_out_only" if replay_injuries else "scenario",
             wowy_context=wowy_ctx,
             opponent_defense=opp_def_ctx,
         )
-        self._sim_cache_set(sim_key, result)
-        run_meta = self._persist_prediction_run(
+        run_meta = None if replay else self._persist_prediction_run(
             run_id=run_id or str(uuid.uuid4()),
             source=source,
             game_id=game_id,
@@ -1328,11 +1383,12 @@ class WhatIfSimulator:
             generated_at=datetime.now(UTC),
             config_dict={
                 "is_home": bool(request.is_home),
-                "is_back_to_back": bool(request.is_back_to_back),
+                "is_back_to_back": bool(effective_b2b),
                 "rest_days": int(effective_rest),
                 "out_players_resolved": list(resolved_out),
                 "opp_out_players_resolved": list(opp_resolved_out),
                 "apply_team_minutes_budget": False,
+                "history_basis": result.history_basis,
             },
             injury_context=injury_context,
             player_entries=[
@@ -1349,6 +1405,7 @@ class WhatIfSimulator:
                 }
             ],
         )
+        self._sim_cache_set(sim_key, result)
         out_copy = result.model_copy(deep=True)
         self._remember_run_meta(result, run_meta)
         self._remember_run_meta(out_copy, run_meta)
@@ -1381,16 +1438,30 @@ class WhatIfSimulator:
             )
         return drivers
 
+    def _history_key(self, boundary: HistoryBoundary | None) -> tuple[date, date, str, date] | None:
+        if boundary is None:
+            return None
+        return boundary.game_date, boundary.before_date, self._current_db_sig(), nba_today()
+
+    @staticmethod
+    def _team_rest_as_of(con, team_id: int, boundary: HistoryBoundary) -> int | None:
+        previous = con.execute(
+            "SELECT MAX(game_date) FROM team_game_logs WHERE team_id = ?", [team_id]
+        ).fetchone()[0]
+        return max(0, (boundary.game_date - previous).days - 1) if previous is not None else None
+
     def _get_player_recent_features_cached(
         self,
         con: duckdb.DuckDBPyConnection,
         player: ResolvedPlayer,
+        boundary: HistoryBoundary | None = None,
     ) -> dict[str, float]:
-        cached = self._player_feats_cache.get(player.player_id)
+        key = player.player_id, player.team_id, self._history_key(boundary)
+        cached = self._player_feats_cache.get(key)
         if cached is not None:
             return cached
-        feats = self._fetch_player_recent_features(con, player)
-        self._player_feats_cache[player.player_id] = feats
+        feats = self._fetch_player_recent_features(con, player, boundary)
+        self._player_feats_cache[key] = feats
         return feats
 
     def _get_matchup_features_cached(
@@ -1400,8 +1471,9 @@ class WhatIfSimulator:
         opp_team_id: int | None,
         opp_abbr: str,
         pos_group: str,
+        boundary: HistoryBoundary | None = None,
     ) -> tuple[dict[str, float], OpponentDefenseContext]:
-        key = (team_id, opp_team_id, pos_group)
+        key = (team_id, opp_team_id, pos_group, self._history_key(boundary))
         cached = self._matchup_cache.get(key)
         if cached is not None:
             return cached[0], cached[1].model_copy(deep=True)
@@ -1419,11 +1491,14 @@ class WhatIfSimulator:
         self,
         con: duckdb.DuckDBPyConnection,
         opp_team_id: int | None,
+        boundary: HistoryBoundary | None = None,
     ) -> dict[str, dict[str, Any]]:
         """Return league-wide Defense-vs-Position (G/F/C) ranks for opp_team_id (1=toughest, 30=softest)."""
-        if opp_team_id is None:
+        if opp_team_id is None or (
+            boundary is not None and (boundary.game_date < nba_today() or boundary.before_date < nba_today())
+        ):
             return {}
-        if self._dvp_ranks_cache is None:
+        if boundary is not None or self._dvp_ranks_cache is None:
             rows = con.execute(
                 """
                 WITH recent_games AS (
@@ -1508,6 +1583,8 @@ class WhatIfSimulator:
                     "ast_rank": int(ast_r),
                     "grade": grade,
                 }
+            if boundary is not None:
+                return cache.get(int(opp_team_id), {})
             self._dvp_ranks_cache = cache
 
         return self._dvp_ranks_cache.get(int(opp_team_id), {})
@@ -1516,9 +1593,11 @@ class WhatIfSimulator:
         self,
         con: duckdb.DuckDBPyConnection,
         player_id: int,
+        boundary: HistoryBoundary | None = None,
     ) -> tuple[str, str, float, float, float]:
         """Return cached (full_name, pos_group, avg_min_15, avg_usg_15, avg_stocks_15) by player_id."""
-        cached = self._out_profile_cache.get(player_id)
+        key = player_id, self._history_key(boundary)
+        cached = self._out_profile_cache.get(key)
         if cached is not None:
             return cached
         row = con.execute(
@@ -1549,7 +1628,7 @@ class WhatIfSimulator:
             float(row[3]) if row[3] is not None else 0.18,
             float(row[4]) if row[4] is not None else 0.0,
         )
-        self._out_profile_cache[player_id] = profile
+        self._out_profile_cache[key] = profile
         return profile
 
     def _get_wowy_for_pair_cached(
@@ -1559,8 +1638,9 @@ class WhatIfSimulator:
         team_id: int,
         primary_out_id: int,
         primary_out_name: str,
+        boundary: HistoryBoundary | None = None,
     ) -> tuple[dict[str, float], WowyContext | None]:
-        key = (player_id, team_id, primary_out_id)
+        key = (player_id, team_id, primary_out_id, self._history_key(boundary))
         cached = self._wowy_cache.get(key)
         if cached is not None:
             return cached
@@ -1792,9 +1872,11 @@ class WhatIfSimulator:
         team_id: int,
         limit: int = 10,
         con: duckdb.DuckDBPyConnection | None = None,
+        *,
+        boundary: HistoryBoundary | None = None,
     ) -> list[tuple[int, str, str, float]]:
         """Return cached (player_id, player_name, pos_group, ewma_min) for a team's active rotation."""
-        roster_key = (team_id, limit)
+        roster_key = (team_id, limit, self._history_key(boundary))
         cached = self._roster_cache.get(roster_key)
         if cached is not None:
             return cached
@@ -1869,7 +1951,9 @@ class WhatIfSimulator:
         if con is not None:
             roster_rows = _query(con)
         else:
-            with self._connect() as own_con:
+            with warehouse_history(
+                self._connect, boundary, hide_positions=boundary is not None and boundary.game_date < nba_today(),
+            ) as own_con:
                 roster_rows = _query(own_con)
         self._roster_cache[roster_key] = roster_rows
         return roster_rows
@@ -1897,6 +1981,21 @@ class WhatIfSimulator:
         out_id_set = set(out_player_ids or [])
         opp_out_id_set = set(opponent_out_player_ids or [])
         eff_date = (game_date or nba_today().isoformat())[:10]
+        boundary = (
+            HistoryBoundary.build(eff_date, prediction_cutoff)
+            if game_date is not None or prediction_cutoff is not None else None
+        )
+        historical = boundary is not None and (
+            boundary.game_date < nba_today() or boundary.before_date < nba_today()
+        )
+        live_injuries = not historical and source in {"props_board", "props_snapshot"}
+        replay = historical or (prediction_cutoff is not None and not live_injuries)
+        replay_injuries = replay and (prediction_cutoff is not None or injury_context is not None)
+        if not replay:
+            # Existing artifacts keep the original live feature readers until a
+            # versioned contract has an evaluated candidate.
+            boundary = None
+
         team_sim_key = (
             "team",
             int(team_id),
@@ -1912,6 +2011,10 @@ class WhatIfSimulator:
             self.model_version,
             self.data_version,
         )
+        if prediction_cutoff is not None or injury_context is not None or game_id is not None or run_id is not None:
+            team_sim_key += (boundary, game_id, _canonical_json(injury_context), source, run_id)
+        if replay:
+            team_sim_key += (self._current_db_sig(),)
         cached_team_sim = self._sim_cache_get(team_sim_key)
         if cached_team_sim is not None:
             return cached_team_sim
@@ -1919,7 +2022,7 @@ class WhatIfSimulator:
         star_usg = float(self.features_config.rotation.star_usg_threshold)
         star_min = float(self.features_config.rotation.star_min_threshold)
 
-        with self._connect() as con:
+        with warehouse_history(self._connect, boundary, hide_positions=historical) as con:
             if team_id in self._team_abbr_cache:
                 team_abbr = self._team_abbr_cache[team_id]
             else:
@@ -1948,18 +2051,26 @@ class WhatIfSimulator:
                     opp_abbr = str(opp_rows[0][0])
                     self._team_abbr_cache[opponent_team_id] = opp_abbr
 
-            roster_rows = self.get_team_roster(team_id=team_id, limit=limit, con=con)
+            roster_rows = self.get_team_roster(team_id=team_id, limit=limit, con=con, boundary=boundary)
+            team_rest = self._team_rest_as_of(con, team_id, boundary) if historical else None
+            if team_rest is not None:
+                is_back_to_back = team_rest == 0
+            if replay_injuries:
+                confirmed = confirmed_out_by_team(con, boundary)
+                out_id_set = set(confirmed.get(team_abbr, {}))
+                opp_out_id_set = set(confirmed.get(opp_abbr, {}))
+                injury_context = None
 
             # Precompute out player profiles once per team (cached by player_id)
             own_out_profiles: list[tuple[int, str, str, float, float]] = []
             for oid in out_id_set:
-                name, pgrp, avg_m, avg_u, _ = self._get_out_profile_by_id(con, oid)
+                name, pgrp, avg_m, avg_u, _ = self._get_out_profile_by_id(con, oid, boundary)
                 if name:
                     own_out_profiles.append((oid, name, pgrp, avg_m, avg_u))
 
             opp_out_profiles: list[tuple[int, str, str, float, float, float]] = []
             for oid in opp_out_id_set:
-                name, pgrp, avg_m, avg_u, avg_s = self._get_out_profile_by_id(con, oid)
+                name, pgrp, avg_m, avg_u, avg_s = self._get_out_profile_by_id(con, oid, boundary)
                 if name:
                     opp_out_profiles.append((oid, name, pgrp, avg_m, avg_u, avg_s))
 
@@ -1968,7 +2079,7 @@ class WhatIfSimulator:
             )
 
             team_opp_defense: OpponentDefenseContext | None = None
-            team_base_key = (team_id, opponent_team_id, is_home, limit)
+            team_base_key = (team_id, opponent_team_id, is_home, limit, self._history_key(boundary))
             cached_team_base = self._base_proj_cache.get(team_base_key)
             all_base_pids: list[int] = []
             all_base_rows: list[dict[str, float]] = []
@@ -1991,11 +2102,12 @@ class WhatIfSimulator:
                     opp_team_id=opponent_team_id,
                     opp_abbr=opp_abbr,
                     pos_group=pgroup,
+                    boundary=boundary,
                 )
                 if team_opp_defense is None:
                     team_opp_defense = opp_def_ctx
 
-                player_feats = self._get_player_recent_features_cached(con, rp)
+                player_feats = self._get_player_recent_features_cached(con, rp, boundary)
                 base_row: dict[str, float] = {
                     **player_feats,
                     **matchup_feats,
@@ -2082,6 +2194,7 @@ class WhatIfSimulator:
                         team_id=team_id,
                         primary_out_id=primary_own_out[0],
                         primary_out_name=primary_own_out[1],
+                        boundary=boundary,
                     )
                     wowy_overrides.update(pair_deltas)
 
@@ -2109,7 +2222,7 @@ class WhatIfSimulator:
                 scenario_row.update(wowy_overrides)
                 scenario_row.update(opp_overrides)
                 scenario_row["is_back_to_back"] = 1.0 if is_back_to_back else 0.0
-                scenario_row["rest_days"] = 0.0 if is_back_to_back else 1.0
+                scenario_row["rest_days"] = float(min(3, team_rest)) if team_rest is not None else (0.0 if is_back_to_back else 1.0)
                 if is_back_to_back:
                     scenario_row["player_rest_days"] = 0.0
                     scenario_row["is_returning_from_absence"] = 0.0
@@ -2119,7 +2232,7 @@ class WhatIfSimulator:
                 scenario_rows.append(scenario_row)
 
             opp_dvp_by_pos = (
-                self._get_team_dvp_ranks_cached(con, opponent_team_id)
+                self._get_team_dvp_ranks_cached(con, opponent_team_id, boundary)
                 if (include_base or include_shap)
                 else {}
             )
@@ -2192,9 +2305,10 @@ class WhatIfSimulator:
             "opponent_defense": team_opp_defense,
             "opp_dvp_by_pos": opp_dvp_by_pos,
             "rows": result_rows,
+            "history_basis": "nba_date_approximation" if boundary is not None else "live",
+            "injury_evidence": "confirmed_out_only" if replay_injuries else "scenario",
         }
-        self._sim_cache_set(team_sim_key, team_result)
-        if active_meta:
+        if active_meta and not replay:
             run_meta = self._persist_prediction_run(
                 run_id=run_id or str(uuid.uuid4()),
                 source=source,
@@ -2213,6 +2327,7 @@ class WhatIfSimulator:
                     "out_player_ids": sorted(int(x) for x in out_id_set),
                     "opponent_out_player_ids": sorted(int(x) for x in opp_out_id_set),
                     "apply_team_minutes_budget": True,
+                    "history_basis": team_result["history_basis"],
                 },
                 injury_context=injury_context,
                 player_entries=[
@@ -2239,4 +2354,5 @@ class WhatIfSimulator:
                 ],
             )
             self._remember_run_meta(team_result, run_meta)
+        self._sim_cache_set(team_sim_key, team_result)
         return team_result

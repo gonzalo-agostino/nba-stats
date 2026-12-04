@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import suppress
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -51,6 +52,7 @@ from nba_stats.api.paper_trading import (
     utc_now_naive,
 )
 from nba_stats.api.slate import SlateService
+from nba_stats.data.historical_context import HistoryBoundary, warehouse_history
 from nba_stats.data.odds_history import (
     append_observations,
     parse_observations,
@@ -2685,13 +2687,17 @@ class OddsService:
         self,
         player_ids: list[int],
         limit: int = 20,
+        *,
+        boundary: HistoryBoundary | None = None,
     ) -> dict[int, list[tuple[Any, ...]]]:
         """Fetch last `limit` played games for many players in ONE single DuckDB query."""
         unique_ids = sorted({int(pid) for pid in player_ids})
         if not unique_ids:
             return {}
         placeholders = ", ".join(["?"] * len(unique_ids))
-        with self._connect_rw() as con:
+        with warehouse_history(
+            self._connect_rw, boundary, hide_positions=False, tables=("player_game_logs",),
+        ) as con:
             rows = con.execute(
                 f"""
                 WITH ranked AS (
@@ -2741,17 +2747,22 @@ class OddsService:
         side: str = "OVER",
         without_player_id: int | None = None,
         limit: int = 20,
+        *,
+        boundary: HistoryBoundary | None = None,
     ) -> dict[str, Any]:
         """Return recent game logs and exact Hit Rates for a player/stat/line with optional WOWY filter."""
-        with self._connect_rw() as con:
+        with warehouse_history(
+            self._connect_rw, boundary, hide_positions=False, tables=("player_game_logs",),
+        ) as con:
             if without_player_id is not None:
-                # Games played by target player where without_player_id did NOT play (>0 min) on same team
+                # Live charts preserve the legacy filter. A historical replay requires a
+                # recorded zero for the teammate on the same team.
                 rows = con.execute(
                     """
-                    WITH played_other AS (
-                        SELECT DISTINCT game_id
+                    WITH other_games AS (
+                        SELECT DISTINCT game_id, team_id
                         FROM player_game_logs
-                        WHERE player_id = ? AND COALESCE(min, 0) > 0
+                        WHERE player_id = ? AND CASE WHEN ? THEN min = 0 ELSE min > 0 END
                     )
                     SELECT
                         l.game_id,
@@ -2769,14 +2780,14 @@ class OddsService:
                         COALESCE(l.fg3m, 0.0)
                     FROM player_game_logs l
                     LEFT JOIN teams opp ON l.opp_team_id = opp.team_id
-                    LEFT JOIN played_other po ON l.game_id = po.game_id
+                    LEFT JOIN other_games po ON l.game_id = po.game_id AND (NOT ? OR l.team_id = po.team_id)
                     WHERE l.player_id = ?
                       AND COALESCE(l.min, 0) > 0
-                      AND po.game_id IS NULL
+                      AND (po.game_id IS NOT NULL) = ?
                     ORDER BY l.game_date DESC, l.game_id DESC
                     LIMIT ?
                     """,
-                    [without_player_id, player_id, limit],
+                    [without_player_id, boundary is not None, boundary is not None, player_id, boundary is not None, limit],
                 ).fetchall()
             else:
                 rows = con.execute(
@@ -2805,7 +2816,7 @@ class OddsService:
                     [player_id, limit],
                 ).fetchall()
 
-        return self._build_chart_from_rows(
+        result = self._build_chart_from_rows(
             player_id=player_id,
             rows=rows,
             stat=stat,
@@ -2813,6 +2824,9 @@ class OddsService:
             side=side,
             without_player_id=without_player_id,
         )
+        if boundary is not None:
+            result["history_basis"] = "nba_date_approximation"
+        return result
 
     @staticmethod
     def _flip_chart_to_under(over_chart: dict[str, Any]) -> dict[str, Any]:
@@ -2843,6 +2857,7 @@ class OddsService:
             ],
         }
 
+
     def build_prop_board(
         self,
         simulator: WhatIfSimulator,
@@ -2862,6 +2877,19 @@ class OddsService:
         - Eliminates duplicate _build_chart_from_rows work for UNDER recommendations.
         - Never consumes The Odds API credits.
         """
+        requested_date = None
+        if game_date_str:
+            with suppress(ValueError):
+                requested_date = date.fromisoformat(game_date_str[:10])
+        if requested_date is not None and requested_date < nba_today():
+            return {
+                "game_date": requested_date.isoformat(),
+                "games": [],
+                "total_props": 0,
+                "requests_remaining": self.requests_remaining,
+                "items": [],
+                "meta": {"history_basis": "point_in_time_unavailable"},
+            }
         telemetry = get_usage_telemetry()
         slate = slate_service.get_today_slate(game_date=game_date_str)
         ref_date = date.fromisoformat(str(slate["game_date"])[:10])

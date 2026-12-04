@@ -2,12 +2,19 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import UTC, date, datetime, timedelta
+from uuid import uuid4
 
 import duckdb
 import numpy as np
 import pandas as pd
 
+from nba_stats.data.historical_context import (
+    HistoryBoundary,
+    confirmed_out_by_team,
+    install_date_views,
+)
+from nba_stats.data.injury_history import create_injury_history
 from nba_stats.data.schema import init_schema
 from nba_stats.features.pipeline import BASE_FEATURE_COLUMNS, build_feature_dataframe
 
@@ -128,22 +135,91 @@ def test_no_data_leakage_from_target_game() -> None:
         assert np.isclose(float(v1), float(v2), atol=1e-9), f"Leakage detected in feature '{col}': {v1} != {v2}"
 
 
-def test_wowy_captures_star_absence_and_prior_delta() -> None:
-    """Verify star_teammate_out, missing_team_minutes, and causal wowy_delta_pts_p36."""
-    con = duckdb.connect(":memory:")
+def _injury(con, observed, available, status="OUT", player_name="Star Center"):
+    capture = str(uuid4())
+    con.execute(
+        """INSERT INTO injury_captures (capture_id, provider, observed_at, completeness)
+           VALUES (?, 'espn_injuries', ?, 'complete')""",
+        [capture, observed],
+    )
+    con.execute("INSERT INTO injury_capture_availability VALUES (?, ?)", [capture, available])
+    con.execute(
+        """INSERT INTO injury_observations
+           (capture_id, observation_ordinal, provider, player_name, nba_player_id, identity_status,
+            team_abbreviation, status, raw_status, observed_at)
+           VALUES (?, 0, 'espn_injuries', ?, 101, 'matched_catalog_name', 'DEN', ?, ?, ?)""",
+        [capture, player_name, status, status, observed],
+    )
+
+
+def test_wowy_uses_confirmed_out_and_only_prior_participation() -> None:
+    con = duckdb.connect()
     _seed_synthetic_warehouse(con)
-    df = build_feature_dataframe(con)
+    create_injury_history(con)
+    for day in (11, 19):
+        t = datetime(2025, 11, day, 4, tzinfo=UTC)
+        _injury(con, t, t + timedelta(minutes=1))
 
-    # Game 5: first time Star Center (35 min, 0.31 usg) is OUT -> no prior WOWY games yet
-    g5 = df[(df["game_id"] == "G0005") & (df["player_id"] == 102)].iloc[0]
-    assert g5["star_teammate_out"] == 1
-    assert g5["missing_team_minutes"] == 35.0
-    assert g5["wowy_sample_games"] == 0
-    assert g5["wowy_delta_pts_p36"] == 0.0
+    def row(game):
+        df = build_feature_dataframe(con)
+        return df.loc[(df["game_id"] == game) & (df["player_id"] == 102)].iloc[0]
 
-    # Game 9: second time Star Center is OUT -> 1 prior game (G0005) where sidekick jumped from 16 to 26 pts
-    g9 = df[(df["game_id"] == "G0009") & (df["player_id"] == 102)].iloc[0]
-    assert g9["star_teammate_out"] == 1
-    assert g9["wowy_sample_games"] == 1
-    assert g9["wowy_delta_min"] > 0.0
-    assert g9["wowy_delta_pts_p36"] > 0.0
+    assert row("G0004")["team_injury_evidence"] == "unknown"
+    first = row("G0005")
+    assert first["star_teammate_out"] == 1
+    assert first["missing_team_minutes"] == 35.0
+    assert pd.isna(first["wowy_delta_pts_p36"])
+    later = row("G0009")
+    assert later["star_teammate_out"] == 1
+    assert later["wowy_sample_games"] == 1
+    assert later["wowy_delta_pts_p36"] > 0.0
+    con.execute("""
+        INSERT INTO player_game_logs
+        SELECT * REPLACE ('G0009' AS game_id, DATE '2025-11-19' AS game_date)
+          FROM player_game_logs WHERE game_id = 'G0008' AND player_id = 101
+    """)
+    pd.testing.assert_series_equal(row("G0009")[BASE_FEATURE_COLUMNS], later[BASE_FEATURE_COLUMNS], check_names=False)
+
+
+def test_intraday_late_injury_correction_cannot_rewrite_early_cutoff() -> None:
+    con = duckdb.connect()
+    create_injury_history(con)
+    observed = datetime(2025, 11, 11, 15, tzinfo=UTC)
+    early = HistoryBoundary.build("2025-11-11", observed + timedelta(minutes=2))
+    late = HistoryBoundary.build("2025-11-11", observed + timedelta(hours=4))
+    _injury(con, observed, observed + timedelta(minutes=1))
+    assert confirmed_out_by_team(con, early) == {"DEN": {101: "Star Center"}}
+    _injury(con, observed + timedelta(minutes=1), observed + timedelta(hours=3), "DTD")
+    assert confirmed_out_by_team(con, early) == {"DEN": {101: "Star Center"}}
+    assert confirmed_out_by_team(con, late) == {}
+
+
+def test_same_date_games_cannot_feed_their_siblings() -> None:
+    con = duckdb.connect()
+    _seed_synthetic_warehouse(con)
+    for table in ("player_game_logs", "team_game_logs"):
+        con.execute(f"UPDATE {table} SET game_date = DATE '2025-11-23' WHERE game_id = 'G0010'")
+    before = build_feature_dataframe(con)
+    con.execute("UPDATE player_game_logs SET min = 47, pts = 88 WHERE game_id = 'G0010'")
+    con.execute("UPDATE team_game_logs SET pts = 200, pace = 140 WHERE game_id = 'G0010'")
+    con.execute("UPDATE players SET pos_group = 'C', team_id = 2 WHERE player_id = 102")
+    after = build_feature_dataframe(con)
+    pd.testing.assert_frame_equal(
+        before.loc[before.game_id == "G0011", BASE_FEATURE_COLUMNS],
+        after.loc[after.game_id == "G0011", BASE_FEATURE_COLUMNS],
+    )
+
+
+def test_history_views_exclude_target_day_and_later_transfers() -> None:
+    con = duckdb.connect()
+    _seed_synthetic_warehouse(con)
+    con.execute("UPDATE player_game_logs SET team_id = 2 WHERE player_id = 102 AND game_id = 'G0011'")
+    con.execute("UPDATE players SET team_id = 2, pos_group = 'F' WHERE player_id = 102")
+    boundary = HistoryBoundary.build("2025-11-21", datetime(2025, 11, 21, 23, tzinfo=UTC))
+    install_date_views(con, boundary)
+    assert con.execute("""
+        SELECT game_id, team_id FROM player_game_logs WHERE player_id = 102
+        ORDER BY game_date DESC LIMIT 1
+    """).fetchone() == ("G0009", 1)
+    assert con.execute("SELECT max(game_date) FROM team_game_logs").fetchone()[0] == date(2025, 11, 19)
+    assert con.execute("SELECT pos_group FROM players WHERE player_id = 102").fetchone() == (None,)
