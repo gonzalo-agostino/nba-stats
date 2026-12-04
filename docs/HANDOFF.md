@@ -4,6 +4,20 @@
 > **Rama activa de trabajo:** `feat/ml-probability-calibration`, desde `main` @ `3d86973`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
+## Incidente de producción — Capturar sombra
+
+**Comprobado el 2026-12-04 a las 16:25 ART.** El bundle público de Vercel `/assets/index-D6MkU6fa.js` apunta a `https://nba-stats-api-198552486473.us-central1.run.app`. En ese destino, `curl.exe -i` a `GET /api/v1/health` devolvió HTTP 200 con `status=degraded` y `storage_ready=false`. El preflight `OPTIONS /api/v1/models/shadow/capture` desde el origen de Vercel con `authorization,content-type` devolvió 200 y el origen permitido. El `POST` sin credenciales devolvió 401 con el mismo origen permitido y no ejecutó una captura.
+
+En el código de `main` en `1b26999`, ambos estados que degradan la salud (`RECOVERY_REQUIRED` y `CONFLICT`) bloquean la escritura al inicio de la captura (503 o 409, respectivamente). El endpoint público no distingue el estado exacto. Queda consultar `GET /api/v1/storage/status` con una sesión autorizada y correlacionar los logs del POST original en Cloud Run para explicar el mensaje del navegador «Failed to fetch». La corrección de errores de ejecución de captura `c5f5f89` está integrada en `main`; su presencia en la revisión activa de Cloud Run no se verificó.
+
+**Diagnóstico ampliado (2026-12-04 ART).** La sesión autenticada de Vercel mostró «Recuperación requerida» y `Preservation violation: changed immutable content in tracked_picks`. En `1b26999`, el grading puede completar un `game_id` ausente o reemplazar uno provisional `espn_` por el oficial, pero la validación durable comparaba ese campo como inmutable. La corrección de esta rama permite esa transición en el control de referencias y sigue rechazando cambios de una referencia oficial y de los campos originales. El detalle de columnas de la instancia bloqueada y sus generaciones pendientes aún requieren verificación.
+
+**Copia durable comprobada.** La verificación local de solo lectura de Hugging Face en `1a881e772bd1f01500c03b8a26a715a81a08af14` mediante `scripts/release/verify_production_snapshot.py` (`verify_snapshot`) comprobó SHA-256 `61b6e58c905dfb095c0dbdf09180479fd5d93aa8cf235b032fe145285cb2aa79`, migraciones 001–007, idempotencia, referencias y paridad de 25 tablas. También pasó el control de preservación entre `9241e852` y `1a881e77`. `scripts/package_candidate_model.py download lgbm-v1-phase14-20261123` verificó los 11 artefactos y el manifiesto del candidato en `50fffc83`.
+
+**Validación offline en Windows y Python 3.12.** `pytest -q tests/test_storage_reliability.py tests/test_paper_trading.py tests/test_model_versioning.py` pasó 76 pruebas con la corrección de preservación. La prueba reforzada `pytest -q tests/test_model_versioning.py -k shadow_capture_endpoint` pasó con el gestor de almacenamiento real y el backend HF simulado. Verifica que el botón pueda publicar las filas sombra y que el pick oficial permanezca intacto. Ruff y `git diff --check` pasaron.
+
+**Pendiente operativo.** Verificar la revisión y los pendientes del escritor activo antes de autorizar una sustitución. Si hay cambios locales sin publicar, preservarlos y reconciliarlos según [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md). Tras la autorización, ensayar el candidato con escritura deshabilitada y promover solo después de verificar el snapshot y el escritor único. Confirmar en producción `storage_ready=true`, una captura prepartido durable desde Vercel y la calificación de los picks pendientes.
+
 ## Continuidad vigente — Cierre técnico de Fase 1 (1.1–1.7) y preparación para PC personal
 
 - **Estado diferenciado al 2026-12-04:**
