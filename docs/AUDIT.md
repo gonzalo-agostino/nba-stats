@@ -1,5 +1,9 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Fase 1.6 (2026-12-04 ART)
+
+- **Distribuciones predictivas (`nba-dist-v1` en `feat/ml-predictive-distributions`):** evaluación causal real sobre `e10c0756` con embargo interno `d9affcb` (`cal_oof n=15.785`, dev `n=5.505`, holdout retrospectivo conocido `n=1.267`). Confirmada sobredispersión en todos los conteos (`var/mean` 1,29–7,20) y exceso de ceros en `STL/BLK/TOV/3PM`; `count_zinb`/`count_negbin` superan a modelos continuos en conteos bajos (incluido `3PM`), `quantile_lgbm` lidera Pinball en `MIN/PTS/REB`, y residuos conjuntos multivariados corrigen la sub-cobertura de asumir independencia en `PRA/PR/PA/RA`. Probabilidades marcadas `is_calibrated=False` hasta Fase 1.7; cobertura `MIN` cae de `81,0%` en `REG` a `60,4%` en `OT`. Sin cambios productivos. [Informe de Fase 1.6](reports/2026-12-04-phase-1.6-predictive-distributions.md).
+
 ## Seguimiento Fase 1.5 (2026-12-04 ART)
 
 - **Cierre 1.4 (`d9affcb`, integrado en `main` @ `9231ea8`):** se corrigió la referencia de holdout para usar el baseline congelado en desarrollo (`fixed_reference_by_stat`), se reforzó el embargo calendario en selección interna y OOF, y se etiquetó explícitamente el universo ex-post de `budget`.

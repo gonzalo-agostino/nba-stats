@@ -1,10 +1,20 @@
 # Handoff — Estado Actual del Proyecto
 
 > **Última actualización:** 2026-12-04 (UTC-3)
-> **Rama activa de trabajo:** `feat/ml-model-versioning`, desde `main` @ `9231ea8`
+> **Rama activa de trabajo:** `feat/ml-predictive-distributions`, desde `main` @ `db16f87`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
-## Continuidad vigente — Fase 1.5
+## Continuidad vigente — Fase 1.6
+
+- **1.5 integrada en `main` (`db16f87`):** CI post-merge 4/4 verde. Candidato `lgbm-v1-phase14-20261123` preservado inmutablemente en HF privado (`50fffc839eb85fc723fdbf31ff70b65676ae92e5`, intacto). Despliegue Cloud Run pendiente de consola `gcloud` personal/Cloud Shell; ventana prospectiva aún no iniciada hasta primera captura real prepartido en producción.
+- **1.6 implementada y evaluada sobre datos reales en `feat/ml-predictive-distributions`:**
+  - Contrato versionado `nba-dist-v1` ([src/nba_stats/ml/distributions.py](../src/nba_stats/ml/distributions.py)) con reglas `OVER/UNDER/PUSH` en líneas enteras vs medio punto y separación `DNP/VOID` vs cero jugado.
+  - Evaluación causal offline ([scripts/run_phase16_distributions.py](../scripts/run_phase16_distributions.py)) con embargo interno `d9affcb` (`cal_oof n=15.785`, desarrollo `n=5.505`, holdout retrospectivo `n=1.267`): `quantile_lgbm` lidera Pinball en `MIN/PTS/REB`, `heteroscedastic_oof` entrega cobertura casi exacta (`50/80/90/95%`), `count_negbin`/`count_zinb` dominan en `STL/BLK/TOV` y `3PM (fg3m)`, y `joint_heteroscedastic_oof` preserva dependencia en `PRA/PR/PA/RA` (demostrando sub-cobertura bajo independencia y sobre-cobertura +20% en suma ingenua de cuantiles).
+  - Artefacto experimental aislado fuera de Git (`phase16_distribution_models.joblib`, SHA-256 `afdd486a...`). Sin cambios productivos ni escritura en HF.
+  - Informe técnico: [docs/reports/2026-12-04-phase-1.6-predictive-distributions.md](reports/2026-12-04-phase-1.6-predictive-distributions.md).
+- **Próxima tarea:** revisar y aprobar Fase 1.6; luego avanzar con **Fase 1.7 — Calibración de probabilidades** (Isotonic/Platt/Beta/CQR con separación temporal estricta), manteniendo el modo sombra en paralelo tras el deploy de Cloud Run.
+
+## Continuidad anterior — Fase 1.5
 
 - **1.4 integrada en `main` (`9231ea8`):** revisión focalizada completada en `d9affcb` (baseline de referencia congelado en desarrollo para holdout, embargo calendario interno/OOF y trazabilidad explícita del universo ex-post de `budget`), con 5/5 checks de CI en verde.
 - **1.5 implementada en `feat/ml-model-versioning`:**
