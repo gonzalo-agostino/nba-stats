@@ -213,7 +213,9 @@ def build_and_save_features(
     out_path = output_path or (settings.processed_dir / "features.parquet")
 
     with duckdb.connect(str(settings.duckdb_path), read_only=True) as con:
-        df = build_feature_dataframe(con, config=cfg)
+        from nba_stats.features.unified import training_frame
+
+        df = training_frame(con, cfg)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     df.to_parquet(out_path, index=False)

@@ -23,8 +23,8 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 0.7 | Testing, CI y Quality Gates | CI de `main` verde tras PR #9; evidencia automatizada y despliegue aceptados | P2 |
 | 1.1 | Corrección de What-If y WOWY | Diagnóstico de cutoff, rotación y minutos; pendiente implementación | P1 |
 | 1.2 | Eliminación de Data Leakage | Implementada en rama. Aproximación por fecha para boxscores legados. | P0 |
-| 1.3 | Feature Builder unificado | Diferencias entrenamiento/inferencia confirmadas; pendiente contrato y paridad | P1 |
-| 1.4 | Validación temporal y baselines | Baselines descriptivos calculados; pendiente evaluación causal del modelo | P1 |
+| 1.3 | Feature Builder unificado | Implementada en rama de desarrollo con contrato versionado, lector legado y paridad sintética | P1 |
+| 1.4 | Validación temporal y baselines | Diseño congelado en rama de desarrollo. Ejecución pendiente de 1.1 | P1 |
 | 1.5 | Versionado y reentrenamiento | Planificada | P1 |
 | 1.6 | Distribuciones predictivas | Planificada | P1 |
 | 1.7 | Calibración de probabilidades | Planificada | P1 |
@@ -192,6 +192,9 @@ No debemos reentrenar definitivamente los modelos antes de resolver los problema
 **Criterio de aceptación propuesto:** Corregir ML-01 y ML-05 antes del reentrenamiento: separar validación interna anterior del fold externo y de las predicciones OOF de minutos. Mutar labels del fold evaluado no debe alterar modelo, iteraciones ni predicciones de ese fold; las métricas pueden cambiar. Auditar timestamps, joins, features, normalización, rotaciones y traspasos; medir magnitud del cambio sin presuponer dirección.
 
 ### 1.3 — Feature Builder unificado
+
+**Estado al 2026-12-04.** Contrato `nba-pregame-v1` implementado en `feat/ml-unified-features`, desde `main` @ `fa57a37`. Paridad de valores, nulos, tipos, orden y disponibilidad verificada con fixtures. La carga valida contrato, columnas y configuración. La ruta legada queda vigente hasta evaluación y promoción explícitas. [Informe y diseño de 1.4](reports/2026-12-04-phase-1.3-unified-features.md).
+
 
 **Prioridad: alta.**
 

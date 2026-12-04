@@ -1,5 +1,11 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Fase 1.3 (2026-12-04 ART)
+
+- **ML-01 / ML-05:** las regresiones de 1.2 siguen vigentes en el pipeline versionado. Los replays actuales respetan la división entre evaluación y publicación de predicciones.
+- **ML-02 / ML-03:** el builder usa contexto prepartido acotado, OUT confirmado o escenario etiquetado, y deja posición no fechada como desconocida. Los boxscores mutables siguen siendo una aproximación por fecha.
+- **ML-04:** entrenamiento e inferencia usan el mismo builder para `nba-pregame-v1`. El vector comparte columnas, unidades, tipo, ventanas y nulos. Los artefactos legados conservan sus lectores de serving. La magnitud predictiva queda para 1.4 y la rotación de equipo para 1.1. [Informe técnico](reports/2026-12-04-phase-1.3-unified-features.md).
+
 ## Seguimiento Fase 1.2 (2026-12-04 ART)
 
 - **ML-01 / ML-05:** ajuste, validación interna, OOF de minutos y evaluación externa separados por fecha. El último bloque queda reservado para el holdout y no alimenta el fit guardado.

@@ -24,7 +24,7 @@ def compute_wowy_features(
     confirmed = """
         SELECT tg.game_id, tg.team_id, o.nba_player_id AS player_id
         FROM team_games tg
-        JOIN day_capture dc USING (game_date)
+        JOIN day_capture dc USING (game_id)
         JOIN injury_observations o USING (capture_id)
         JOIN teams t ON t.team_id = tg.team_id AND t.abbreviation = o.team_abbreviation
         WHERE dc.completeness IN ('complete', 'partial')
@@ -37,20 +37,32 @@ def compute_wowy_features(
     """ if required <= tables else """
         SELECT game_id, team_id, player_id FROM player_game_logs WHERE FALSE
     """
-    capture_ctes = """
+    cutoff_join = (
+        "LEFT JOIN feature_cutoffs f USING (game_id)" if "feature_cutoffs" in tables else ""
+    )
+    cutoff = "t.game_date::TIMESTAMP AT TIME ZONE 'America/New_York'"
+    if cutoff_join:
+        cutoff = f"COALESCE(f.cutoff, {cutoff})"
+    if "feature_out_overrides" in tables:
+        confirmed = f"""
+            SELECT * FROM ({confirmed}) archived
+            WHERE game_id NOT IN (SELECT game_id FROM feature_cutoffs)
+            UNION ALL SELECT game_id, team_id, player_id FROM feature_out_overrides
+        """
+    capture_ctes = f"""
     dates AS (
-        SELECT DISTINCT game_date, game_date::TIMESTAMP AT TIME ZONE 'America/New_York' AS cutoff
-        FROM team_games
+        SELECT DISTINCT t.game_id, {cutoff} AS cutoff
+        FROM team_games t {cutoff_join}
     ),
     day_capture AS (
-        SELECT d.game_date, c.capture_id, c.observed_at, c.completeness, c.provider_updated_at
+        SELECT d.game_id, c.capture_id, c.observed_at, c.completeness, c.provider_updated_at
         FROM dates d
         JOIN injury_capture_availability a ON a.available_at <= d.cutoff
         JOIN injury_captures c USING (capture_id)
         WHERE c.provider = 'espn_injuries'
           AND c.observed_at BETWEEN d.cutoff - INTERVAL 24 HOURS AND a.available_at
         QUALIFY ROW_NUMBER() OVER (
-            PARTITION BY d.game_date ORDER BY a.available_at DESC, c.observed_at DESC, c.capture_id
+            PARTITION BY d.game_id ORDER BY a.available_at DESC, c.observed_at DESC, c.capture_id
         ) = 1
     ),
     """ if required <= tables else ""
