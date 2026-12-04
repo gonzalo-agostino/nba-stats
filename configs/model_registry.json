@@ -59,7 +59,7 @@
     "lgbm-v1-phase14-20261123": {
       "model_id": "lgbm-v1-phase14-20261123",
       "status": "shadow",
-      "training_code_sha": "a27355e6f545848c88270ed29c939392f65132c6",
+      "training_code_sha": "d839543129f7b753f92920eec655d2f7e48c4f26",
       "data_snapshot_commit": "e10c075614d58e5be6da9f7b1fc81a2b14093f3c",
       "data_snapshot_sha256": "bc0698cbead02d7d343fe09242a05cf8bb22005ed2c56a0ec89af26bb51d9ff0",
       "evaluation_manifest_sha256": "9ccc9abb6b55ee7ade53f6758be7ef5525447c0b112242779c17cf777245bf2a",
@@ -111,6 +111,8 @@
         "ftm": 369
       },
       "artifact_location": "hf://datasets/gonzalo-agostino/nba-stats-data/artifacts/candidates/lgbm-v1-phase14-20261123/",
+      "artifact_remote_commit": "50fffc839eb85fc723fdbf31ff70b65676ae92e5",
+      "internal_embargo_policy": "strict_less_than_date_pre_d9affcb",
       "artifact_sha256": {
         "ast_model.joblib": "e9c6c1345e8b26919cd5429ef185bd0119f82924bec88a5a452140d0da0dd0cc",
         "blk_model.joblib": "ff20969d6d8c4695959e08a9faf6dc57b47810afcf579c9703562d71f0eba515",
@@ -189,7 +191,7 @@
         "scikit-learn": "1.9.1",
         "joblib": "1.6.0"
       },
-      "notes": "Frozen Phase 1.4 causal candidate trained through 2026-11-23 (embargo 2026-11-24). Isolated for shadow validation; not active in production."
+      "notes": "Frozen Phase 1.4 causal candidate trained through 2026-11-23 (outer embargo 2026-11-24; internal/OOF split used strict < date pre-d9affcb). Preserved immutably at HF commit 50fffc839eb85fc723fdbf31ff70b65676ae92e5. Isolated for shadow validation; not active in production."
     }
   }
 }

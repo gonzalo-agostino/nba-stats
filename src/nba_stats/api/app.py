@@ -868,12 +868,26 @@ def create_app(
             op_gen: int | None = None
             if result.get("picks_registered", 0) > 0:
                 op_gen = hf_sync.mark_dirty("props_snapshot", critical=True)
+
+            shadow_summary: dict[str, Any] | None = None
+            try:
+                shadow_summary = _run_shadow_capture_for_date(
+                    game_date_str=str(result.get("game_date") or game_date or _now_nba_et().date().isoformat()),
+                    injury_context=state["injury_service"].get_today_injuries(force_refresh=False),
+                )
+                if shadow_summary and shadow_summary.get("captured_runs", 0) > 0:
+                    shadow_gen = hf_sync.mark_dirty("shadow_capture", critical=False)
+                    op_gen = max(op_gen or 0, shadow_gen)
+            except Exception as exc:
+                logger.warning("Non-blocking shadow capture skipped during snapshot: %s", exc)
+                shadow_summary = {"skipped": True, "reason": "shadow_unavailable"}
+
             persistence = _confirm_durable_sync(
                 commit_message=f"API snapshot ({result.get('game_date')})",
                 target_generation=op_gen,
                 critical=True,
             )
-            return {**result, "persistence": persistence}
+            return {**result, "shadow_capture": shadow_summary, "persistence": persistence}
 
     @app.post(
         "/api/v1/props/grade",
@@ -2473,6 +2487,79 @@ def create_app(
             final_response=str(out.get("final_response", "")),
         )
 
+    def _get_shadow_simulator(model_id: str) -> tuple[WhatIfSimulator, Any]:
+        from nba_stats.ml.registry import load_registry, verify_artifact_directory
+
+        registry = load_registry()
+        entry = registry.get_model(model_id)
+        cand_dir = cfg.artifacts_dir / "candidates" / model_id
+        check = verify_artifact_directory(cand_dir, entry) if cand_dir.exists() else {"ok": False}
+        if not check["ok"] and cfg.hf_dataset_repo:
+            from huggingface_hub import hf_hub_download
+
+            cand_dir.mkdir(parents=True, exist_ok=True)
+            prefix = f"artifacts/candidates/{model_id}/"
+            for fname in sorted(entry.artifact_sha256):
+                cached = Path(
+                    hf_hub_download(
+                        cfg.hf_dataset_repo,
+                        f"{prefix}{fname}",
+                        repo_type="dataset",
+                        revision=entry.artifact_remote_commit,
+                        token=cfg.hf_token or None,
+                    )
+                )
+                import shutil
+
+                shutil.copy2(cached, cand_dir / fname)
+            check = verify_artifact_directory(cand_dir, entry)
+        if not check["ok"]:
+            raise FileNotFoundError(f"Shadow candidate {model_id} artifacts missing or failed SHA-256 verification.")
+
+        cand_settings = Settings(
+            project_root=cfg.project_root,
+            nba_stats_data_dir=cfg.nba_stats_data_dir,
+            nba_stats_artifacts_dir=cand_dir.parent,
+        )
+        # Point models_dir directly to cand_dir via isolated WhatIfSimulator
+        sim = WhatIfSimulator(settings=cand_settings, models_dir=cand_dir)
+        return sim, entry
+
+    def _run_shadow_capture_for_date(
+        *,
+        game_date_str: str,
+        injury_context: dict[str, Any] | None = None,
+        model_id: str | None = None,
+    ) -> dict[str, Any]:
+        import duckdb
+
+        from nba_stats.ml.registry import load_registry
+        from nba_stats.ml.shadow import capture_slate_shadow_predictions
+
+        registry = load_registry()
+        target_id = model_id or (registry.shadow_model_ids[0] if registry.shadow_model_ids else None)
+        if not target_id:
+            return {"captured_runs": 0, "skipped": True, "reason": "no_shadow_model_configured"}
+
+        cand_sim, cand_entry = _get_shadow_simulator(target_id)
+        slate_svc: SlateService = state["slate_service"]
+        slate = slate_svc.get_slate(game_date_str[:10])
+        games = list(slate.get("games") or [])
+        inj_ctx = injury_context if injury_context is not None else state["injury_service"].get_today_injuries(force_refresh=False)
+
+        with duckdb.connect(str(cfg.duckdb_path)) as con:
+            return capture_slate_shadow_predictions(
+                con,
+                active_simulator=_get_simulator(),
+                candidate_simulator=cand_sim,
+                candidate_entry=cand_entry,
+                active_model_id=registry.active_model_id,
+                games=games,
+                game_date_str=game_date_str[:10],
+                injury_context=inj_ctx,
+                storage_repo=cfg.hf_dataset_repo or None,
+            )
+
     @app.get(
         "/api/v1/models/registry",
         dependencies=[require_user_auth],
@@ -2483,6 +2570,31 @@ def create_app(
 
         registry = load_registry()
         return registry.model_dump()
+
+    @app.post(
+        "/api/v1/models/shadow/capture",
+        dependencies=[require_operator_auth, limit_sync_admin],
+    )
+    def capture_shadow_predictions(
+        game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD opcional."),
+        model_id: str | None = Query(default=None, description="ID del candidato sombra opcional."),
+    ) -> dict[str, Any]:
+        """Capture pregame shadow predictions alongside active model (0 paid API calls)."""
+        _assert_storage_writable()
+        ref_date = (game_date or _now_nba_et().date().isoformat())[:10]
+        try:
+            summary = _run_shadow_capture_for_date(game_date_str=ref_date, model_id=model_id)
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        op_gen = None
+        if summary.get("captured_runs", 0) > 0:
+            op_gen = hf_sync.mark_dirty("shadow_capture", critical=False)
+        persistence = _confirm_durable_sync(
+            commit_message=f"Shadow capture ({ref_date})",
+            target_generation=op_gen,
+            critical=False,
+        )
+        return {**summary, "persistence": persistence}
 
     @app.get(
         "/api/v1/models/shadow/compare",
@@ -2510,6 +2622,35 @@ def create_app(
         with duckdb.connect(str(db_path), read_only=True) as con:
             return read_shadow_comparisons(
                 con, game_date=game_date, model_id=model_id, stat=stat, limit=limit
+            )
+
+    @app.get(
+        "/api/v1/models/shadow/grade",
+        dependencies=[require_user_auth],
+    )
+    def get_shadow_grade(
+        model_id: str | None = None,
+        window_start_date: str | None = None,
+        window_end_date: str | None = None,
+    ) -> dict[str, Any]:
+        """Read-only prospective grading summary for shadow candidate."""
+        import duckdb
+
+        from nba_stats.ml.registry import load_registry
+        from nba_stats.ml.shadow import grade_prospective_shadow
+
+        registry = load_registry()
+        target_id = model_id or (registry.shadow_model_ids[0] if registry.shadow_model_ids else registry.active_model_id)
+        db_path = cfg.duckdb_path
+        if not db_path.exists():
+            return {"model_id": target_id, "counts": {"captured_player_games": 0}}
+        with duckdb.connect(str(db_path), read_only=True) as con:
+            return grade_prospective_shadow(
+                con,
+                target_id,
+                window_start_date=window_start_date,
+                window_end_date=window_end_date,
+                bootstrap_replicas=500,
             )
 
     @app.post(

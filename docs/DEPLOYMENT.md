@@ -141,3 +141,30 @@ Rama `release/phase-0-final`: merges storage ? quality gates ? release, sin conf
 ## Cierre de evidencias pendientes de Fase 0
 
 Base `4200904`, rama `release/phase-0-final`, Draft PR #8. Candidato de código y OCI verificado en `b57dd7e5a051c5d3d80fc95a586b2a54222f1ffe` (CI [47175077407](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47175077407) y OCI [47175077371](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47175077371), digest `sha256:43a084cb08c90cfb627d7afa589c7cd681c013a1205f0df66bc4312c58312301`, artifact `15762499504` con expiración `2027-01-02T19:05:22Z`). Ver [informe y matriz](reports/2026-12-03-phase-0-evidence-closure.md), [protocolo físico](reports/2026-12-03-pwa-physical-protocol.md), [inventario operativo](reports/2026-12-03-phase-0-operational-inventory.md) (**actualizado en vivo solo lectura 2026-12-03:** Cloud Run `nba-stats-api-00028-lob` en `project-ef97d99c-fa46-42c1-80d`/`us-central1` con `2 vCPU / 2 GiB`, `minScale=0`, `maxScale=1`; Artifact Registry `cloud-run-source-deploy` con 20 imágenes / 4,43 GiB; Cloud Scheduler deshabilitado; HF `gonzalo-agostino/nba-stats-data` @ `5d443e40`, `18,36 MB`, migraciones `001`/`002`, SHA-256 verificado), [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md) (**Aceptado temporalmente y condicionado** el 2026-12-03) y script reproducible [`scripts/rehearse_adr0002_recovery.py`](../scripts/rehearse_adr0002_recovery.py). DEPLOY-02 sigue NO-GO / deuda operativa abierta. Pendiente del propietario: verificación puntual en Vercel Web UI + `keepalive-and-sync.yml` en GitHub Web, pruebas físicas PWA y autorización explícita de Artifact Registry/merge/despliegue. No se cierra Fase 0, no hubo merge ni despliegue. Este estado amplía, sin borrar, los hallazgos y evidencias históricos.
+
+
+---
+
+## Recuperación del candidato Fase 1.5 y despliegue coordinado (Fases 1.1–1.5)
+
+### 1. Recuperación verificada del candidato en cualquier computadora
+
+El candidato inmutable `lgbm-v1-phase14-20261123` está publicado en el dataset privado `gonzalo-agostino/nba-stats-data` bajo el prefijo `artifacts/candidates/lgbm-v1-phase14-20261123/` en el commit remoto **`50fffc839eb85fc723fdbf31ff70b65676ae92e5`** (`parent_commit: e10c075614d58e5be6da9f7b1fc81a2b14093f3c`, con 13/13 archivos productivos verificados sin cambios).
+
+Para descargarlo y verificar los 11 archivos + `cohort_manifest.json` por SHA-256 desde otra máquina (requiere token HF de solo lectura):
+
+```powershell
+uv run python -m scripts.package_candidate_model download lgbm-v1-phase14-20261123 <directorio-fuera-del-repo> --revision 50fffc839eb85fc723fdbf31ff70b65676ae92e5
+```
+
+### 2. Despliegue coordinado Cloud Run + Vercel (legado activo, candidato sombra)
+
+- **Vercel:** despliega automáticamente el frontend (incluida la pestaña experimental **Sombra**) al integrar `feat/ml-model-versioning` en `main`.
+- **Cloud Run (`nba-stats-api`, `project-ef97d99c-fa46-42c1-80d`, `us-central1`):** ejecutar desde una máquina con `gcloud` autenticado o Cloud Shell (esta PC de oficina no tiene `gcloud` instalado), manteniendo estrictamente:
+  - `legacy-prod-20261126` activo (`artifacts/models/` sin cambios).
+  - `lgbm-v1-phase14-20261123` aislado en modo sombra (descargado bajo `artifacts/candidates/lgbm-v1-phase14-20261123/` y verificado por SHA-256 al primer uso).
+  - `2 vCPU / 2 GiB`, `minScale=0`, `maxScale=1`, escritor único, `STORAGE_SYNC_BUDGET_SECONDS=120`, `AUTO_SYNC_ENABLED=false`, `STORAGE_REQUIRE_MANIFEST=true`, `STORAGE_ALLOW_EMPTY_BOOTSTRAP=false`.
+  - Ante cualquier incidencia de persistencia, aplicar [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md) sin restaurar snapshots viejos.
+- **Inicio del modo sombra tras desplegar Cloud Run:**
+  1. Verificar `GET /api/v1/models/registry` (confirma `active_model_id: legacy-prod-20261126`, `shadow_model_ids: ["lgbm-v1-phase14-20261123"]`).
+  2. Disparar `POST /api/v1/models/shadow/capture` (o `workflow_dispatch` en `keepalive-and-sync.yml` con `run_shadow=true`, 0 créditos pagos) antes del tipoff y verificar resultados en la pestaña **Sombra** de Vercel (`GET /api/v1/models/shadow/compare` y `GET /api/v1/models/shadow/grade`).

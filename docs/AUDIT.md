@@ -3,7 +3,7 @@
 ## Seguimiento Fase 1.5 (2026-12-04 ART)
 
 - **Cierre 1.4 (`d9affcb`, integrado en `main` @ `9231ea8`):** se corrigió la referencia de holdout para usar el baseline congelado en desarrollo (`fixed_reference_by_stat`), se reforzó el embargo calendario en selección interna y OOF, y se etiquetó explícitamente el universo ex-post de `budget`.
-- **Gobernanza y aislamiento de candidato (`feat/ml-model-versioning`):** registro versionado con verificación SHA-256 *fail-closed*, empaquetado inmutable separado de `data/warehouse/` y `artifacts/models/`, modo sombra sobre `prediction_runs`/`prediction_snapshots` (`source='shadow_candidate'`) sin alterar `tracked_picks` ni ROI, y endpoints read-only autenticados. Sin cambios productivos ni escrituras en HF. [Informe de Fase 1.5](reports/2026-12-04-phase-1.5-model-versioning.md).
+- **Gobernanza, publicación inmutable y modo sombra (`feat/ml-model-versioning`):** candidato `lgbm-v1-phase14-20261123` publicado en HF privado (`50fffc839eb85fc723fdbf31ff70b65676ae92e5`, CAS `parent_commit=e10c0756`, 13/13 archivos productivos intactos, 11/11 + `cohort_manifest.json` verificados tras descarga). Corregidos los 7 hallazgos de modo sombra (temporalidad pre-tipoff, comparación emparejada con bootstrap, deduplicación determinista, rachas de jornadas NBA consecutivas, verificación real de capturas de lesiones, separación de boxscore incompleto/pendiente/DNP/ausencia desconocida y persistencia transaccional), conectado operativamente a `POST /api/v1/models/shadow/capture`, hook no bloqueante en `/api/v1/props/snapshot` y pestaña **Sombra** en Vercel. [Informe de Fase 1.5](reports/2026-12-04-phase-1.5-model-versioning.md).
 
 ## Seguimiento Fase 1.4 (2026-12-04 ART)
 

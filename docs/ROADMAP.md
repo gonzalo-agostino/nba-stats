@@ -25,7 +25,7 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 1.2 | Eliminación de Data Leakage | Integrada en `main` vía PR #11 (`fa57a37`); aproximación por fecha para boxscores legados | P0 |
 | 1.3 | Feature Builder unificado | Integrada en `main` vía PR #12 (`20eefe7`) con contrato `nba-pregame-v1`, lector legado y paridad sintética | P1 |
 | 1.4 | Validación temporal y baselines | Integrada en `main` (`9231ea8`) tras revisión focalizada y CI verde (`d9affcb`) | P1 |
-| 1.5 | Versionado y reentrenamiento | Implementada y validada localmente en `feat/ml-model-versioning` (registro, empaquetado inmutable en seco, selección por stat, modo sombra y endpoints read-only); publicación HF y despliegue pendientes de autorización | P1 |
+| 1.5 | Versionado y reentrenamiento | Implementada en `feat/ml-model-versioning`; candidato `lgbm-v1-phase14-20261123` publicado inmutablemente en HF privado (`50fffc83`), modo sombra operativo y vista experimental Vercel listos; despliegue Cloud Run pendiente de consola `gcloud` | P1 |
 | 1.6 | Distribuciones predictivas | Planificada | P1 |
 | 1.7 | Calibración de probabilidades | Planificada | P1 |
 | 2.1 | Backtesting Lab | Planificada | P2 |

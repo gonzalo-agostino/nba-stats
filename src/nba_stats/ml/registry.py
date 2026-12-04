@@ -53,6 +53,8 @@ class ModelRegistryEntry(BaseModel):
     train_rows: int | None = None
     selected_iterations: dict[str, int] = Field(default_factory=dict)
     artifact_location: str
+    artifact_remote_commit: str | None = None
+    internal_embargo_policy: str | None = None
     artifact_sha256: dict[str, str]
     metrics_development: dict[str, dict[str, Any]] = Field(default_factory=dict)
     metrics_holdout: dict[str, dict[str, Any]] = Field(default_factory=dict)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import duckdb
@@ -119,7 +119,9 @@ def test_verify_artifact_directory_and_package_staging_dry_run(tmp_path: Path) -
     assert (staging / "candidate_manifest.json").exists()
     assert (staging / "SHA256SUMS.txt").exists()
 
-    pub = publish_bundle_to_hf(staging, "lgbm-v1-phase14-20261123", confirm_hf_write=False)
+    pub = publish_bundle_to_hf(
+        staging, "lgbm-v1-phase14-20261123", confirm_hf_write=False, registry_path=reg_path
+    )
     assert pub["published"] is False
     assert pub["dry_run"] is True
 
@@ -149,6 +151,7 @@ def test_shadow_mode_persists_in_pit_history_grades_strata_and_serves_readonly_a
     cand_entry = load_registry().get_model("lgbm-v1-phase14-20261123")
 
     cutoff = datetime(2025, 12, 5, 14, 0, tzinfo=UTC)
+    tipoff = cutoff + timedelta(hours=4)
     context = PregameContext(
         game_id="G0018",
         boundary=HistoryBoundary.build("2025-12-05", cutoff),
@@ -159,42 +162,121 @@ def test_shadow_mode_persists_in_pit_history_grades_strata_and_serves_readonly_a
         players=((101, "Star Center"), (102, "Guard Sidekick"), (999999, "DNP Bench")),
     )
     with duckdb.connect(str(settings.duckdb_path)) as con:
+        # Make team total minutes >= 235 for G0018 team 1 so boxscore is complete
+        con.execute("UPDATE player_game_logs SET min = 120.0 WHERE game_id = 'G0018' AND team_id = 1")
+        # 1. Valid prospective run before tipoff
         res1 = run_shadow_comparison(
             con,
             sim,
             cand_entry,
             context,
-            active_projections={101: {"min": 32.0, "pts": 20.0, "pra": 35.0}},
+            active_projections={
+                101: {"min": 32.0, "pts": 20.0, "pra": 35.0},
+                102: {"min": 28.0, "pts": 15.0, "pra": 25.0},
+            },
+            tipoff_utc=tipoff,
+            game_status="SCHEDULED",
+            retrospective=False,
             experimental_variant="budget",
             persist=True,
+            generated_at_override=cutoff,
         )
         assert res1["experimental"] is True
         assert res1["not_included_in_official_picks"] is True
+        assert res1["prospective_eligible"] is True
         assert res1["persisted"] is True
         assert res1["rotation_policy"] == "raw"
 
-        # Replay is idempotent
+        # 2. Replay at same cutoff is idempotent
         res2 = run_shadow_comparison(
-            con, sim, cand_entry, context, experimental_variant="budget", persist=True
+            con,
+            sim,
+            cand_entry,
+            context,
+            tipoff_utc=tipoff,
+            game_status="SCHEDULED",
+            experimental_variant="budget",
+            persist=True,
+            generated_at_override=cutoff,
         )
         assert res2["persisted"] is False
         assert res2["run_id"] == res1["run_id"]
 
-        # Read back shadow comparisons
+        # 3. Second valid pregame cutoff (later before tipoff) must be deduplicated deterministically
+        later_cutoff = cutoff + timedelta(hours=1)
+        ctx_later = PregameContext(
+            game_id="G0018",
+            boundary=HistoryBoundary.build("2025-12-05", later_cutoff),
+            season="2025-26",
+            team_id=1,
+            opponent_id=2,
+            is_home=True,
+            players=((101, "Star Center"), (102, "Guard Sidekick"), (999999, "DNP Bench")),
+        )
+        res_later = run_shadow_comparison(
+            con,
+            sim,
+            cand_entry,
+            ctx_later,
+            active_projections={
+                101: {"min": 32.0, "pts": 20.0, "pra": 35.0},
+                102: {"min": 28.0, "pts": 15.0, "pra": 25.0},
+            },
+            tipoff_utc=tipoff,
+            game_status="SCHEDULED",
+            persist=True,
+            generated_at_override=later_cutoff,
+        )
+        assert res_later["persisted"] is True
+
+        # 4. Post-tipoff / retrospective run must NEVER be counted as prospective
+        post_cutoff = tipoff + timedelta(hours=1)
+        ctx_post = PregameContext(
+            game_id="G0018",
+            boundary=HistoryBoundary.build("2025-12-05", post_cutoff),
+            season="2025-26",
+            team_id=1,
+            opponent_id=2,
+            is_home=True,
+            players=((101, "Star Center"),),
+        )
+        res_post = run_shadow_comparison(
+            con,
+            sim,
+            cand_entry,
+            ctx_post,
+            tipoff_utc=tipoff,
+            game_status="FINAL",
+            retrospective=True,
+            injury_capture_id="00000000-0000-0000-0000-000000000001",
+            persist=True,
+            generated_at_override=post_cutoff,
+        )
+        assert res_post["prospective_eligible"] is False
+        assert res_post["injury_capture_verified"] is False
+        assert res_post["injury_capture_id"] is None
+
+        # Read back deduplicated shadow comparisons
         view = read_shadow_comparisons(con, model_id=cand_entry.model_id)
         assert view["experimental"] is True
         assert view["count"] > 0
 
-        # Grade prospective shadow separating played vs DNP
-        grade = grade_prospective_shadow(con, cand_entry.model_id)
-        assert grade["strata_counts"]["played"] >= 1
-        assert grade["strata_counts"]["dnp_or_absent"] >= 1
-        assert grade["progress"]["observed_dates"] == 1
+        # Grade prospective shadow: deduplicated, excludes post-tipoff, separates played vs unknown_absence, paired + bootstrap
+        grade = grade_prospective_shadow(con, cand_entry.model_id, bootstrap_replicas=50)
+        assert grade["counts"]["excluded_non_prospective_snapshots"] > 0
+        assert grade["counts"]["deduplicated_prospective_snapshots"] < grade["counts"]["raw_snapshots"]
+        assert grade["strata_counts"]["played"] >= 2
+        assert grade["strata_counts"]["unknown_absence"] >= 1
+        assert grade["progress"]["consecutive_nba_dates"] >= 1
         assert "pts" in grade["metrics_played"]
+        assert "candidate" in grade["metrics_played"]["pts"]["methods"]
+        assert "active" in grade["metrics_played"]["pts"]["methods"]
+        assert grade["metrics_played"]["pts"]["methods"]["candidate"]["mae_ci95"] is not None
 
-    # Verify authenticated read-only endpoints in FastAPI app
+    # Verify authenticated read-only & capture endpoints in FastAPI app
     app = create_app(settings=settings, enable_scheduler=False)
     client = TestClient(app)
-    # Without auth -> 401
     assert client.get("/api/v1/models/registry").status_code == 401
     assert client.get("/api/v1/models/shadow/compare").status_code == 401
+    assert client.get("/api/v1/models/shadow/grade").status_code == 401
+    assert client.post("/api/v1/models/shadow/capture").status_code == 401

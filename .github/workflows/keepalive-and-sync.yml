@@ -19,6 +19,11 @@ on:
         required: false
         default: "false"
         type: boolean
+      run_shadow:
+        description: "Capture pre-game shadow model predictions (0 paid API credits)"
+        required: false
+        default: "false"
+        type: boolean
 
 jobs:
   ping-and-sync:
@@ -83,3 +88,21 @@ jobs:
           echo "Pre-warming Prop Board cache..."
           curl -fsS --max-time 120 "$URL/api/v1/props/board" > /dev/null
           echo "Board cache warmed."
+
+      - name: Pre-game shadow capture (0 paid API credits, when snapshot not run)
+        if: >-
+          github.event_name == 'workflow_dispatch' &&
+          inputs.run_shadow == true &&
+          inputs.run_snapshot != true
+        env:
+          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+          CRON_API_TOKEN: ${{ secrets.CRON_API_TOKEN }}
+        run: |
+          if [ -z "$BACKEND_URL" ] || [ -z "$CRON_API_TOKEN" ]; then
+            echo "Falta configurar BACKEND_URL o CRON_API_TOKEN en GitHub"
+            exit 1
+          fi
+          URL="${BACKEND_URL%/}"
+          echo "Running pre-game shadow capture at $URL/api/v1/models/shadow/capture ..."
+          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "$URL/api/v1/models/shadow/capture"
+          echo ""
