@@ -120,7 +120,6 @@ def test_reproducible_prediction_real_features_parity_and_cache_dedup(
     req = ScenarioRequest(
         player_name="Jamal Murray",
         opponent_team="LAL",
-        out_players=["Nikola Jokić"],
         is_home=True,
     )
     res_plain = sim_plain.simulate(req, game_date="2026-01-15")
@@ -946,6 +945,10 @@ def test_replay_uses_scoped_roster_boxscores_and_intraday_cache(trained_template
     assert manual.injury_evidence == "scenario"
     assert manual.out_players_resolved
     assert manual.team_id == 1
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM prediction_runs").fetchone() == (0,)
+    sim.simulate(ScenarioRequest(player_name="Jamal Murray", opponent_team="LAL", out_players=["Nikola Jokic"]))
+    sim.simulate_team(1, 2, out_player_ids=[101], include_shap=False)
     with duckdb.connect(str(cfg.duckdb_path)) as con:
         assert con.execute("SELECT count(*) FROM prediction_runs").fetchone() == (0,)
     live = sim.simulate(req)

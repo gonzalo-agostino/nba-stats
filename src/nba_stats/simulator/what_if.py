@@ -1461,7 +1461,11 @@ class WhatIfSimulator:
             wowy_context=wowy_ctx,
             opponent_defense=opp_def_ctx,
         )
-        run_meta = None if replay else self._persist_prediction_run(
+        hypothetical_run = not live_injuries and bool(
+            request.out_players or request.opponent_out_players
+            or request.is_back_to_back or request.rest_days is not None
+        )
+        run_meta = None if replay or hypothetical_run else self._persist_prediction_run(
             run_id=run_id or str(uuid.uuid4()),
             source=source,
             game_id=game_id,
@@ -2422,7 +2426,10 @@ class WhatIfSimulator:
             "history_basis": "nba_date_approximation" if boundary is not None else "live",
             "injury_evidence": "confirmed_out_only" if replay_injuries else "scenario",
         }
-        if active_meta and not replay:
+        hypothetical_run = not live_injuries and bool(
+            out_id_set or opp_out_id_set or is_back_to_back
+        )
+        if active_meta and not replay and not hypothetical_run:
             run_meta = self._persist_prediction_run(
                 run_id=run_id or str(uuid.uuid4()),
                 source=source,
