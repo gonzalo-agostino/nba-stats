@@ -6,6 +6,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Download,
+  FlaskConical,
   Layers,
   LayoutGrid,
   Loader2,
@@ -58,6 +59,7 @@ import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { PerformanceView } from "@/components/PerformanceView";
 import { PlayerDetailModal } from "@/components/PlayerDetailModal";
 import { PropsBoardView } from "@/components/PropsBoardView";
+import { ShadowCompareView } from "@/components/ShadowCompareView";
 import { SlateRadarView } from "@/components/SlateRadarView";
 import { TeamBoxscoreTable, type StatViewMode } from "@/components/TeamBoxscoreTable";
 import { cn, formatSigned } from "@/lib/utils";
@@ -70,7 +72,7 @@ function shiftIsoDate(isoDate: string, deltaDays: number): string {
 
 export function App() {
   const [darkMode, setDarkMode] = useState(true);
-  const [activeTab, setActiveTab] = useState<"props" | "games" | "performance" | "chat">("props");
+  const [activeTab, setActiveTab] = useState<"props" | "games" | "performance" | "chat" | "shadow">("props");
   const [syncVersion, setSyncVersion] = useState(0);
   const [installPrompt, setInstallPrompt] = useState<
     (Event & { prompt: () => Promise<void>; userChoice: Promise<{ outcome: string }> }) | null
@@ -670,6 +672,19 @@ export function App() {
               >
                 <MessageSquare className="h-3 w-3" />
                 Chat IA
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("shadow")}
+                className={cn(
+                  "inline-flex items-center gap-1 rounded px-2.5 font-medium transition-colors cursor-pointer",
+                  activeTab === "shadow"
+                    ? "bg-amber-500 text-slate-950 font-semibold"
+                    : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                )}
+              >
+                <FlaskConical className="h-3 w-3" />
+                Sombra
               </button>
             </div>
 
@@ -1450,6 +1465,10 @@ export function App() {
         <div className={cn(activeTab === "chat" ? "block" : "hidden")}>
           <ChatCopilot activeDate={slateDate || undefined} />
         </div>
+
+        {activeTab === "shadow" && (
+          <ShadowCompareView activeDate={slateDate || undefined} />
+        )}
       </div>
 
       {/* Dedicated Player Detail Modal (headshot, 13 stats, splits, 15 game logs, AI) */}
@@ -1516,13 +1535,14 @@ export function App() {
         aria-label="Navegación principal"
         className="fixed inset-x-0 bottom-0 z-40 border-t border-[var(--border-hairline)] bg-[var(--bg-panel)]/95 backdrop-blur-md pb-[env(safe-area-inset-bottom)] sm:hidden"
       >
-        <div className="grid h-14 grid-cols-4">
+        <div className="grid h-14 grid-cols-5">
           {(
             [
               { id: "props", label: "Props", icon: BarChart3 },
               { id: "games", label: "Partidos", icon: LayoutGrid },
               { id: "performance", label: "Win Rate", icon: Trophy },
               { id: "chat", label: "Chat IA", icon: MessageSquare },
+              { id: "shadow", label: "Sombra", icon: FlaskConical },
             ] as const
           ).map((tab) => {
             const Icon = tab.icon;

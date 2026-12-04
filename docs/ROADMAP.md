@@ -24,8 +24,8 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 1.1 | Corrección de What-If y WOWY | Integrada en `main` vía PR #13 (`a27355e`); ablaciones reales evaluadas en 1.4 | P1 |
 | 1.2 | Eliminación de Data Leakage | Integrada en `main` vía PR #11 (`fa57a37`); aproximación por fecha para boxscores legados | P0 |
 | 1.3 | Feature Builder unificado | Integrada en `main` vía PR #12 (`20eefe7`) con contrato `nba-pregame-v1`, lector legado y paridad sintética | P1 |
-| 1.4 | Validación temporal y baselines | Implementada y ejecutada sobre snapshot real congelado (`e10c0756`) en `feat/ml-temporal-evaluation`; pendiente de revisión, PR y validación prospectiva | P1 |
-| 1.5 | Versionado y reentrenamiento | Planificada | P1 |
+| 1.4 | Validación temporal y baselines | Integrada en `main` (`9231ea8`) tras revisión focalizada y CI verde (`d9affcb`) | P1 |
+| 1.5 | Versionado y reentrenamiento | Implementada en `feat/ml-model-versioning`; candidato `lgbm-v1-phase14-20261123` publicado inmutablemente en HF privado (`50fffc83`), modo sombra operativo y vista experimental Vercel listos; despliegue Cloud Run pendiente de consola `gcloud` | P1 |
 | 1.6 | Distribuciones predictivas | Planificada | P1 |
 | 1.7 | Calibración de probabilidades | Planificada | P1 |
 | 2.1 | Backtesting Lab | Planificada | P2 |
@@ -246,6 +246,8 @@ MAE, RMSE, MedAE, Pinball Loss y otras métricas apropiadas para cada objetivo.
 **Criterio de aceptación propuesto:** Folds cronológicos externos intactos, baselines y modelos sobre las mismas filas, reporte por objetivo/segmento/temporada con tamaño muestral y métricas fuera de muestra. No elegir hiperparámetros con el test externo. Mercado solo si hay línea contemporánea comparable.
 
 ### 1.5 — Versionado y reentrenamiento
+
+**Estado al 2026-12-04.** Implementada en `feat/ml-model-versioning` sobre `main` @ `9231ea8`: registro versionado (`configs/model_registry.json`, `src/nba_stats/ml/registry.py`), empaquetado/verificación SHA-256 inmutable en seco (`scripts/package_candidate_model.py`), selección explícita por estadística (`lgbm_v1`, `median_l10` para `STL/BLK`, compuestos coherentes, `3PM` no evaluado), política `raw` por defecto, modo sombra sobre historial Point-in-Time existente (`src/nba_stats/ml/shadow.py`) y endpoints read-only autenticados (`/api/v1/models/registry`, `/api/v1/models/shadow/compare`). Modelo legado permanece activo; publicación privada en HF y despliegue pendientes de autorización. [Informe de Fase 1.5](reports/2026-12-04-phase-1.5-model-versioning.md).
 
 **Prioridad: alta.**
 

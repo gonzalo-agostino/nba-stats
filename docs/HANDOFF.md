@@ -1,10 +1,21 @@
 # Handoff — Estado Actual del Proyecto
 
 > **Última actualización:** 2026-12-04 (UTC-3)
-> **Rama activa de trabajo:** `feat/ml-temporal-evaluation`, desde `main` @ `a27355e`
+> **Rama activa de trabajo:** `feat/ml-model-versioning`, desde `main` @ `9231ea8`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
-## Continuidad vigente — Fase 1.4
+## Continuidad vigente — Fase 1.5
+
+- **1.4 integrada en `main` (`9231ea8`):** revisión focalizada completada en `d9affcb` (baseline de referencia congelado en desarrollo para holdout, embargo calendario interno/OOF y trazabilidad explícita del universo ex-post de `budget`), con 5/5 checks de CI en verde.
+- **1.5 implementada en `feat/ml-model-versioning`:**
+  - Registro versionado (`configs/model_registry.json` + `src/nba_stats/ml/registry.py`) con `legacy-prod-20261126` (`active`) y `lgbm-v1-phase14-20261123` (`shadow`), hashes SHA-256 de los 11 artefactos, versiones de dependencias, políticas de rotación (`raw` principal) y selección por estadística (`median_l10` en `STL/BLK`, `TOV` incierto, `3PM` no evaluado).
+  - Empaquetado inmutable publicado y verificado en HF privado (`gonzalo-agostino/nba-stats-data`, prefijo `artifacts/candidates/lgbm-v1-phase14-20261123/`, commit remoto **`50fffc839eb85fc723fdbf31ff70b65676ae92e5`**, CAS `parent_commit=e10c0756`, 11/11 artefactos + `cohort_manifest.json` verificados tras descarga y 13/13 archivos productivos intactos).
+  - Modo sombra reforzado (7 controles de temporalidad/deduplicación/emparejamiento/lesiones/boxscore/transacciones) conectado operativamente a `POST /api/v1/models/shadow/capture`, hook no bloqueante en `POST /api/v1/props/snapshot`, `GET /api/v1/models/shadow/grade` y pestaña experimental **Sombra** en Vercel (`ShadowCompareView.tsx`).
+  - Informe técnico: [docs/reports/2026-12-04-phase-1.5-model-versioning.md](reports/2026-12-04-phase-1.5-model-versioning.md).
+- **Pendiente de autorización explícita del propietario:** (1) escritura remota del paquete inmutable `artifacts/candidates/lgbm-v1-phase14-20261123/` en HF privado; (2) merge a `main` y despliegue coordinado Cloud Run/Vercel con legado activo y candidato en modo sombra.
+- **Próximas etapas:** publicación autorizada del paquete + inicio de validación prospectiva (14 jornadas / 2.000 filas), en paralelo con **Fase 1.6** (distribuciones predictivas) y **1.7** (calibración).
+
+## Continuidad anterior — Fase 1.4
 
 - **1.1 integrada:** revisión focalizada de [PR #13](https://github.com/gonzalo-agostino/nba-stats/pull/13) (`9b9b2ad`) aprobada (conservación de minutos, escalado único, causalidad, compatibilidad legacy, ausencia de doble contabilización de WOWY y CI verde); integrado en `main` (`a27355e`).
 - **1.4 ejecutada sobre datos reales en `feat/ml-temporal-evaluation`:** snapshot congelado `e10c075614d58e5be6da9f7b1fc81a2b14093f3c` verificado (`21.508.096` B, SHA-256 `bc0698cb...`); manifiesto real materializado fuera del repo (`9ccc9abb...`); 5 folds walk-forward en desarrollo (`n=5.505` principal, 34 jornadas) + sensibilidad embargo `+1` + fit congelado `<= 2026-11-23` evaluado en holdout (`n=1.267`, 7 jornadas) + 5 ablaciones reales + diagnóstico de minutos + bootstrap por jornada (`2.000` réplicas, semilla `20261204`).

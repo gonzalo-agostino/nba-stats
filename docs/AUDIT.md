@@ -1,5 +1,10 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Fase 1.5 (2026-12-04 ART)
+
+- **Cierre 1.4 (`d9affcb`, integrado en `main` @ `9231ea8`):** se corrigió la referencia de holdout para usar el baseline congelado en desarrollo (`fixed_reference_by_stat`), se reforzó el embargo calendario en selección interna y OOF, y se etiquetó explícitamente el universo ex-post de `budget`.
+- **Gobernanza, publicación inmutable y modo sombra (`feat/ml-model-versioning`):** candidato `lgbm-v1-phase14-20261123` publicado en HF privado (`50fffc839eb85fc723fdbf31ff70b65676ae92e5`, CAS `parent_commit=e10c0756`, 13/13 archivos productivos intactos, 11/11 + `cohort_manifest.json` verificados tras descarga). Corregidos los 7 hallazgos de modo sombra (temporalidad pre-tipoff, comparación emparejada con bootstrap, deduplicación determinista, rachas de jornadas NBA consecutivas, verificación real de capturas de lesiones, separación de boxscore incompleto/pendiente/DNP/ausencia desconocida y persistencia transaccional), conectado operativamente a `POST /api/v1/models/shadow/capture`, hook no bloqueante en `/api/v1/props/snapshot` y pestaña **Sombra** en Vercel. [Informe de Fase 1.5](reports/2026-12-04-phase-1.5-model-versioning.md).
+
 ## Seguimiento Fase 1.4 (2026-12-04 ART)
 
 - **Evaluación real sobre snapshot congelado `e10c0756` (manifiesto `9ccc9abb...`):** `lgbm_v1` causal (`nba-pregame-v1`) supera fuera de muestra a todos los baselines (incl. Ridge) en `MIN, PTS, REB, AST, PRA, PR, PA, RA, PF, FGA, FTM`, y supera al modelo legado (referencia descriptiva no-OOS con sesgo `-2,19` en MIN y `-2,57` en PRA en holdout).

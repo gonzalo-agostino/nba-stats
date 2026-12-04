@@ -1468,3 +1468,68 @@ export function sendChatMessages(
     }),
   });
 }
+
+
+export interface ShadowComparisonRow {
+  run_id: string;
+  game_id: string;
+  game_date: string;
+  player_id: number;
+  player_name: string;
+  team_abbreviation: string | null;
+  opponent_abbreviation: string | null;
+  stat: string;
+  candidate_value: number;
+  candidate_minutes: number;
+  active_value: number | null;
+  delta_candidate_minus_active: number | null;
+  model_id: string;
+  feature_contract: string;
+  prediction_cutoff: string;
+  prospective_eligible: boolean;
+  injury_capture_verified: boolean;
+  method: string | null;
+  is_median_not_mean: boolean;
+  rotation_policy: string;
+  actual_value: number | null;
+  actual_minutes: number | null;
+}
+
+export interface ShadowCompareResponse {
+  experimental: boolean;
+  not_included_in_official_picks: boolean;
+  dedup_rule?: string;
+  count: number;
+  rows: ShadowComparisonRow[];
+}
+
+export interface ModelRegistrySummary {
+  schema_version: number;
+  active_model_id: string;
+  shadow_model_ids: string[];
+  models: Record<string, { model_id: string; status: string; feature_contract: string }>;
+}
+
+export function fetchModelRegistry(): Promise<ModelRegistrySummary> {
+  return requestJson<ModelRegistrySummary>("/api/v1/models/registry");
+}
+
+export function fetchShadowComparisons(params?: {
+  gameDate?: string;
+  stat?: string;
+  limit?: number;
+}): Promise<ShadowCompareResponse> {
+  const qs = new URLSearchParams();
+  if (params?.gameDate) qs.set("game_date", params.gameDate);
+  if (params?.stat) qs.set("stat", params.stat);
+  if (params?.limit) qs.set("limit", String(params.limit));
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<ShadowCompareResponse>(`/api/v1/models/shadow/compare${suffix}`);
+}
+
+export function triggerShadowCapture(gameDate?: string): Promise<Record<string, unknown>> {
+  const suffix = gameDate ? `?game_date=${encodeURIComponent(gameDate)}` : "";
+  return requestJson<Record<string, unknown>>(`/api/v1/models/shadow/capture${suffix}`, {
+    method: "POST",
+  });
+}
