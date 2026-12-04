@@ -364,7 +364,12 @@ class DiscreteCountModel:
         mask = np.isfinite(y_true) & np.isfinite(mu_pred)
         y = np.rint(np.clip(y_true[mask], 0.0, None))
         mu = np.clip(mu_pred[mask], 1e-3, None)
-        max_k = max(15, int(np.max(y)) + 10) if len(y) else 25
+        max_mu = float(np.max(mu)) if len(mu) else 10.0
+        max_k = max(
+            25,
+            int(np.max(y)) + 15 if len(y) else 25,
+            math.ceil(max_mu + 8.0 * math.sqrt(max_mu + 1.0)),
+        )
 
         if family == "count_poisson":
             return cls(stat=stat, family=family, alpha=0.0, zero_inflation=0.0, max_k=max_k)
@@ -529,9 +534,15 @@ def pinball_loss(y_true: np.ndarray, q_pred: np.ndarray, alpha: float) -> float:
 
 
 def crps_from_quantiles(y_true: np.ndarray, q_matrix: np.ndarray) -> float:
-    """Trapezoidal approximation of CRPS from predicted quantiles (twice average pinball loss)."""
-    losses = [pinball_loss(y_true, q_matrix[:, j], q) for j, q in enumerate(QUANTILE_LEVELS)]
-    return float(2.0 * np.mean(losses))
+    """Proper trapezoidal integration of CRPS = 2 * integral_0^1 Pinball(q) dq on non-uniform quantiles."""
+    losses = np.array(
+        [pinball_loss(y_true, q_matrix[:, j], q) for j, q in enumerate(QUANTILE_LEVELS)],
+        dtype="float64",
+    )
+    # Include boundary endpoints q=0 and q=1 where pinball loss -> 0
+    qs = np.concatenate([[0.0], np.asarray(QUANTILE_LEVELS, dtype="float64"), [1.0]])
+    ls = np.concatenate([[0.0], losses, [0.0]])
+    return float(2.0 * np.trapezoid(ls, qs))
 
 
 def crps_from_pmfs(y_true: np.ndarray, pmfs: Sequence[np.ndarray]) -> float:

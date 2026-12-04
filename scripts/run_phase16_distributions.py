@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import sys
 import time
 import tracemalloc
 from datetime import UTC, datetime, timedelta
@@ -16,6 +17,8 @@ import joblib
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+import scipy
+import sklearn
 
 from nba_stats.config import (
     FeaturesConfig,
@@ -42,6 +45,7 @@ from nba_stats.ml.distributions import (
 )
 from nba_stats.ml.phase14_evaluation import (
     _fit_before_block_embargoed,
+    _generate_causal_oof_minutes_embargoed,
     compute_causal_roles_and_game_types,
     fit_and_predict_lgbm_v1,
 )
@@ -49,6 +53,16 @@ from nba_stats.ml.phase14_evaluation import (
 COUNT_STATS = ("stl", "blk", "tov", "fg3m", "reb", "ast")
 QUANTILE_STATS = ("min", "pts", "reb", "ast", "fg3m")
 EVAL_BASE_STATS = ("min", "pts", "reb", "ast", "stl", "blk", "tov", "fg3m")
+DEFAULT_SYNTHETIC_LINES: dict[str, float] = {
+    "min": 20.5,
+    "pts": 10.5,
+    "reb": 3.5,
+    "ast": 2.5,
+    "stl": 0.5,
+    "blk": 0.5,
+    "tov": 1.5,
+    "fg3m": 1.5,
+}
 
 
 def _fit_quantile_lgbm(
@@ -60,8 +74,8 @@ def _fit_quantile_lgbm(
     embargo_days: int = 1,
     n_jobs: int = 4,
     random_state: int = 42,
-) -> np.ndarray:
-    """Fit causal LightGBM quantile regressors for all 9 QUANTILE_LEVELS with monotone rearrangement."""
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Fit causal LightGBM quantile regressors for all 9 QUANTILE_LEVELS and return (preds, models)."""
     known = train_df[target_col].notna()
     hist = train_df.loc[known]
     dates = sorted(hist["game_date"].unique())
@@ -71,6 +85,7 @@ def _fit_quantile_lgbm(
     val_mask = hist["game_date"] >= first_val
 
     q_preds = np.zeros((len(eval_df), len(QUANTILE_LEVELS)), dtype="float64")
+    q_models: dict[str, Any] = {}
     upper = 48.0 if target_col == "target_min" else None
 
     for j, alpha in enumerate(QUANTILE_LEVELS):
@@ -97,19 +112,21 @@ def _fit_quantile_lgbm(
             tuner.fit(
                 hist.loc[fit_mask, features],
                 hist.loc[fit_mask, target_col],
-                eval_set=[(hist.loc[val_mask, features], hist.loc[val_mask, target_col])],
+                eval_X=hist.loc[val_mask, features],
+                eval_y=hist.loc[val_mask, target_col],
                 callbacks=[lgb.early_stopping(35, verbose=False)],
             )
             iters = int(tuner.best_iteration_ or iters)
         model = lgb.LGBMRegressor(**{**params, "n_estimators": iters})
         model.fit(hist[features], hist[target_col])
         q_preds[:, j] = np.clip(model.predict(eval_df[features]), 0.0, upper)
+        q_models[f"q{alpha:.3f}"] = model
 
-    return np.maximum.accumulate(q_preds, axis=1)
+    return np.maximum.accumulate(q_preds, axis=1), q_models
 
 
 def _attach_fg3m_target_and_ewma(con: duckdb.DuckDBPyConnection, df: pd.DataFrame) -> pd.DataFrame:
-    """Attach causal fg3m target and strictly-prior fg3m_ewma_10 (not in v1 109 features)."""
+    """Attach causal fg3m target and strictly prior-date fg3m_ewma_10 (excluding entire target date)."""
     fg3_rows = con.execute(
         """
         SELECT game_id, player_id, game_date, fg3m AS target_fg3m
@@ -118,10 +135,17 @@ def _attach_fg3m_target_and_ewma(con: duckdb.DuckDBPyConnection, df: pd.DataFram
         ORDER BY player_id, game_date, game_id
         """
     ).fetchdf()
-    fg3_rows["fg3m_ewma_10"] = (
-        fg3_rows.groupby("player_id")["target_fg3m"]
-        .transform(lambda s: s.shift(1).ewm(span=10, adjust=False, min_periods=1).mean())
-    )
+    fg3_rows["game_date"] = pd.to_datetime(fg3_rows["game_date"]).dt.normalize()
+    ewma_vals = np.full(len(fg3_rows), np.nan, dtype="float64")
+    for _pid, grp in fg3_rows.groupby("player_id", sort=False):
+        dates_arr = grp["game_date"].to_numpy()
+        ewm_series = grp["target_fg3m"].ewm(span=10, adjust=False, min_periods=1).mean().to_numpy()
+        idxs = grp.index.to_numpy()
+        for row_i, gdate in zip(idxs, dates_arr, strict=True):
+            prior_pos = int(np.searchsorted(dates_arr, gdate, side="left"))
+            if prior_pos > 0:
+                ewma_vals[row_i] = float(ewm_series[prior_pos - 1])
+    fg3_rows["fg3m_ewma_10"] = ewma_vals
     return df.merge(
         fg3_rows[["game_id", "player_id", "target_fg3m", "fg3m_ewma_10"]],
         on=["game_id", "player_id"],
@@ -137,8 +161,8 @@ def _fit_and_predict_fg3m(
     *,
     embargo_days: int = 1,
     n_jobs: int = 4,
-) -> tuple[np.ndarray, int]:
-    """Fit causal Poisson LightGBM for 3PM (fg3m) on stage2 features + fg3m_ewma_10."""
+) -> tuple[np.ndarray, int, Any]:
+    """Fit causal Poisson LightGBM for 3PM (fg3m) on causal OOF pred_min + stage2 features + fg3m_ewma_10."""
     cols = [*stage2_cols, "fg3m_ewma_10"]
     params = {
         "objective": "poisson",
@@ -161,16 +185,17 @@ def _fit_and_predict_fg3m(
         train_df, cols, train_df["target_fg3m"], params, embargo_days=embargo_days
     )
     preds = np.clip(model.predict(eval_df[cols]), 0.0, None)
-    return preds.astype("float64"), iters
+    return preds.astype("float64"), iters, model
 
 
 def _threshold_lines_for_stat(df: pd.DataFrame, stat: str) -> np.ndarray:
-    """Construct strictly pregame half-point lines floor(ewma_10) + 0.5 for preliminary Brier/LogLoss."""
+    """Construct strictly pregame synthetic half-point lines using predefined constant fallback (zero block stats)."""
     ewma_col = f"{stat}_ewma_10"
+    fallback = DEFAULT_SYNTHETIC_LINES.get(stat, 1.5)
     if ewma_col in df.columns:
-        base = df[ewma_col].fillna(df[ewma_col].median()).to_numpy(dtype="float64")
+        base = df[ewma_col].fillna(fallback).to_numpy(dtype="float64")
     else:
-        base = np.full(len(df), 0.5 if stat in {"stl", "blk"} else 1.5, dtype="float64")
+        base = np.full(len(df), fallback, dtype="float64")
     return np.floor(np.clip(base, 0.0, None)) + 0.5
 
 
@@ -197,11 +222,18 @@ def run_phase16_evaluation(
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     with snapshot_path.open("rb") as fh:
         snap_sha = hashlib.file_digest(fh, "sha256").hexdigest()
+    with manifest_path.open("rb") as fh:
+        manifest_sha = hashlib.file_digest(fh, "sha256").hexdigest()
     if manifest.get("source_sha256") and manifest["source_sha256"] != snap_sha:
         raise ValueError("Snapshot SHA-256 mismatch.")
 
+    expected_cfg_sha = config_fingerprint(features_cfg)
     if cached_features_path and cached_features_path.exists():
         full_df = pd.read_parquet(cached_features_path)
+        contracts = full_df["feature_contract"].drop_duplicates().tolist() if "feature_contract" in full_df else []
+        cfg_shas = full_df["features_config_sha256"].drop_duplicates().tolist() if "features_config_sha256" in full_df else []
+        if contracts != [FEATURE_CONTRACT] or cfg_shas != [expected_cfg_sha]:
+            raise ValueError("Cached features Parquet contract/config SHA-256 mismatch.")
     else:
         with duckdb.connect(str(snapshot_path), read_only=True) as con:
             con.execute(f"SET threads TO {max(1, n_jobs)}")
@@ -252,27 +284,38 @@ def run_phase16_evaluation(
 
     # Fit causal point models (with embargo_days=1 internal/OOF!) on base_fit -> predict on cal_oof
     cal_preds, _, _ = fit_and_predict_lgbm_v1(base_fit, cal_oof, training_cfg, stage1_cols, embargo_days=1)
-    base_fit_fg3 = base_fit.assign(pred_min=base_fit["min_ewma_10"].fillna(20.0))
-    cal_oof_fg3 = cal_oof.assign(pred_min=cal_preds["min"].to_numpy())
-    cal_preds["fg3m"], _ = _fit_and_predict_fg3m(base_fit_fg3, cal_oof_fg3, stage2_cols, embargo_days=1, n_jobs=n_jobs)
+    base_fit_oof_min = _generate_causal_oof_minutes_embargoed(
+        base_fit, stage1_cols, training_cfg.lightgbm, embargo_days=1
+    )
+    base_fit_s2 = base_fit.assign(pred_min=base_fit_oof_min).loc[lambda d: d["pred_min"].notna()].copy()
+    cal_oof_s2 = cal_oof.assign(pred_min=cal_preds["min"].to_numpy()).copy()
+    cal_preds["fg3m"], _, _ = _fit_and_predict_fg3m(base_fit_s2, cal_oof_s2, stage2_cols, embargo_days=1, n_jobs=n_jobs)
 
     # Fit causal point models on full train_elig -> predict on dev_part (main)
     dev_main = dev_part.loc[~dev_part["cold_start"]].reset_index(drop=True)
     dev_preds, _, dev_iters = fit_and_predict_lgbm_v1(train_elig, dev_main, training_cfg, stage1_cols, embargo_days=1)
-    train_elig_fg3 = train_elig.assign(pred_min=train_elig["min_ewma_10"].fillna(20.0))
-    dev_main_fg3 = dev_main.assign(pred_min=dev_preds["min"].to_numpy())
-    dev_preds["fg3m"], dev_fg3_iter = _fit_and_predict_fg3m(
-        train_elig_fg3, dev_main_fg3, stage2_cols, embargo_days=1, n_jobs=n_jobs
+    train_elig_oof_min = _generate_causal_oof_minutes_embargoed(
+        train_elig, stage1_cols, training_cfg.lightgbm, embargo_days=1
+    )
+    train_elig_s2 = train_elig.assign(pred_min=train_elig_oof_min).loc[lambda d: d["pred_min"].notna()].copy()
+    dev_main_s2 = dev_main.assign(pred_min=dev_preds["min"].to_numpy()).copy()
+    dev_preds["fg3m"], dev_fg3_iter, _ = _fit_and_predict_fg3m(
+        train_elig_s2, dev_main_s2, stage2_cols, embargo_days=1, n_jobs=n_jobs
     )
 
     # Fit causal point models on train_elig + dev_main (<= 2026-11-23, embargo 2026-11-24) -> predict on ho_main
     ho_main = ho_part.loc[~ho_part["cold_start"]].reset_index(drop=True)
     train_dev_elig = pd.concat([train_elig, dev_main], ignore_index=True)
-    ho_preds, _, ho_iters = fit_and_predict_lgbm_v1(train_dev_elig, ho_main, training_cfg, stage1_cols, embargo_days=1)
-    train_dev_fg3 = train_dev_elig.assign(pred_min=train_dev_elig["min_ewma_10"].fillna(20.0))
-    ho_main_fg3 = ho_main.assign(pred_min=ho_preds["min"].to_numpy())
-    ho_preds["fg3m"], ho_fg3_iter = _fit_and_predict_fg3m(
-        train_dev_fg3, ho_main_fg3, stage2_cols, embargo_days=1, n_jobs=n_jobs
+    ho_preds, ho_point_models, ho_iters = fit_and_predict_lgbm_v1(
+        train_dev_elig, ho_main, training_cfg, stage1_cols, embargo_days=1
+    )
+    train_dev_oof_min = _generate_causal_oof_minutes_embargoed(
+        train_dev_elig, stage1_cols, training_cfg.lightgbm, embargo_days=1
+    )
+    train_dev_s2 = train_dev_elig.assign(pred_min=train_dev_oof_min).loc[lambda d: d["pred_min"].notna()].copy()
+    ho_main_s2 = ho_main.assign(pred_min=ho_preds["min"].to_numpy()).copy()
+    ho_preds["fg3m"], ho_fg3_iter, ho_fg3_model = _fit_and_predict_fg3m(
+        train_dev_s2, ho_main_s2, stage2_cols, embargo_days=1, n_jobs=n_jobs
     )
 
     # 2. Evaluate all candidate distribution families on Development (using cal_oof strictly!)
@@ -322,19 +365,20 @@ def run_phase16_evaluation(
             }
             fitted_models[f"{stat}_heteroscedastic"] = het
 
-            # 3) Quantile LightGBM (for continuous/primary + fg3m)
+            # 3) Quantile LightGBM (using causal OOF pred_min in training — zero training-serving skew!)
             if stat in QUANTILE_STATS:
                 q_feats = stage1_cols if stat == "min" else (
                     [*stage2_cols, "fg3m_ewma_10"] if stat == "fg3m" else stage2_cols
                 )
-                fit_src = fit_q_df.assign(pred_min=fit_q_df["min_ewma_10"].fillna(20.0)) if stat != "min" else fit_q_df
-                ev_src = eval_df.assign(pred_min=eval_pmin) if stat != "min" else eval_df
-                q_lgb = _fit_quantile_lgbm(
+                fit_src = fit_q_df if stat == "min" else fit_q_df.loc[fit_q_df["pred_min"].notna()]
+                ev_src = eval_df.assign(pred_min=eval_pmin).copy() if stat != "min" else eval_df
+                q_lgb, q_models = _fit_quantile_lgbm(
                     fit_src, ev_src, q_feats, f"target_{stat}", embargo_days=1, n_jobs=n_jobs
                 )
                 families_out["quantile_lgbm"] = evaluate_distribution_predictions(
                     y_ev, q_lgb, stat=stat, mean_pred=p_ev, threshold_lines=lines
                 )
+                fitted_models[f"{stat}_quantile_lgbm"] = q_models
 
             # 4) Discrete count families (Poisson, Negative Binomial, ZINB)
             if stat in COUNT_STATS:
@@ -425,17 +469,20 @@ def run_phase16_evaluation(
         return stat_results, comp_results, subgroups, fitted_models
 
     dev_stats, dev_comps, dev_subgroups, _ = _evaluate_partition(
-        cal_oof, cal_preds, dev_main, dev_preds, train_elig
+        cal_oof, cal_preds, dev_main, dev_preds, train_elig_s2
     )
 
-    # Select best family per stat EXCLUSIVELY on Development (lowest CRPS, tie-break mean_pinball_loss)
+    # Select best family per stat EXCLUSIVELY on Development (CRPS primary, Pinball tie-break;
+    # exclude naive_sum_of_quantiles_anti_pattern from selectable families)
     family_selection: dict[str, dict[str, Any]] = {}
     for stat, fams in {**dev_stats, **dev_comps}.items():
         ranked = sorted(
             [
                 (fname, fblk["crps"], fblk["mean_pinball_loss"])
                 for fname, fblk in fams.items()
-                if fblk.get("n", 0) > 0 and fblk.get("crps") is not None
+                if fblk.get("n", 0) > 0
+                and fblk.get("crps") is not None
+                and fname != "naive_sum_of_quantiles_anti_pattern"
             ],
             key=lambda x: (x[1], x[2]),
         )
@@ -451,12 +498,33 @@ def run_phase16_evaluation(
     cal_ho_df = pd.concat([cal_oof, dev_main], ignore_index=True)
     cal_ho_p = pd.concat([cal_preds, dev_preds], ignore_index=True)
     ho_stats, ho_comps, ho_subgroups, ho_fitted = _evaluate_partition(
-        cal_ho_df, cal_ho_p, ho_main, ho_preds, train_dev_elig
+        cal_ho_df, cal_ho_p, ho_main, ho_preds, train_dev_s2
     )
 
-    # Save isolated experimental distribution artifacts outside Git
-    dist_artifact_path = output_dir / "phase16_distribution_models.joblib"
-    joblib.dump(ho_fitted, dist_artifact_path)
+    # Save complete reproducible bundle (point + fg3m + quantile + count + joint models + deps) outside Git
+    dist_artifact_path = output_dir / "phase16_distribution_bundle_v2.joblib"
+    bundle_payload = {
+        "distribution_contract": DISTRIBUTION_CONTRACT,
+        "feature_contract": FEATURE_CONTRACT,
+        "features_config_sha256": expected_cfg_sha,
+        "snapshot_sha256": snap_sha,
+        "cohort_manifest_sha256": manifest_sha,
+        "family_selection": family_selection,
+        "point_models": ho_point_models,
+        "fg3m_model": ho_fg3_model,
+        "distribution_models": ho_fitted,
+        "dependency_versions": {
+            "python": sys.version.split()[0],
+            "lightgbm": lgb.__version__,
+            "duckdb": duckdb.__version__,
+            "pandas": pd.__version__,
+            "numpy": np.__version__,
+            "scipy": scipy.__version__,
+            "scikit-learn": sklearn.__version__,
+            "joblib": joblib.__version__,
+        },
+    }
+    joblib.dump(bundle_payload, dist_artifact_path)
     with dist_artifact_path.open("rb") as fh:
         dist_sha = hashlib.file_digest(fh, "sha256").hexdigest()
 
