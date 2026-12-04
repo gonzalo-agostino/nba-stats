@@ -100,9 +100,10 @@ def _espn_payload(player_name: str, status: str, *, player_id: str = "espn-101")
 
 
 def test_reproducible_prediction_real_features_parity_and_cache_dedup(
-    trained_template: Settings, tmp_path: Path
+    trained_template: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Real model artifact hash, real features, field parity, cache hit dedup, and distinct runs."""
+    monkeypatch.setattr("nba_stats.simulator.what_if.nba_today", lambda: date(2026, 1, 15))
     cfg_plain = _clone_env(trained_template, tmp_path / "plain")
     cfg_hist = _clone_env(trained_template, tmp_path / "hist")
 
@@ -167,7 +168,7 @@ def test_reproducible_prediction_real_features_parity_and_cache_dedup(
 
 
 def test_idempotency_exact_cutoff_and_future_exclusion(
-    trained_template: Settings, tmp_path: Path
+    trained_template: Settings, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Replaying the same run_id is idempotent; cutoff is inclusive UTC; future runs excluded."""
     cfg = _clone_env(trained_template, tmp_path / "cutoff")
@@ -906,7 +907,7 @@ def test_replay_uses_scoped_roster_boxscores_and_intraday_cache(trained_template
 
     cfg = _clone_env(trained_template, tmp_path / "replay")
     sim = WhatIfSimulator(settings=cfg)
-    sim.record_prediction_history = False
+    sim.record_prediction_history = True
     cutoff = datetime(2025, 12, 23, 15, tzinfo=UTC)
     early = {"game_date": "2025-12-23", "prediction_cutoff": cutoff}
     req = ScenarioRequest(player_name="Jamal Murray", opponent_team="LAL")
@@ -936,6 +937,21 @@ def test_replay_uses_scoped_roster_boxscores_and_intraday_cache(trained_template
     assert team["opp_dvp_by_pos"] == {}
     assert {row["player_id"] for row in team["rows"]} == {101, 102}
     assert not any(row["is_out"] for row in team["rows"])
+
+    manual = sim.simulate(
+        ScenarioRequest(player_name="Jamal Murray", opponent_team="LAL", out_players=["Nikola Jokic"]),
+        game_date="2025-12-23",
+    )
+    assert manual.injury_evidence == "scenario"
+    assert manual.out_players_resolved
+    assert manual.team_id == 1
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        assert con.execute("SELECT count(*) FROM prediction_runs").fetchone() == (0,)
+    live = sim.simulate(req)
+    assert live.history_basis == "live"
+    assert live.team_id == 2
+    assert sim.simulate(req, **early).model_dump() == first.model_dump()
+
 
     odds = OddsService(duckdb_path=cfg.duckdb_path)
     chart = odds.get_player_chart_data(

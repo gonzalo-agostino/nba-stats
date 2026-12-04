@@ -3122,9 +3122,7 @@ class OddsService:
                             matched_pids.add(int(row["player_id"]))
 
             # 2. Fetch last 20 game logs for ALL matched players in ONE single DuckDB query
-            logs_by_pid = self._batch_fetch_recent_logs(
-                list(matched_pids), limit=20, boundary=HistoryBoundary.build(ref_date.isoformat(), None),
-            )
+            logs_by_pid = self._batch_fetch_recent_logs(list(matched_pids), limit=20)
 
             board_items: list[dict[str, Any]] = []
             board_bindings: list[dict[str, Any]] = []

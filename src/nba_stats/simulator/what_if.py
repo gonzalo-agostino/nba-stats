@@ -1221,9 +1221,12 @@ class WhatIfSimulator:
             boundary.game_date < nba_today() or boundary.before_date < nba_today()
         )
         live_injuries = not historical and source in {"props_board", "props_snapshot"}
-        replay_injuries = boundary is not None and not live_injuries and (
-            prediction_cutoff is not None or injury_context is not None
-        )
+        replay = historical or (prediction_cutoff is not None and not live_injuries)
+        replay_injuries = replay and (prediction_cutoff is not None or injury_context is not None)
+        if not replay:
+            # Existing artifacts keep the original live feature readers until a
+            # versioned contract has an evaluated candidate.
+            boundary = None
 
         sim_key = (
             "individual",
@@ -1240,7 +1243,7 @@ class WhatIfSimulator:
         )
         if prediction_cutoff is not None or injury_context is not None or game_id is not None or run_id is not None:
             sim_key += (boundary, game_id, _canonical_json(injury_context), source, run_id)
-        if historical or replay_injuries:
+        if replay:
             sim_key += (self._current_db_sig(),)
         cached = self._sim_cache_get(sim_key)
         if cached is not None:
@@ -1369,7 +1372,7 @@ class WhatIfSimulator:
             wowy_context=wowy_ctx,
             opponent_defense=opp_def_ctx,
         )
-        run_meta = None if replay_injuries else self._persist_prediction_run(
+        run_meta = None if replay else self._persist_prediction_run(
             run_id=run_id or str(uuid.uuid4()),
             source=source,
             game_id=game_id,
@@ -1402,8 +1405,6 @@ class WhatIfSimulator:
                 }
             ],
         )
-        if historical and run_meta is not None:
-            sim_key = (*sim_key[:-1], self._current_db_sig())
         self._sim_cache_set(sim_key, result)
         out_copy = result.model_copy(deep=True)
         self._remember_run_meta(result, run_meta)
@@ -1988,9 +1989,12 @@ class WhatIfSimulator:
             boundary.game_date < nba_today() or boundary.before_date < nba_today()
         )
         live_injuries = not historical and source in {"props_board", "props_snapshot"}
-        replay_injuries = boundary is not None and not live_injuries and (
-            prediction_cutoff is not None or injury_context is not None
-        )
+        replay = historical or (prediction_cutoff is not None and not live_injuries)
+        replay_injuries = replay and (prediction_cutoff is not None or injury_context is not None)
+        if not replay:
+            # Existing artifacts keep the original live feature readers until a
+            # versioned contract has an evaluated candidate.
+            boundary = None
 
         team_sim_key = (
             "team",
@@ -2009,7 +2013,7 @@ class WhatIfSimulator:
         )
         if prediction_cutoff is not None or injury_context is not None or game_id is not None or run_id is not None:
             team_sim_key += (boundary, game_id, _canonical_json(injury_context), source, run_id)
-        if historical or replay_injuries:
+        if replay:
             team_sim_key += (self._current_db_sig(),)
         cached_team_sim = self._sim_cache_get(team_sim_key)
         if cached_team_sim is not None:
@@ -2304,7 +2308,7 @@ class WhatIfSimulator:
             "history_basis": "nba_date_approximation" if boundary is not None else "live",
             "injury_evidence": "confirmed_out_only" if replay_injuries else "scenario",
         }
-        if active_meta and not replay_injuries:
+        if active_meta and not replay:
             run_meta = self._persist_prediction_run(
                 run_id=run_id or str(uuid.uuid4()),
                 source=source,
@@ -2350,7 +2354,5 @@ class WhatIfSimulator:
                 ],
             )
             self._remember_run_meta(team_result, run_meta)
-        if historical and active_meta and not replay_injuries:
-            team_sim_key = (*team_sim_key[:-1], self._current_db_sig())
         self._sim_cache_set(team_sim_key, team_result)
         return team_result
