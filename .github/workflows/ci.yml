@@ -73,6 +73,10 @@ jobs:
             src/nba_stats/features \
             src/nba_stats/ml/train.py \
             src/nba_stats/simulator/what_if.py \
+            src/nba_stats/simulator/rotation.py \
+            src/nba_stats/ml/rotation_evaluation.py \
+            tests/test_rotation_policy.py \
+            scripts/run_rotation_ablations.py \
             src/nba_stats/simulator/schemas.py \
             tests/test_leakage.py \
             tests/test_ml_pipeline.py \

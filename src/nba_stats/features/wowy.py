@@ -214,6 +214,7 @@ def compute_wowy_features(
                  WHEN star_pg.min = 0 OR ho.player_id IS NOT NULL THEN 1 END AS star_was_out,
             hist.min AS h_min,
             COALESCE(hist.usg_pct, 0.18) AS h_usg,
+            CASE WHEN hist.min > 0 THEN 36.0 * hist.fga / hist.min END AS h_fga_p36,
             CASE WHEN hist.min > 0 THEN 36.0 * hist.pts / hist.min ELSE NULL END AS h_pts_p36,
             CASE WHEN hist.min > 0 THEN 36.0 * hist.reb / hist.min ELSE NULL END AS h_reb_p36,
             CASE WHEN hist.min > 0 THEN 36.0 * hist.ast / hist.min ELSE NULL END AS h_ast_p36
@@ -245,7 +246,9 @@ def compute_wowy_features(
             AVG(CASE WHEN star_was_out = 1 THEN h_reb_p36 END) AS reb_p36_out,
             AVG(CASE WHEN star_was_out = 0 THEN h_reb_p36 END) AS reb_p36_in,
             AVG(CASE WHEN star_was_out = 1 THEN h_ast_p36 END) AS ast_p36_out,
-            AVG(CASE WHEN star_was_out = 0 THEN h_ast_p36 END) AS ast_p36_in
+            AVG(CASE WHEN star_was_out = 0 THEN h_ast_p36 END) AS ast_p36_in,
+            AVG(CASE WHEN star_was_out = 1 THEN h_fga_p36 END) AS fga_p36_out,
+            AVG(CASE WHEN star_was_out = 0 THEN h_fga_p36 END) AS fga_p36_in
         FROM wowy_history
         GROUP BY game_id, player_id
     )
@@ -286,6 +289,13 @@ def compute_wowy_features(
             ELSE NULL
         END AS opp_missing_same_pos_minutes,
         -- Individual shrunken WOWY deltas
+        wa.n_in AS wowy_n_with,
+        wa.min_out - wa.min_in AS wowy_raw_min,
+        wa.usg_out - wa.usg_in AS wowy_raw_usg,
+        wa.pts_p36_out - wa.pts_p36_in AS wowy_raw_pts_p36,
+        wa.reb_p36_out - wa.reb_p36_in AS wowy_raw_reb_p36,
+        wa.ast_p36_out - wa.ast_p36_in AS wowy_raw_ast_p36,
+        wa.fga_p36_out - wa.fga_p36_in AS wowy_raw_fga_p36,
         wa.n_out AS wowy_sample_games,
         CASE
             WHEN COALESCE(wa.n_out, 0) > 0 AND COALESCE(wa.n_in, 0) > 0
