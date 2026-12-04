@@ -1,10 +1,18 @@
 # Handoff — Estado Actual del Proyecto
 
 > **Última actualización:** 2026-12-04 (UTC-3)
-> **Rama activa de trabajo:** `feat/ml-wowy-rotation`, desde `main` @ `20eefe7`
+> **Rama activa de trabajo:** `feat/ml-temporal-evaluation`, desde `main` @ `a27355e`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
-## Continuidad vigente — Fase 1.1
+## Continuidad vigente — Fase 1.4
+
+- **1.1 integrada:** revisión focalizada de [PR #13](https://github.com/gonzalo-agostino/nba-stats/pull/13) (`9b9b2ad`) aprobada (conservación de minutos, escalado único, causalidad, compatibilidad legacy, ausencia de doble contabilización de WOWY y CI verde); integrado en `main` (`a27355e`).
+- **1.4 ejecutada sobre datos reales en `feat/ml-temporal-evaluation`:** snapshot congelado `e10c075614d58e5be6da9f7b1fc81a2b14093f3c` verificado (`21.508.096` B, SHA-256 `bc0698cb...`); manifiesto real materializado fuera del repo (`9ccc9abb...`); 5 folds walk-forward en desarrollo (`n=5.505` principal, 34 jornadas) + sensibilidad embargo `+1` + fit congelado `<= 2026-11-23` evaluado en holdout (`n=1.267`, 7 jornadas) + 5 ablaciones reales + diagnóstico de minutos + bootstrap por jornada (`2.000` réplicas, semilla `20261204`).
+- **Resultados principales:** `lgbm_v1` (`nba-pregame-v1`) supera a todos los baselines (incluido Ridge) en `MIN, PTS, REB, AST, PRA, PR, PA, RA` y `PF, FGA, FTM` (IC 95% `< 0` en desarrollo; confirmado en holdout salvo `AST/FGA` con IC rozando 0 en 7 jornadas). En `STL` y `BLK` gana `median_l10` (objetivo `poisson` penaliza MAE); `TOV` empata dentro del IC 95%. Cobertura histórica de lesiones y WOWY: `0,0%` (`injury_captures` inicia `2026-12-03`). La ablation `budget` mejora MIN y stats sobre rotaciones jugadas (cota superior retrospectiva). Artefactos candidatos aislados fuera del repo con hashes registrados en [informe de Fase 1.4](reports/2026-12-04-phase-1.4-temporal-evaluation.md).
+- **Sin cambios productivos:** no se reemplazaron modelos productivos, no se desplegó el backend ni se escribió en Hugging Face.
+- **Próxima tarea:** revisar y aprobar Fase 1.4; luego iniciar **Fase 1.5** (versionado reproducible del candidato, publicación recuperable autorizada y validación prospectiva en modo sombra). DEPLOY-02 y scheduler siguen como seguimiento separado.
+
+## Continuidad anterior — Fase 1.1
 
 - 1.3 integrada vía [PR #12](https://github.com/gonzalo-agostino/nba-stats/pull/12), merge `20eefe735341507e3d1a40eb1ccc124e8bbddedb`. [CI de revisión](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47344651822) aprobada. Las simulaciones hipotéticas no se almacenan como observaciones.
 - Implementación 1.1 en `feat/ml-wowy-rotation`, commit [`ec4b555`](https://github.com/gonzalo-agostino/nba-stats/commit/ec4b555564d1754e6513f051f12d7302297ce970), [Draft PR #13](https://github.com/gonzalo-agostino/nba-stats/pull/13). [CI aprobada](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47346527449) con 304 pruebas, pisos de cobertura, Ruff, frontend, Chromium y auditoría de dependencias. [Informe de rotaciones y ablaciones](reports/2026-12-04-phase-1.1-wowy-rotation.md).

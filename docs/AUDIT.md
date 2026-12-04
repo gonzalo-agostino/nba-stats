@@ -1,5 +1,11 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Fase 1.4 (2026-12-04 ART)
+
+- **Evaluación real sobre snapshot congelado `e10c0756` (manifiesto `9ccc9abb...`):** `lgbm_v1` causal (`nba-pregame-v1`) supera fuera de muestra a todos los baselines (incl. Ridge) en `MIN, PTS, REB, AST, PRA, PR, PA, RA, PF, FGA, FTM`, y supera al modelo legado (referencia descriptiva no-OOS con sesgo `-2,19` en MIN y `-2,57` en PRA en holdout).
+- **Hallazgo empírico en conteos bajos (`STL`, `BLK`, `TOV`):** el objetivo `poisson` de LightGBM produce peor MAE que `median_l10` en `STL` y `BLK` (tanto en desarrollo como en holdout) y empata en `TOV`; documentado para revisión en 1.5/1.6.
+- **Hallazgo empírico en cobertura de lesiones/WOWY y ablaciones:** cobertura histórica `0,0%` de `injury_observations` antes de `2026-12-02`; las ablaciones no validan aún efecto de bajas/WOWY. La mejora de `budget` (`-0,20` MAE en MIN, `-0,14` en PRA) aplica sobre rotaciones jugadas ex-post (cota superior retrospectiva). El multiplicador de rol `cold_start=0,50` amplifica el sesgo negativo en debutantes (`-1,96` → `-2,35` min). [Informe técnico de Fase 1.4](reports/2026-12-04-phase-1.4-temporal-evaluation.md).
+
 ## Seguimiento Fase 1.1 (2026-12-04 ART)
 
 - **ML-01 / ML-05:** OOF cronológico e invariancia conservados. La etapa 2 sigue consumiendo los minutos condicionales previos a la redistribución.
