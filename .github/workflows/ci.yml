@@ -58,6 +58,9 @@ jobs:
       - name: Enforce measured coverage floors
         run: uv run --no-sync python scripts/check_coverage.py
 
+      - name: Run Ruff F821 undefined-name check across entire codebase
+        run: uv run --no-sync ruff check --select F821 src/ tests/ scripts/
+
       - name: Run Ruff on Paper Trading, Integrity, Point-in-Time History, Cache Efficiency & AI Copilot modules
         run: |
           uv run --no-sync ruff check \
