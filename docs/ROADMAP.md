@@ -21,10 +21,10 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 0.5 | Caché, rendimiento y consumo de APIs | Integrada y desplegada en Fase 0 | P1 |
 | 0.6 | Snapshots históricos Point-in-Time | 0.6a–0.6d integradas y desplegadas; esquema 001–007 durable y preservado, cohorte causal aún insuficiente | P0 |
 | 0.7 | Testing, CI y Quality Gates | CI de `main` verde tras PR #9; evidencia automatizada y despliegue aceptados | P2 |
-| 1.1 | Corrección de What-If y WOWY | Implementada en rama y validada con casos sintéticos de rotación y WOWY | P1 |
-| 1.2 | Eliminación de Data Leakage | Implementada en rama. Aproximación por fecha para boxscores legados. | P0 |
-| 1.3 | Feature Builder unificado | Integrada en main vía PR #12 con contrato versionado, lector legado y paridad sintética | P1 |
-| 1.4 | Validación temporal y baselines | Diseño congelado integrado. Baselines y métricas preparados en rama 1.1. Ejecución real pendiente | P1 |
+| 1.1 | Corrección de What-If y WOWY | Integrada en `main` vía PR #13 (`a27355e`); ablaciones reales evaluadas en 1.4 | P1 |
+| 1.2 | Eliminación de Data Leakage | Integrada en `main` vía PR #11 (`fa57a37`); aproximación por fecha para boxscores legados | P0 |
+| 1.3 | Feature Builder unificado | Integrada en `main` vía PR #12 (`20eefe7`) con contrato `nba-pregame-v1`, lector legado y paridad sintética | P1 |
+| 1.4 | Validación temporal y baselines | Implementada y ejecutada sobre snapshot real congelado (`e10c0756`) en `feat/ml-temporal-evaluation`; pendiente de revisión, PR y validación prospectiva | P1 |
 | 1.5 | Versionado y reentrenamiento | Planificada | P1 |
 | 1.6 | Distribuciones predictivas | Planificada | P1 |
 | 1.7 | Calibración de probabilidades | Planificada | P1 |
@@ -212,6 +212,8 @@ El objetivo es eliminar el **Training-Serving Skew**.
 **Criterio de aceptación propuesto:** Diccionario versionado de features, fuentes, disponibilidad y cutoff; igualdad de inputs entre entrenamiento e inferencia para la misma fila/contexto. Tests de datos futuros y valores faltantes. Resolver ML-04 antes de promover modelos.
 
 ### 1.4 — Validación temporal y baselines
+
+**Estado al 2026-12-04.** Implementada y ejecutada sobre el snapshot congelado `e10c0756` (manifiesto `9ccc9abb...`) en `feat/ml-temporal-evaluation` (`src/nba_stats/ml/phase14_evaluation.py`, `scripts/run_phase14_evaluation.py`). `lgbm_v1` supera consistentemente a todos los baselines (incluido Ridge) en las 8 estadísticas principales y `PF/FGA/FTM`, mientras `median_l10` gana en `STL/BLK` y `TOV` empata dentro del IC 95%. Cobertura histórica de lesiones/WOWY: `0,0%` (sin validación causal de bajas aún). Los modelos productivos no se reemplazaron. [Informe completo de Fase 1.4](reports/2026-12-04-phase-1.4-temporal-evaluation.md).
 
 **Prioridad: alta.**
 
