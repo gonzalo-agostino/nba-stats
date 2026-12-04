@@ -302,22 +302,58 @@ def create_app(
         """Run fast CDN boxscore sync first (works on Cloud Run without stats.nba.com timeouts)."""
         return _run_cdn_boxscore_sync()
 
-    def _has_ungraded_recent_picks() -> bool:
-        """Return True if there are PENDING picks on/after latest_game_date or within the last 7 days."""
+    def _has_ungraded_recent_picks(game_date_str: str | None = None) -> bool:
+        """Return True if there are PENDING picks/parlays needing boxscore sync."""
         if not cfg.duckdb_path.exists():
             return False
         latest = _get_latest_game_date()
         today_et = _now_nba_et().date()
+        target_date: date | None = None
+        if game_date_str:
+            try:
+                target_date = date.fromisoformat(game_date_str[:10])
+            except ValueError:
+                target_date = None
         try:
             with _connect_db() as con:
+                if target_date is not None:
+                    if target_date > today_et:
+                        return False
+                    pick_cnt = con.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM tracked_picks
+                        WHERE status = 'PENDING'
+                          AND game_date = ?
+                        """,
+                        [target_date],
+                    ).fetchone()
+                    if pick_cnt and int(pick_cnt[0] or 0) > 0:
+                        return True
+                    parlay_cnt = con.execute(
+                        """
+                        SELECT COUNT(*)
+                        FROM tracked_parlays
+                        WHERE (status = 'PENDING' OR (legs_won + legs_lost + legs_void) < legs_total)
+                          AND game_date = ?
+                        """,
+                        [target_date],
+                    ).fetchone()
+                    return bool(parlay_cnt and int(parlay_cnt[0] or 0) > 0)
+
                 row = con.execute(
                     """
                     SELECT MAX(game_date)
-                    FROM tracked_picks
-                    WHERE status = 'PENDING'
-                      AND game_date <= ?
+                    FROM (
+                        SELECT game_date FROM tracked_picks
+                        WHERE status = 'PENDING' AND game_date <= ?
+                        UNION ALL
+                        SELECT game_date FROM tracked_parlays
+                        WHERE (status = 'PENDING' OR (legs_won + legs_lost + legs_void) < legs_total)
+                          AND game_date <= ?
+                    ) t
                     """,
-                    [today_et],
+                    [today_et, today_et],
                 ).fetchone()
             if row and row[0] is not None:
                 max_pending = str(row[0])[:10]
@@ -920,7 +956,7 @@ def create_app(
         sync_error: str | None = None
 
         with in_flight.acquire("grade", "Ya hay una calificación en curso. Esperá a que finalice."):
-            if not dry_run and sync_boxscores and (_has_ungraded_recent_picks() or force_regrade):
+            if not dry_run and sync_boxscores and (_has_ungraded_recent_picks(game_date) or force_regrade):
                 try:
                     sync_info = _run_incremental_sync()
                     synced_logs = int(sync_info.get("player_logs_ingested", 0))

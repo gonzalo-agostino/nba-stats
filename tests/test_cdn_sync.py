@@ -10,7 +10,7 @@ import duckdb
 import pytest
 
 from nba_stats.api.odds import OddsService
-from nba_stats.data.cdn_sync import sync_finished_games_from_cdn
+from nba_stats.data.cdn_sync import _clear_schedule_cache, sync_finished_games_from_cdn
 from nba_stats.data.schema import init_schema
 
 
@@ -158,8 +158,10 @@ def test_cdn_sync_backfills_out_of_order_game_id_gaps_below_max(
         ),
     }
 
+    _clear_schedule_cache()
     monkeypatch.setattr("nba_stats.data.cdn_sync.nba_today", lambda: date(2026, 12, 4))
     monkeypatch.setattr("nba_stats.data.cdn_sync._discover_live_final_game_ids", list)
+    monkeypatch.setattr("nba_stats.data.cdn_sync._fetch_cdn_schedule_json", lambda: None)
 
     def _fake_fetch(gid: str) -> dict[str, Any] | None:
         probed_ids.append(gid)
@@ -196,3 +198,199 @@ def test_cdn_sync_backfills_out_of_order_game_id_gaps_below_max(
         ("2026-12-03_1628378_pts", "0022600338", "WIN", 30.0),
         ("2026-12-03_1628389_pts", "0022600337", "WIN", 18.0),
     ]
+
+
+def test_cdn_sync_uses_official_schedule_for_out_of_order_and_nba_cup_games(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Official scheduleLeagueV2 lookup resolves both out-of-order regular-season IDs
+    (0022600337/338) and NBA Cup jump IDs (0022601202) without blind sequential probes."""
+    db_path = tmp_path / "nba.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        init_schema(con)
+        # Existing Dec 3 game 0022600340 already ingested
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES ('0022600340', '2026-27', 'Regular Season', DATE '2026-12-03', 1610612757, 1610612762, 118, 109)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO player_game_logs (
+                game_id, player_id, player_name, team_id, team_abbreviation,
+                season, season_type, game_date, matchup, is_home, wl,
+                min, pts, reb, ast, stl, blk, tov, fg3m
+            )
+            VALUES ('0022600340', 900001, 'Existing Player', 1610612757, 'POR', '2026-27', 'Regular Season', DATE '2026-12-03', 'POR vs. UTA', TRUE, 'W', 30, 15, 5, 4, 1, 0, 1, 2)
+            """
+        )
+        # Synthetic PENDING picks on Dec 3 (regular) and Dec 4 (NBA Cup)
+        con.execute(
+            """
+            INSERT INTO tracked_picks (
+                pick_id, created_at, game_date, game_id, player_id, player_name,
+                team_abbreviation, opponent_abbreviation, stat, bookmaker, line, side,
+                odds_decimal, projected_value, edge, status
+            )
+            VALUES
+                ('2026-12-03_1628389_pts', ?, DATE '2026-12-03', 'espn_401910086', 1628389, 'Bam Adebayo',
+                 'MIA', 'WAS', 'pts', 'fanduel', 19.5, 'UNDER', 1.91, 17.2, 0.20, 'PENDING'),
+                ('2026-12-04_1630178_pts', ?, DATE '2026-12-04', 'espn_401910999', 1630178, 'Tyrese Maxey',
+                 'PHI', 'ATL', 'pts', 'fanduel', 26.5, 'OVER', 1.91, 29.0, 0.14, 'PENDING')
+            """,
+            [datetime(2026, 12, 3, 20, 0, 0), datetime(2026, 12, 4, 20, 0, 0)],
+        )
+    finally:
+        con.close()
+
+    fake_schedule = {
+        "leagueSchedule": {
+            "gameDates": [
+                {
+                    "gameDate": "12/03/2026 00:00:00",
+                    "games": [
+                        {"gameId": "0022600337"},
+                        {"gameId": "0022600338"},
+                        {"gameId": "0022600340"},
+                    ],
+                },
+                {
+                    "gameDate": "12/04/2026 00:00:00",
+                    "games": [
+                        {"gameId": "0022601202"},
+                        {"gameId": "0022601203"},
+                    ],
+                },
+            ]
+        }
+    }
+
+    cdn_payloads = {
+        "0022600337": _make_cdn_game(
+            game_id="0022600337",
+            game_et="2026-12-03T19:30:00-05:00",
+            home_id=1610612748,
+            home_abbr="MIA",
+            home_score=125,
+            away_id=1610612764,
+            away_abbr="WAS",
+            away_score=121,
+            home_players=[_player(1628389, "Bam Adebayo", pts=18, reb=9, ast=3)],
+            away_players=[_player(203076, "Anthony Davis", pts=24, reb=11, ast=2)],
+        ),
+        "0022601202": _make_cdn_game(
+            game_id="0022601202",
+            game_et="2026-12-04T19:00:00-05:00",
+            home_id=1610612737,
+            home_abbr="ATL",
+            home_score=110,
+            away_id=1610612755,
+            away_abbr="PHI",
+            away_score=118,
+            home_players=[_player(1629027, "Trae Young", pts=22, reb=3, ast=10)],
+            away_players=[_player(1630178, "Tyrese Maxey", pts=31, reb=4, ast=6)],
+        ),
+    }
+
+    probed_ids: list[str] = []
+    _clear_schedule_cache()
+    monkeypatch.setattr("nba_stats.data.cdn_sync.nba_today", lambda: date(2026, 12, 5))
+    monkeypatch.setattr("nba_stats.data.cdn_sync._discover_live_final_game_ids", list)
+    monkeypatch.setattr("nba_stats.data.cdn_sync._fetch_cdn_schedule_json", lambda: fake_schedule)
+
+    def _fake_fetch(gid: str) -> dict[str, Any] | None:
+        probed_ids.append(gid)
+        return cdn_payloads.get(gid)
+
+    monkeypatch.setattr("nba_stats.data.cdn_sync._fetch_single_cdn_boxscore", _fake_fetch)
+
+    res = sync_finished_games_from_cdn(duckdb_path=db_path, season_override="2026-27")
+    assert res["games_ingested"] == 2
+    assert res["player_logs_ingested"] == 4
+    # Only the un-ingested schedule game_ids should be probed (no blind 0022600341+ probes)
+    assert set(probed_ids) == {"0022600337", "0022600338", "0022601202", "0022601203"}
+    assert "0022600340" not in probed_ids
+    assert "0022600341" not in probed_ids
+
+    svc = OddsService(duckdb_path=db_path, api_key="")
+    grade_res = svc.grade_pending_picks()
+    assert grade_res["graded"] == 2
+    assert grade_res["wins"] == 2
+
+
+def test_cdn_sync_sequential_fallback_ignores_nba_cup_id_jump(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the schedule endpoint is unavailable and an NBA Cup game (0022601202) is
+    already ingested, sequential fallback must anchor on regular IDs (< 1200)."""
+    db_path = tmp_path / "nba.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        init_schema(con)
+        for gid, gdate in [
+            ("0022600340", date(2026, 12, 3)),
+            ("0022601202", date(2026, 12, 4)),
+        ]:
+            con.execute(
+                """
+                INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+                VALUES (?, '2026-27', 'Regular Season', ?, 1610612757, 1610612762, 118, 109)
+                """,
+                [gid, gdate],
+            )
+            con.execute(
+                """
+                INSERT INTO player_game_logs (
+                    game_id, player_id, player_name, team_id, team_abbreviation,
+                    season, season_type, game_date, matchup, is_home, wl,
+                    min, pts, reb, ast, stl, blk, tov, fg3m
+                )
+                VALUES (?, 900001, 'Existing Player', 1610612757, 'POR', '2026-27', 'Regular Season', ?, 'POR vs. UTA', TRUE, 'W', 30, 15, 5, 4, 1, 0, 1, 2)
+                """,
+                [gid, gdate],
+            )
+        con.execute(
+            """
+            INSERT INTO tracked_picks (
+                pick_id, created_at, game_date, game_id, player_id, player_name,
+                team_abbreviation, opponent_abbreviation, stat, bookmaker, line, side,
+                odds_decimal, projected_value, edge, status
+            )
+            VALUES (
+                '2026-12-03_1628389_pts', ?, DATE '2026-12-03', 'espn_401910086', 1628389, 'Bam Adebayo',
+                'MIA', 'WAS', 'pts', 'fanduel', 19.5, 'UNDER', 1.91, 17.2, 0.20, 'PENDING'
+            )
+            """,
+            [datetime(2026, 12, 3, 20, 0, 0)],
+        )
+    finally:
+        con.close()
+
+    cdn_payloads = {
+        "0022600337": _make_cdn_game(
+            game_id="0022600337",
+            game_et="2026-12-03T19:30:00-05:00",
+            home_id=1610612748,
+            home_abbr="MIA",
+            home_score=125,
+            away_id=1610612764,
+            away_abbr="WAS",
+            away_score=121,
+            home_players=[_player(1628389, "Bam Adebayo", pts=18, reb=9, ast=3)],
+            away_players=[_player(203076, "Anthony Davis", pts=24, reb=11, ast=2)],
+        ),
+    }
+
+    _clear_schedule_cache()
+    monkeypatch.setattr("nba_stats.data.cdn_sync.nba_today", lambda: date(2026, 12, 5))
+    monkeypatch.setattr("nba_stats.data.cdn_sync._discover_live_final_game_ids", list)
+    monkeypatch.setattr("nba_stats.data.cdn_sync._fetch_cdn_schedule_json", lambda: None)
+    monkeypatch.setattr("nba_stats.data.cdn_sync._fetch_single_cdn_boxscore", lambda gid: cdn_payloads.get(gid))
+
+    res = sync_finished_games_from_cdn(duckdb_path=db_path, season_override="2026-27")
+    assert res["games_ingested"] == 1
+    assert res["player_logs_ingested"] == 2

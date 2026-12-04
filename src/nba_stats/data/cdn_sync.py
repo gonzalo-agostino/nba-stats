@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any
 
 import duckdb
+import requests
 from nba_api.live.nba.endpoints import boxscore as live_boxscore
 from nba_api.live.nba.endpoints import scoreboard as live_scoreboard
+from nba_api.live.nba.library.http import NBALiveHTTP
 
 from nba_stats.api.paper_trading import event_nba_date, nba_today
 from nba_stats.data.schema import init_schema
@@ -21,6 +26,11 @@ from nba_stats.data.storage import STORAGE_WRITE_LOCK
 logger = logging.getLogger(__name__)
 
 _ISO_MIN_RE = re.compile(r"PT(?:(\d+)M)?(?:(\d+(?:\.\d+)?)S)?")
+_CDN_SCHEDULE_URL = "https://cdn.nba.com/static/json/staticData/scheduleLeagueV2_1.json"
+_SCHEDULE_CACHE_TTL_SECONDS = 6 * 3600
+_schedule_cache_lock = threading.Lock()
+_schedule_cache_ts: float = 0.0
+_schedule_cache_by_date: dict[date, list[str]] = {}
 
 
 def parse_iso_minutes(raw: Any) -> float:
@@ -56,6 +66,93 @@ def _fetch_single_cdn_boxscore(game_id: str) -> dict[str, Any] | None:
     except Exception as exc:  # noqa: BLE001
         logger.debug("CDN BoxScore fetch failed for %s: %s", game_id, exc)
         return None
+
+
+def _fetch_cdn_schedule_json() -> dict[str, Any] | None:
+    """Download the official NBA season schedule from cdn.nba.com (Cloud-Run-safe)."""
+    if os.getenv("APP_ENV", "").strip().lower() == "test":
+        return None
+    try:
+        resp = requests.get(
+            _CDN_SCHEDULE_URL,
+            headers=NBALiveHTTP().headers,
+            timeout=10,
+        )
+        resp.raise_for_status()
+        payload = resp.json()
+        return payload if isinstance(payload, dict) else None
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("CDN schedule fetch failed: %s", exc)
+        return None
+
+
+def _parse_schedule_by_date(payload: dict[str, Any]) -> dict[date, list[str]]:
+    """Parse cdn.nba.com scheduleLeagueV2 JSON into {game_date: [game_id, ...]}."""
+    game_dates = (payload.get("leagueSchedule") or {}).get("gameDates") or []
+    by_date: dict[date, list[str]] = {}
+    for gd in game_dates:
+        raw_date = str(gd.get("gameDate") or "").strip()
+        if not raw_date:
+            continue
+        parsed_date: date | None = None
+        for fmt in ("%m/%d/%Y %H:%M:%S", "%m/%d/%Y", "%Y-%m-%d"):
+            try:
+                parsed_date = datetime.strptime(raw_date[:19], fmt).date()
+                break
+            except ValueError:
+                continue
+        if parsed_date is None:
+            continue
+        ids: list[str] = []
+        for g in gd.get("games") or []:
+            gid = str(g.get("gameId") or "").strip()
+            if gid and gid.isdigit():
+                ids.append(gid)
+        if ids:
+            by_date[parsed_date] = ids
+    return by_date
+
+
+def _discover_schedule_game_ids_for_dates(target_dates: set[date]) -> tuple[list[str], set[date]]:
+    """Return official NBA game_ids for the requested dates using cdn.nba.com schedule.
+
+    Returns (game_ids, covered_dates). Results are cached in memory for 6 hours
+    so repeated clicks on 'Calificar' do not re-download the full season schedule.
+    """
+    global _schedule_cache_ts, _schedule_cache_by_date
+    if not target_dates:
+        return [], set()
+
+    now = time.monotonic()
+    with _schedule_cache_lock:
+        if not _schedule_cache_by_date or (now - _schedule_cache_ts) >= _SCHEDULE_CACHE_TTL_SECONDS:
+            payload = _fetch_cdn_schedule_json()
+            if payload is not None:
+                parsed = _parse_schedule_by_date(payload)
+                if parsed:
+                    _schedule_cache_by_date = parsed
+                    _schedule_cache_ts = now
+        snapshot = _schedule_cache_by_date
+
+    if not snapshot:
+        return [], set()
+
+    out: list[str] = []
+    covered: set[date] = set()
+    for d in sorted(target_dates):
+        ids = snapshot.get(d)
+        if ids:
+            covered.add(d)
+            out.extend(ids)
+    return out, covered
+
+
+def _clear_schedule_cache() -> None:
+    """Reset the in-memory CDN schedule cache (primarily for tests)."""
+    global _schedule_cache_ts, _schedule_cache_by_date
+    with _schedule_cache_lock:
+        _schedule_cache_ts = 0.0
+        _schedule_cache_by_date = {}
 
 
 def _discover_live_final_game_ids() -> list[str]:
@@ -105,14 +202,14 @@ def sync_finished_games_from_cdn(
             WHERE status = 'PENDING'
             """
         ).fetchall()
-        has_synthetic_pending_on_missing_date = False
+        pending_synthetic_dates: set[date] = set()
         today_nba = nba_today()
         for gid_raw, gdate_val in pending_rows:
             g = str(gid_raw or "").strip()
             if g and g.isdigit():
                 candidate_ids.add(g)
             elif gdate_val is not None and gdate_val <= today_nba:
-                has_synthetic_pending_on_missing_date = True
+                pending_synthetic_dates.add(gdate_val)
 
         # Also include numeric game_ids from parlays that still have PENDING legs
         parlay_rows = con.execute(
@@ -134,7 +231,7 @@ def sync_finished_games_from_cdn(
                 if g and g.isdigit():
                     candidate_ids.add(g)
                 elif p_gdate is not None and p_gdate <= today_nba:
-                    has_synthetic_pending_on_missing_date = True
+                    pending_synthetic_dates.add(p_gdate)
 
         # 2. Include finished games currently on the NBA live scoreboard
         live_final_ids = _discover_live_final_game_ids()
@@ -142,30 +239,38 @@ def sync_finished_games_from_cdn(
             if gid.isdigit():
                 candidate_ids.add(gid)
 
-        # 3. Fallback gap-fill for PENDING picks captured with synthetic ESPN IDs:
-        #    probe the next sequential NBA regular-season game_ids after the latest
-        #    ingested regular-season game AND recent missing gaps below it (NBA
-        #    schedules occasionally assign out-of-order game_ids across dates, so a
-        #    finished game from yesterday can have a lower game_id than an already-
-        #    ingested game from an earlier date).
-        if has_synthetic_pending_on_missing_date:
-            max_row = con.execute(
-                """
-                SELECT MAX(game_id)
-                FROM games
-                WHERE LENGTH(game_id) = 10
-                  AND game_id LIKE '002%'
-                """
-            ).fetchone()
-            max_gid = str(max_row[0]).strip() if max_row and max_row[0] else ""
-            if max_gid.isdigit():
-                prefix = max_gid[:5]
-                base_num = int(max_gid[5:])
-                for offset in range(1, 21):
-                    candidate_ids.add(f"{prefix}{base_num + offset:05d}")
-                low_num = max(1, base_num - 30)
-                for num in range(low_num, base_num):
-                    candidate_ids.add(f"{prefix}{num:05d}")
+        # 3. Official schedule lookup + sequential fallback for PENDING picks
+        #    captured with synthetic ESPN IDs.
+        #    - First resolve exact NBA game_ids for pending dates from cdn.nba.com
+        #      scheduleLeagueV2 (handles out-of-order IDs, NBA Cup 002xx012xx jumps,
+        #      Play-In 005*, Playoffs 004*, and multi-day backfills).
+        #    - If any pending date was not covered (e.g. schedule endpoint unavailable),
+        #      fall back to probing sequential regular-season IDs around MAX(game_id)
+        #      excluding NBA Cup knockout/flex IDs (>= 1200).
+        if pending_synthetic_dates:
+            sched_ids, covered_dates = _discover_schedule_game_ids_for_dates(pending_synthetic_dates)
+            for gid in sched_ids:
+                candidate_ids.add(gid)
+
+            if pending_synthetic_dates - covered_dates:
+                max_row = con.execute(
+                    """
+                    SELECT MAX(game_id)
+                    FROM games
+                    WHERE LENGTH(game_id) = 10
+                      AND game_id LIKE '002%'
+                      AND TRY_CAST(SUBSTR(game_id, 6, 5) AS INTEGER) < 1200
+                    """
+                ).fetchone()
+                max_gid = str(max_row[0]).strip() if max_row and max_row[0] else ""
+                if max_gid.isdigit():
+                    prefix = max_gid[:5]
+                    base_num = int(max_gid[5:])
+                    for offset in range(1, 21):
+                        candidate_ids.add(f"{prefix}{base_num + offset:05d}")
+                    low_num = max(1, base_num - 30)
+                    for num in range(low_num, base_num):
+                        candidate_ids.add(f"{prefix}{num:05d}")
 
         if not candidate_ids:
             return {"games_ingested": 0, "player_logs_ingested": 0, "checked": 0}
