@@ -70,6 +70,7 @@ POLICIES["tracked_picks"] = Policy(
         "graded_at",
         "grading_method",
         "odds_source",
+        "game_id",
     ),
 )
 POLICIES["tracked_parlays"] = Policy(
@@ -123,13 +124,16 @@ def capture(path: Path, previous=None):
                 keys = previous[name].keys
             if not keys:
                 raise ValueError(f"Missing preservation key: {name}")
-            selected = tuple(dict.fromkeys(keys + columns))
+            reference_columns = ("game_id",) if name == "tracked_picks" else ()
+            selected = tuple(dict.fromkeys(keys + columns + reference_columns))
             sql_cols = ",".join(f'"{col}"' for col in selected)
             rows = {}
             links = {}
             for row in con.execute(f'SELECT {sql_cols} FROM "{name}"').fetchall():
                 values = dict(zip(selected, row, strict=True))
                 key = _encode([values[k] for k in keys])
+                if name == "tracked_picks" and "game_id" in values:
+                    links[key] = (values["game_id"],)
                 if name == "tracked_parlays" and "legs_json" in values:
                     legs = json.loads(values["legs_json"])
                     links[key] = tuple(leg.get("game_id") for leg in legs)
@@ -189,7 +193,7 @@ def validate(baseline, current):
                 if POLICIES[name].allow_delete and key in after.deletions - before.deletions:
                     continue
                 raise ValueError(f"Preservation violation (truncamiento): lost key in {name}")
-            if name == "tracked_parlays":
+            if name in ("tracked_picks", "tracked_parlays") and key in (before.links or {}):
                 for old, new in zip(before.links[key], after.links[key], strict=True):
                     old_id = str(old or "").strip()
                     new_id = str(new or "").strip()
@@ -197,7 +201,7 @@ def validate(baseline, current):
                     if old_id != new_id and not (
                         synthetic and new_id and not new_id.lower().startswith("espn_")
                     ):
-                        raise ValueError("Preservation violation: changed parlay game reference")
+                        raise ValueError(f"Preservation violation: changed game reference in {name}")
             if after.rows[key] != digest:
                 raise ValueError(f"Preservation violation: changed immutable content in {name}")
 

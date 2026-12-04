@@ -290,8 +290,9 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
     import shutil
 
     from nba_stats.data.schema import init_schema
-    from nba_stats.data.storage import PersistenceState, SyncResult
+    from nba_stats.data.storage import REMOTE_DB_PATH
     from nba_stats.ml.registry import ModelRegistry, ModelRegistryEntry
+    from tests.test_storage_reliability import InMemoryFakeHFBackend
 
     data_dir = tmp_path / "data"
     artifacts_dir = tmp_path / "artifacts"
@@ -304,7 +305,7 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
         hf_dataset_repo="offline-test/nba-stats-data",
         hf_token="",
         storage_write_enabled=True,
-        storage_require_remote_durability=False,
+        storage_require_remote_durability=True,
     )
     settings.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
     settings.models_dir.mkdir(parents=True, exist_ok=True)
@@ -386,7 +387,6 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
     import nba_stats.ml.registry as reg_mod
     from nba_stats.api.injuries import InjuryService
     from nba_stats.api.slate import SlateService
-    from nba_stats.data.storage import StorageManager
 
     download_calls: list[str] = []
 
@@ -427,34 +427,25 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
             "capture_id": None,
         },
     )
-    monkeypatch.setattr(
-        StorageManager,
-        "sync_to_remote",
-        lambda _self, **_kw: SyncResult(
-            durable=True,
-            status="SYNCED",
-            state=PersistenceState.CLEAN,
-            operation_id="op-offline-test",
-            local_generation=1,
-            synced_generation=1,
-        ),
-    )
-
-    app = create_app(settings=settings, enable_scheduler=False)
-
-    client = TestClient(app)
-    resp = client.post(
-        "/api/v1/models/shadow/capture?game_date=2025-12-05",
-        headers={"X-Cron-Token": "test-cron-token-1234567890"},
-    )
+    backend = InMemoryFakeHFBackend()
+    initial_head = backend.seed_from_db_path(settings.duckdb_path, include_manifest=True)
+    app = create_app(settings=settings, enable_scheduler=False, storage_backend=backend)
+    with TestClient(app) as client:
+        resp = client.post(
+            "/api/v1/models/shadow/capture?game_date=2025-12-05",
+            headers={"X-Cron-Token": "test-cron-token-1234567890"},
+        )
     assert resp.status_code == 200, resp.text
     body = resp.json()
     assert body["captured_runs"] >= 1
+    assert body["persistence"]["durable"] is True
+    assert backend.head_sha != initial_head
     assert len(download_calls) == len(artifact_hashes)
     assert (settings.artifacts_dir / "candidates" / cand_id / "min_model.joblib").is_file()
 
     # Verify shadow predictions persisted AND official tracked_picks untouched
-    with duckdb.connect(str(settings.duckdb_path), read_only=True) as con:
+    published_db = backend.download_file(REMOTE_DB_PATH, tmp_path / "published.duckdb")
+    with duckdb.connect(str(published_db), read_only=True) as con:
         shadow_runs = con.execute(
             "SELECT COUNT(*) FROM prediction_runs WHERE source = 'shadow_candidate'"
         ).fetchone()[0]

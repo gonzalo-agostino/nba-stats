@@ -1045,6 +1045,57 @@ def test_16_schema_migration_persisted_when_writes_enabled(tmp_path: Path) -> No
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize(
+    ("original_game_id", "updated_game_id", "change_line", "durable"),
+    [
+        ("espn_123", "0022600100", False, True),
+        (None, "0022600100", False, True),
+        ("0022600100", "0022600101", False, False),
+        ("espn_123", "espn_456", False, False),
+        ("0022600100", None, False, False),
+        ("espn_123", "0022600100", True, False),
+    ],
+)
+def test_pick_game_reference_repair_preserves_durable_history(
+    tmp_path: Path,
+    original_game_id: str | None,
+    updated_game_id: str | None,
+    change_line: bool,
+    durable: bool,
+) -> None:
+    seed_db = tmp_path / "seed" / "nba.duckdb"
+    _build_seed_db(seed_db)
+    with duckdb.connect(str(seed_db)) as con:
+        con.execute(
+            "UPDATE tracked_picks SET game_id = ? WHERE pick_id = 'pick_pend_002'",
+            [original_game_id],
+        )
+    backend = InMemoryFakeHFBackend()
+    backend.seed_from_db_path(seed_db, include_manifest=True)
+    original_head = backend.head_sha
+    cfg = _make_settings(tmp_path / "instance")
+    manager = StorageManager(cfg, backend=backend, sleep_fn=lambda _: None)
+    assert manager.initialize_on_startup().ok
+    with duckdb.connect(str(cfg.duckdb_path)) as con:
+        con.execute(
+            "UPDATE tracked_picks SET game_id = ?, line = line + ? WHERE pick_id = 'pick_pend_002'",
+            [updated_game_id, int(change_line)],
+        )
+    manager.mark_dirty("pick grading")
+    result = manager.sync_to_remote("Persist pick grading")
+    assert result.durable is durable
+    assert (backend.head_sha != original_head) is durable
+    if durable:
+        fresh = _make_settings(tmp_path / "fresh")
+        assert StorageManager(fresh, backend=backend).initialize_on_startup().ok
+        with duckdb.connect(str(fresh.duckdb_path), read_only=True) as con:
+            assert con.execute(
+                "SELECT game_id, line FROM tracked_picks WHERE pick_id = 'pick_pend_002'"
+            ).fetchone() == (updated_game_id, 7.5)
+    else:
+        assert manager.get_status()["state"] == "RECOVERY_REQUIRED"
+
+
 def test_17_to_21_preservation_across_simulated_restart(tmp_path: Path) -> None:
     """Verify picks, parlays, manual grades, grading_audit_log, and deletions survive full restart."""
     seed_db = tmp_path / "seed" / "nba.duckdb"
