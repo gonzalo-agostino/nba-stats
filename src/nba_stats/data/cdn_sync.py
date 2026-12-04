@@ -144,8 +144,10 @@ def sync_finished_games_from_cdn(
 
         # 3. Fallback gap-fill for PENDING picks captured with synthetic ESPN IDs:
         #    probe the next sequential NBA regular-season game_ids after the latest
-        #    ingested regular-season game so finished games from yesterday still sync
-        #    even after the live scoreboard rolls over to the next day.
+        #    ingested regular-season game AND recent missing gaps below it (NBA
+        #    schedules occasionally assign out-of-order game_ids across dates, so a
+        #    finished game from yesterday can have a lower game_id than an already-
+        #    ingested game from an earlier date).
         if has_synthetic_pending_on_missing_date:
             max_row = con.execute(
                 """
@@ -161,6 +163,9 @@ def sync_finished_games_from_cdn(
                 base_num = int(max_gid[5:])
                 for offset in range(1, 21):
                     candidate_ids.add(f"{prefix}{base_num + offset:05d}")
+                low_num = max(1, base_num - 30)
+                for num in range(low_num, base_num):
+                    candidate_ids.add(f"{prefix}{num:05d}")
 
         if not candidate_ids:
             return {"games_ingested": 0, "player_logs_ingested": 0, "checked": 0}

@@ -303,7 +303,7 @@ def create_app(
         return _run_cdn_boxscore_sync()
 
     def _has_ungraded_recent_picks() -> bool:
-        """Return True if there are PENDING picks or parlays whose date >= latest_game_date."""
+        """Return True if there are PENDING picks on/after latest_game_date or within the last 7 days."""
         if not cfg.duckdb_path.exists():
             return False
         latest = _get_latest_game_date()
@@ -321,7 +321,8 @@ def create_app(
                 ).fetchone()
             if row and row[0] is not None:
                 max_pending = str(row[0])[:10]
-                return latest is None or max_pending >= latest
+                recent_cutoff = (today_et - timedelta(days=7)).isoformat()
+                return latest is None or max_pending >= latest or max_pending >= recent_cutoff
         except duckdb.Error:
             return False
         return False
