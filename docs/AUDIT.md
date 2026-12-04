@@ -1,5 +1,10 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Fase 1.7 (2026-12-04 ART)
+
+- **Cierre 1.6 (`c1f70aa`, integrado en `main` @ `3d86973`):** eliminados *training-serving skew* de `pred_min` en cuantiles/`fg3m`, dependencia intra-jornada en `fg3m_ewma_10`, imputación de umbrales con mediana del bloque evaluado y error de cuadratura no uniforme en `crps_from_quantiles`.
+- **Calibración de probabilidades y CQR (`nba-prob-v1` en `feat/ml-probability-calibration`):** separación estricta en 3 bloques (`b1_base → b2_dist → b3_cal`) + desarrollo + holdout retrospectivo conocido. Verificada monotonicidad entre líneas (`12/12`) y coherencia `OVER/UNDER/PUSH`. Regla conservadora conserva `uncalibrated` en `10/12` stats (ECE `0,62%–3,16%`) y aplica `platt` en `PR`/`RA` (`RA` ECE `4,55% → 1,09%`); CQR corrige la cobertura de intervalos de `quantile_lgbm` a `50/80/90/95%`. `PricingEdgeContract` listo sin inventar cuotas ni modificar picks oficiales. Candidato `lgbm-v1-prob-phase17-20261123` aislado fuera de Git sin tocar `lgbm-v1-phase14-20261123` (HF `50fffc83`) ni el modelo activo. [Informe de Fase 1.7](reports/2026-12-04-phase-1.7-probability-calibration.md).
+
 ## Seguimiento Fase 1.6 (2026-12-04 ART)
 
 - **Distribuciones predictivas (`nba-dist-v1` en `feat/ml-predictive-distributions`):** evaluación causal real sobre `e10c0756` con embargo interno `d9affcb` (`cal_oof n=15.785`, dev `n=5.505`, holdout retrospectivo conocido `n=1.267`). Confirmada sobredispersión en todos los conteos (`var/mean` 1,29–7,20) y exceso de ceros en `STL/BLK/TOV/3PM`; `count_zinb`/`count_negbin` superan a modelos continuos en conteos bajos (incluido `3PM`), `quantile_lgbm` lidera Pinball en `MIN/PTS/REB`, y residuos conjuntos multivariados corrigen la sub-cobertura de asumir independencia en `PRA/PR/PA/RA`. Probabilidades marcadas `is_calibrated=False` hasta Fase 1.7; cobertura `MIN` cae de `81,0%` en `REG` a `60,4%` en `OT`. Sin cambios productivos. [Informe de Fase 1.6](reports/2026-12-04-phase-1.6-predictive-distributions.md).

@@ -26,8 +26,8 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 1.3 | Feature Builder unificado | Integrada en `main` vía PR #12 (`20eefe7`) con contrato `nba-pregame-v1`, lector legado y paridad sintética | P1 |
 | 1.4 | Validación temporal y baselines | Integrada en `main` (`9231ea8`) tras revisión focalizada y CI verde (`d9affcb`) | P1 |
 | 1.5 | Versionado y reentrenamiento | Implementada en `feat/ml-model-versioning`; candidato `lgbm-v1-phase14-20261123` publicado inmutablemente en HF privado (`50fffc83`), modo sombra operativo y vista experimental Vercel listos; despliegue Cloud Run pendiente de consola `gcloud` | P1 |
-| 1.6 | Distribuciones predictivas | Implementada y evaluada sobre snapshot real congelado (`e10c0756`) en `feat/ml-predictive-distributions` (`nba-dist-v1`, residuos OOF/heterocedásticos, Quantile LightGBM, conteo Poisson/NB/ZINB incl. `3PM`, compuestos multivariados); calibración pendiente en 1.7 | P1 |
-| 1.7 | Calibración de probabilidades | Planificada | P1 |
+| 1.6 | Distribuciones predictivas | Integrada en `main` (`3d86973`) tras revisión focalizada y CI verde (`c1f70aa`) | P1 |
+| 1.7 | Calibración de probabilidades | Implementada y evaluada sobre snapshot real congelado (`e10c0756`) en `feat/ml-probability-calibration` (`nba-prob-v1`, Platt/Isotonic/Beta monótonos, CQR separado, contrato de pricing/edge y paquete `lgbm-v1-prob-phase17-20261123`); pendiente de revisión, PR y validación prospectiva | P1 |
 | 2.1 | Backtesting Lab | Planificada | P2 |
 | 2.2 | Monitorización de salud del modelo | Planificada | P2 |
 | 2.3 | Correlaciones entre estadísticas y jugadores | Planificada | P2 |
@@ -302,6 +302,8 @@ La elección dependerá de cuál funcione mejor fuera de muestra para cada estad
 **Criterio de aceptación propuesto:** Evaluar intervalos/cobertura, pinball loss y error fuera de muestra por estadística y segmento; preservar coherencia de conteos y estadísticas derivadas, incertidumbre de minutos y escenarios. No presentar una proyección puntual como probabilidad.
 
 ### 1.7 — Calibración de probabilidades
+
+**Estado al 2026-12-04.** Implementada y evaluada offline sobre el snapshot congelado `e10c0756` en `feat/ml-probability-calibration` (`src/nba_stats/ml/calibration.py`, `scripts/run_phase17_calibration.py`, contrato `nba-prob-v1`). Separación temporal estricta en 3 bloques (`b1_base` → `b2_dist` → `b3_cal`) con embargos; calibradores monótonos preservando `P(OVER)+P(UNDER)+P(PUSH)=1` y monotonicidad entre líneas (`12/12` verificada); CQR separado logrando cobertura exacta `50/80/90/95%` en `MIN/PTS/REB/AST`; contrato explícito `PricingEdgeContract` sin inventar cuotas ni alterar ranking oficial; candidato `lgbm-v1-prob-phase17-20261123` empaquetado fuera de Git (sin escritura en HF). [Informe de Fase 1.7](reports/2026-12-04-phase-1.7-probability-calibration.md).
 
 **Prioridad: alta.**
 
