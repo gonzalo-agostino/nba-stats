@@ -1,5 +1,11 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Fase 1.1 (2026-12-04 ART)
+
+- **ML-01 / ML-05:** OOF cronológico e invariancia conservados. La etapa 2 sigue consumiendo los minutos condicionales previos a la redistribución.
+- **ML-02 / ML-03:** bajas confirmadas, desconocidas y escenarios explícitos mantienen trazabilidad distinta. WOWY y roles usan antecedentes al corte y el replay no persiste hipótesis. La falta de disponibilidad versionada en boxscores legados mantiene la limitación por fecha.
+- **ML-04:** se conserva `nba-pregame-v1`. Las proyecciones individual y de equipo comparten redistribución sobre el mismo universo y cutoff. El presupuesto declara cobertura completa o parcial y separa overtime. Las estimaciones WOWY balanceadas son diagnósticas. [Ablaciones y evidencia sintética](reports/2026-12-04-phase-1.1-wowy-rotation.md).
+
 ## Seguimiento Fase 1.3 (2026-12-04 ART)
 
 - **ML-01 / ML-05:** las regresiones de 1.2 siguen vigentes en el pipeline versionado. Los replays actuales respetan la división entre evaluación y publicación de predicciones.

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 ALL_STAT_KEYS: tuple[str, ...] = (
@@ -25,6 +27,9 @@ ALL_STAT_KEYS: tuple[str, ...] = (
 class ScenarioRequest(BaseModel):
     """Structured representation of a user's NBA prediction scenario."""
 
+    rotation_players: tuple[tuple[int, str], ...] | None = Field(default=None, max_length=15)
+    complete_rotation: bool = False
+    overtime_periods: int = Field(default=0, ge=0, le=10)
     player_name: str = Field(..., description="Nombre del jugador objetivo (ej. 'Jamal Murray').")
     opponent_team: str | None = Field(
         default=None,
@@ -145,5 +150,8 @@ class SimulationResult(BaseModel):
     scenario_projection: StatProjection
     deltas: StatProjection
     shap_drivers: dict[str, list[ShapDriver]] = Field(default_factory=dict)
+    rotation: dict[str, Any] | None = None
+    minutes_context: dict[str, Any] | None = None
+    wowy_analysis: dict[str, Any] | None = None
     wowy_context: WowyContext | None = None
     opponent_defense: OpponentDefenseContext | None = None

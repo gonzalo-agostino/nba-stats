@@ -1523,6 +1523,8 @@ def create_app(
             return sim.simulate(request)
         except EntityResolutionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             logger.error("Model artifacts missing during simulate: %s", exc)
             raise HTTPException(status_code=503, detail="Los modelos predictivos no están disponibles en este momento.") from exc
@@ -1534,6 +1536,13 @@ def create_app(
     )
     def simulate_team_boxscore(request: TeamSimulationRequest) -> TeamSimulationResponse:
         sim = _get_simulator()
+        rotation_options = {}
+        if request.rotation_players is not None or request.complete_rotation or request.overtime_periods:
+            rotation_options = {
+                "rotation_players": request.rotation_players,
+                "complete_rotation": request.complete_rotation,
+                "overtime_periods": request.overtime_periods,
+            }
         try:
             payload = sim.simulate_team(
                 team_id=request.team_id,
@@ -1542,10 +1551,13 @@ def create_app(
                 is_back_to_back=request.is_back_to_back,
                 is_home=request.is_home,
                 limit=request.limit,
+                **rotation_options,
             )
             return TeamSimulationResponse.model_validate(payload)
         except EntityResolutionError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
         except FileNotFoundError as exc:
             logger.error("Model artifacts missing during simulate-team: %s", exc)
             raise HTTPException(status_code=503, detail="Los modelos predictivos no están disponibles en este momento.") from exc

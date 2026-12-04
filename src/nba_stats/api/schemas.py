@@ -62,6 +62,9 @@ class AskResponse(BaseModel):
 
 
 class TeamSimulationRequest(BaseModel):
+    rotation_players: tuple[tuple[int, str], ...] | None = Field(default=None, max_length=15)
+    complete_rotation: bool = False
+    overtime_periods: int = Field(default=0, ge=0, le=10)
     team_id: int
     opponent_team_id: int | None = None
     out_player_ids: list[int] = Field(default_factory=list)
@@ -115,6 +118,8 @@ class TeamBoxscoreRow(BaseModel):
     scenario: StatProjection | None = None
     deltas: StatProjection | None = None
     top_drivers: list[ShapDriver] = Field(default_factory=list)
+    minutes_context: dict[str, Any] | None = None
+    wowy_analysis: dict[str, Any] | None = None
     wowy: WowyContext | None = None
     market_lines: dict[str, PlayerMarketLine] = Field(default_factory=dict)
 
@@ -128,6 +133,7 @@ class TeamSimulationResponse(BaseModel):
     is_back_to_back: bool
     opponent_defense: OpponentDefenseContext | None = None
     opp_dvp_by_pos: dict[str, PositionDvpRank] = Field(default_factory=dict)
+    rotation: dict[str, Any] | None = None
     rows: list[TeamBoxscoreRow] = Field(default_factory=list)
 
 

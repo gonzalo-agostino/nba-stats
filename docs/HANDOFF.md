@@ -1,10 +1,17 @@
 # Handoff — Estado Actual del Proyecto
 
 > **Última actualización:** 2026-12-04 (UTC-3)
-> **Rama activa de trabajo:** `feat/ml-unified-features`, desde `main` @ `fa57a37`
+> **Rama activa de trabajo:** `feat/ml-wowy-rotation`, desde `main` @ `20eefe7`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
-## Continuidad vigente — Fase 1.3
+## Continuidad vigente — Fase 1.1
+
+- 1.3 integrada vía [PR #12](https://github.com/gonzalo-agostino/nba-stats/pull/12), merge `20eefe735341507e3d1a40eb1ccc124e8bbddedb`. [CI de revisión](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47344651822) aprobada. Las simulaciones hipotéticas no se almacenan como observaciones.
+- Implementación 1.1 en `feat/ml-wowy-rotation`, commit [`ec4b555`](https://github.com/gonzalo-agostino/nba-stats/commit/ec4b555564d1754e6513f051f12d7302297ce970), [Draft PR #13](https://github.com/gonzalo-agostino/nba-stats/pull/13). [CI aprobada](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47346527449) con 304 pruebas, pisos de cobertura, Ruff, frontend, Chromium y auditoría de dependencias. [Informe de rotaciones y ablaciones](reports/2026-12-04-phase-1.1-wowy-rotation.md).
+- Vercel registró un [despliegue automático del frontend al integrar #12](https://vercel.com/elgunzas-projects/nba-stats/E6bh8Q4wmF4TpUDc7X6KYANBP6nw) y [omitió el despliegue de #13](https://github.com/gonzalo-agostino/nba-stats/pull/13#issuecomment-7413276749).
+- Próxima tarea: ejecutar el benchmark congelado de 1.4 sobre datos reales y candidatos aislados, luego 1.5, 1.6 y 1.7. El holdout retrospectivo tiene conocimiento descriptivo parcial y se prevé una prueba prospectiva. DEPLOY-02 y scheduler siguen como seguimiento separado.
+
+## Registro de continuidad — Fase 1.3
 
 - 1.2 integrada vía [PR #11](https://github.com/gonzalo-agostino/nba-stats/pull/11), merge `fa57a376e85f556cf490db8902f62c9b29986a3b`. [CI de la revisión focalizada](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47338557538) aprobada. Replays de solo lectura, lectores actuales legados preservados.
 - Vercel registró un [despliegue automático del frontend al integrar #11](https://vercel.com/elgunzas-projects/nba-stats/8cEvSqUsqzkaN5k6XWXLzJJp1QyM). El backend y los modelos productivos no se desplegaron desde esta sesión.

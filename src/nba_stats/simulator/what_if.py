@@ -9,8 +9,8 @@ import math
 import threading
 import time
 import uuid
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping
+from dataclasses import dataclass, replace
 from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
@@ -49,6 +49,15 @@ from nba_stats.features.unified import (
     pregame_frame,
 )
 from nba_stats.ml.explain import explain_prediction
+from nba_stats.simulator.rotation import (
+    ROTATION_POLICY,
+    PositionEvidence,
+    ProjectedRotation,
+    RotationOptions,
+    RotationPlayer,
+    allocate_rotation,
+    balanced_wowy,
+)
 from nba_stats.simulator.schemas import (
     ALL_STAT_KEYS,
     OpponentDefenseContext,
@@ -1237,32 +1246,117 @@ class WhatIfSimulator:
         predictions, _ = self._predict_batch(matrix.to_dict("records"), with_pts_shap=False)
         return predictions, matrix
 
-    def _contract_rows(
+    def project_rotation(
         self,
-        game_id: str | None,
-        boundary: HistoryBoundary,
-        team_id: int,
-        opponent_id: int | None,
-        is_home: bool,
-        players: list[tuple[int, str]],
-        hypothetical_out: dict[int, list[int]] | None = None,
-    ) -> dict[int, dict[str, float]]:
+        context: PregameContext,
+        options: RotationOptions | None = None,
+        *,
+        positions: Mapping[int, PositionEvidence] | None = None,
+        rest_override: int | None = None,
+        include_shap: bool = False,
+    ) -> ProjectedRotation:
+        """Build a read-only projection over an explicitly supplied rotation universe."""
+        if self.feature_contract != FEATURE_CONTRACT:
+            raise ValueError("Rotation projections require a versioned LightGBM artifact.")
+        options = options or RotationOptions()
+        if rest_override is not None and not 0 <= rest_override <= 7:
+            raise ValueError("A hypothetical rest override must be between 0 and 7 days.")
+        with self._connect() as con:
+            archived = {} if options.neutral else confirmed_out_by_team(con, context.boundary)
+            archived_by_id = {
+                int(team_id): set(archived.get(abbr, {})) for team_id, abbr in con.execute(
+                    "SELECT team_id, abbreviation FROM teams WHERE team_id IN (?, ?)",
+                    [context.team_id, context.opponent_id],
+                ).fetchall()
+            }
+            manual = {} if options.neutral else context.hypothetical_out
+            if manual is not None:
+                if set(manual) - {context.team_id, context.opponent_id}:
+                    raise ValueError("Hypothetical absences must belong to the scheduled teams.")
+                merged = {
+                    team_id: sorted(set(manual.get(team_id, ())) | archived_by_id.get(team_id, set()))
+                    for team_id in set(manual) | set(archived_by_id)
+                }
+                context = replace(context, hypothetical_out=merged)
+            frame = pregame_frame(con, context, self.features_config)
+            last_teams = dict(con.execute("""
+                SELECT player_id, team_id FROM player_game_logs
+                WHERE game_date < ? AND game_id <> ? AND player_id IN (SELECT unnest(?::BIGINT[]))
+                QUALIFY row_number() OVER (
+                    PARTITION BY player_id ORDER BY game_date DESC, game_id DESC
+                ) = 1
+            """, [context.boundary.before_date, context.game_id, list(frame.index)]).fetchall())
+        matrix = model_matrix(frame)
+        if rest_override is not None:
+            matrix = matrix.assign(rest_days=float(min(3, rest_override)), is_back_to_back=float(rest_override == 0))
+        if not options.include_wowy:
+            matrix.loc[:, [col for col in matrix if col.startswith("wowy_")]] = np.nan
+        if not options.include_absence_features:
+            absence_cols = [
+                col for col in matrix
+                if col.startswith(("missing_", "opp_missing_"))
+                or col in {"num_rotation_players_out", "star_teammate_out", "opp_star_out"}
+            ]
+            matrix.loc[:, absence_cols] = np.nan
+        vectors = matrix.to_dict("records")
+        predicted, explanations = self._predict_batch(vectors, with_pts_shap=include_shap)
+        matrix["pred_min"] = [row["pred_min"] for row in vectors]
+        conditional = dict(zip(matrix.index, predicted, strict=True))
+        team_out = archived_by_id.get(context.team_id, set())
+        hypothetical = set((manual or {}).get(context.team_id, ()))
+        roles, availability, diagnostics = {}, {}, {}
+        players = []
+        for pid, row in frame.iterrows():
+            role = (
+                "transfer" if pid in last_teams and last_teams[pid] != context.team_id
+                else "returning" if pd.notna(row["is_returning_from_absence"]) and row["is_returning_from_absence"] == 1
+                else "cold_start" if row["games_played_prior"] < 5
+                else "established"
+            )
+            state = "confirmed_out" if pid in team_out else "hypothetical_out" if pid in hypothetical else "unknown"
+            proof = (positions or {}).get(pid)
+            players.append(RotationPlayer(
+                pid, conditional[pid], state if options.enforce_out else "unknown", role,
+                proof.position if proof and proof.applies(context.team_id, context.boundary.injury_cutoff) else None,
+            ))
+            roles[pid], availability[pid] = role, state
+            n_in = 0 if pd.isna(row["wowy_n_with"]) else int(row["wowy_n_with"])
+            n_out = 0 if pd.isna(row["wowy_sample_games"]) else int(row["wowy_sample_games"])
+            raw = {stat: None if pd.isna(row[f"wowy_raw_{stat}"]) else float(row[f"wowy_raw_{stat}"])
+                   for stat in ("min", "usg", "pts_p36", "reb_p36", "ast_p36", "fga_p36")}
+            diagnostics[pid] = {
+                "n_with": n_in, "n_without": n_out, "kind": "historical_association",
+                "observed_difference": raw,
+                "balanced_neutral_prior": {
+                    stat: balanced_wowy(value, n_in, n_out, self.features_config.wowy.shrinkage_k)
+                    for stat, value in raw.items()
+                },
+                "rate_differences_per_minute": {
+                    stat.removesuffix("_p36"): value / 36 if value is not None else None
+                    for stat, value in raw.items() if stat.endswith("_p36")
+                },
+            }
+        allocation = allocate_rotation(
+            players, complete=options.complete, overtime_periods=options.overtime_periods,
+            apply_budget=options.apply_budget, role_bias=options.role_bias,
+        )
+        return ProjectedRotation(
+            allocation, conditional, availability, roles, matrix, diagnostics,
+            dict(zip(matrix.index, explanations, strict=True)),
+        )
+
+    @staticmethod
+    def _scheduled_rotation_context(
+        game_id: str | None, boundary: HistoryBoundary, team_id: int,
+        opponent_id: int | None, is_home: bool, players: tuple[tuple[int, str], ...],
+        hypothetical: dict[int, list[int]] | None = None,
+    ) -> PregameContext:
         day = boundary.game_date
         first_year = day.year if day.month >= 7 else day.year - 1
-        season = f"{first_year}-{(first_year + 1) % 100:02d}"
-        context = PregameContext(
-            game_id=game_id or "__scheduled_matchup__",
-            boundary=boundary,
-            season=season,
-            team_id=team_id,
-            opponent_id=opponent_id,
-            is_home=is_home,
-            players=tuple(players),
-            hypothetical_out=hypothetical_out,
+        return PregameContext(
+            game_id or "__scheduled_matchup__", boundary, f"{first_year}-{(first_year + 1) % 100:02d}",
+            team_id, opponent_id, is_home, players, hypothetical,
         )
-        with self._connect() as con:
-            frame = pregame_frame(con, context, self.features_config)
-        return model_matrix(frame).to_dict("index")
 
     def simulate(
         self,
@@ -1274,8 +1368,14 @@ class WhatIfSimulator:
         injury_context: dict[str, Any] | None = None,
         source: str = "simulate",
         run_id: str | None = None,
+        rotation_players: tuple[tuple[int, str], ...] | None = None,
+        complete_rotation: bool = False,
+        overtime_periods: int = 0,
     ) -> SimulationResult:
         """Run Base (rested, healthy teams) vs What-If (B2B / team OUT / opponent OUT) simulation."""
+        rotation_players = request.rotation_players if rotation_players is None else rotation_players
+        complete_rotation = complete_rotation or request.complete_rotation
+        overtime_periods = overtime_periods or request.overtime_periods
         eff_date = (game_date or nba_today().isoformat())[:10]
         boundary = (
             HistoryBoundary.build(eff_date, prediction_cutoff)
@@ -1288,6 +1388,10 @@ class WhatIfSimulator:
         replay = historical or (prediction_cutoff is not None and not live_injuries)
         replay_injuries = replay and (prediction_cutoff is not None or injury_context is not None)
         unified = getattr(self, "feature_contract", None) == FEATURE_CONTRACT
+        if not unified and (rotation_players is not None or complete_rotation or overtime_periods):
+            raise ValueError("Explicit rotation and overtime require a versioned model.")
+        if unified and complete_rotation and not rotation_players:
+            raise ValueError("A complete allocation requires an explicit full rotation universe.")
         if unified and not replay:
             boundary = HistoryBoundary.build(eff_date, prediction_cutoff or datetime.now(UTC))
         if not replay and not unified:
@@ -1312,6 +1416,8 @@ class WhatIfSimulator:
             sim_key += (boundary, game_id, _canonical_json(injury_context), source, run_id)
         if replay:
             sim_key += (self._current_db_sig(),)
+        if unified:
+            sim_key += (rotation_players, complete_rotation, overtime_periods)
         cached = self._sim_cache_get(sim_key)
         if cached is not None:
             return cached.model_copy(deep=True)
@@ -1400,30 +1506,44 @@ class WhatIfSimulator:
         if effective_b2b:
             scenario_row["games_in_last_7_days"] = 4.0
 
+        forecast = None
         if unified:
-            players = [(player.player_id, player.full_name)]
-            base_row = self._contract_rows(
-                game_id, boundary, player.team_id, opp_team_id, request.is_home, players, {},
-            )[player.player_id]
+            names = rotation_players or ((player.player_id, player.full_name),)
+            if player.player_id not in dict(names):
+                raise ValueError("The requested player is outside the supplied rotation.")
             hypothetical = None
-            if not replay_injuries and (request.out_players or request.opponent_out_players):
+            if not live_injuries and (request.out_players or request.opponent_out_players):
                 with warehouse_history(self._connect, boundary, hide_positions=True) as con:
-                    hypothetical = {
-                        player.team_id: [self.resolve_player(con, name, player.team_id).player_id for name in resolved_out],
-                    }
-                    if opp_team_id is not None:
-                        hypothetical[opp_team_id] = [
-                            self.resolve_player(con, name, opp_team_id).player_id for name in opp_resolved_out
-                        ]
-            scenario_row = self._contract_rows(
-                game_id, boundary, player.team_id, opp_team_id, request.is_home, players, hypothetical,
-            )[player.player_id]
-            if not replay_injuries and (request.rest_days is not None or request.is_back_to_back):
-                scenario_row["rest_days"] = float(min(3, effective_rest))
-                scenario_row["is_back_to_back"] = float(effective_b2b)
-
-        base_proj, _ = self._predict_row(base_row, with_shap=False)
-        scen_proj, shap_drivers = self._predict_row(scenario_row, with_shap=True)
+                    hypothetical = {}
+                    for tid, requested in (
+                        (player.team_id, request.out_players), (opp_team_id, request.opponent_out_players),
+                    ):
+                        if tid is None:
+                            continue
+                        ids = []
+                        for name in requested:
+                            try:
+                                out = self.resolve_player(con, name, tid)
+                            except EntityResolutionError:
+                                continue
+                            if out.team_id == tid:
+                                ids.append(out.player_id)
+                        hypothetical[tid] = ids
+            context = self._scheduled_rotation_context(
+                game_id, boundary, player.team_id, opp_team_id, request.is_home, names, hypothetical,
+            )
+            options = RotationOptions(complete=complete_rotation, overtime_periods=overtime_periods)
+            rest = (0 if request.is_back_to_back else request.rest_days) if not live_injuries else None
+            baseline = self.project_rotation(context, replace(options, neutral=True))
+            forecast = self.project_rotation(context, options, rest_override=rest, include_shap=True)
+            base_proj = baseline.allocation.projections[player.player_id]
+            scen_proj = forecast.allocation.projections[player.player_id]
+            scenario_row = forecast.features.loc[player.player_id].to_dict()
+            pts_drivers = forecast.drivers[player.player_id]
+            shap_drivers = {"pts": pts_drivers} if pts_drivers else {}
+        else:
+            base_proj, _ = self._predict_row(base_row, with_shap=False)
+            scen_proj, shap_drivers = self._predict_row(scenario_row, with_shap=True)
 
         deltas = StatProjection(
             **{
@@ -1457,15 +1577,28 @@ class WhatIfSimulator:
             deltas=deltas,
             shap_drivers=shap_drivers,
             history_basis="nba_date_approximation" if boundary is not None else "live",
-            injury_evidence="confirmed_out_only" if replay_injuries else "scenario",
-            wowy_context=wowy_ctx,
+            injury_evidence=(
+                "observed_plus_hypothetical" if forecast and (request.out_players or request.opponent_out_players)
+                else "observed" if forecast else "confirmed_out_only" if replay_injuries else "scenario"
+            ),
+            rotation={
+                **forecast.allocation.summary(), "base_mode": "neutral_counterfactual",
+                "projection_mode": "hypothetical" if (
+                    request.out_players or request.opponent_out_players
+                    or request.is_back_to_back or request.rest_days is not None or overtime_periods
+                ) else "observed",
+            } if forecast else None,
+            minutes_context=forecast.player_minutes(player.player_id) if forecast else None,
+            wowy_analysis=forecast.wowy[player.player_id] if forecast else None,
+            wowy_context=None if forecast else wowy_ctx,
             opponent_defense=opp_def_ctx,
         )
         hypothetical_run = not live_injuries and bool(
             request.out_players or request.opponent_out_players
             or request.is_back_to_back or request.rest_days is not None
+            or overtime_periods or rotation_players is not None
         )
-        run_meta = None if replay or hypothetical_run else self._persist_prediction_run(
+        run_meta = None if replay or hypothetical_run or (unified and not live_injuries) else self._persist_prediction_run(
             run_id=run_id or str(uuid.uuid4()),
             source=source,
             game_id=game_id,
@@ -2074,10 +2207,14 @@ class WhatIfSimulator:
         injury_context: dict[str, Any] | None = None,
         source: str = "simulate_team",
         run_id: str | None = None,
+        rotation_players: tuple[tuple[int, str], ...] | None = None,
+        complete_rotation: bool = False,
+        overtime_periods: int = 0,
     ) -> dict[str, Any]:
         """Ultra-fast vectorized batch boxscore simulation with in-memory feature & result caching."""
         out_id_set = set(out_player_ids or [])
         opp_out_id_set = set(opponent_out_player_ids or [])
+        requested_out, requested_opp_out = sorted(out_id_set), sorted(opp_out_id_set)
         eff_date = (game_date or nba_today().isoformat())[:10]
         boundary = (
             HistoryBoundary.build(eff_date, prediction_cutoff)
@@ -2090,6 +2227,10 @@ class WhatIfSimulator:
         replay = historical or (prediction_cutoff is not None and not live_injuries)
         replay_injuries = replay and (prediction_cutoff is not None or injury_context is not None)
         unified = getattr(self, "feature_contract", None) == FEATURE_CONTRACT
+        if not unified and (rotation_players is not None or complete_rotation or overtime_periods):
+            raise ValueError("Explicit rotation and overtime require a versioned model.")
+        if unified and complete_rotation and not rotation_players:
+            raise ValueError("A complete allocation requires an explicit full rotation universe.")
         if unified and not replay:
             boundary = HistoryBoundary.build(eff_date, prediction_cutoff or datetime.now(UTC))
         if not replay and not unified:
@@ -2116,6 +2257,8 @@ class WhatIfSimulator:
             team_sim_key += (boundary, game_id, _canonical_json(injury_context), source, run_id)
         if replay:
             team_sim_key += (self._current_db_sig(),)
+        if unified:
+            team_sim_key += (rotation_players, complete_rotation, overtime_periods)
         cached_team_sim = self._sim_cache_get(team_sim_key)
         if cached_team_sim is not None:
             return cached_team_sim
@@ -2153,13 +2296,18 @@ class WhatIfSimulator:
                     self._team_abbr_cache[opponent_team_id] = opp_abbr
 
             roster_rows = self.get_team_roster(team_id=team_id, limit=limit, con=con, boundary=boundary)
+            if unified and rotation_players is not None:
+                roster_rows = [(pid, name, "UNK", 0.0) for pid, name in rotation_players]
             team_rest = self._team_rest_as_of(con, team_id, boundary) if historical else None
             if team_rest is not None:
                 is_back_to_back = team_rest == 0
-            if replay_injuries or (unified and live_injuries):
+            if replay_injuries or unified:
                 confirmed = confirmed_out_by_team(con, boundary)
                 out_id_set = set(confirmed.get(team_abbr, {}))
                 opp_out_id_set = set(confirmed.get(opp_abbr, {}))
+                if unified and not live_injuries:
+                    out_id_set.update(requested_out)
+                    opp_out_id_set.update(requested_opp_out)
                 injury_context = None
 
             # Precompute out player profiles once per team (cached by player_id)
@@ -2181,7 +2329,7 @@ class WhatIfSimulator:
 
             team_opp_defense: OpponentDefenseContext | None = None
             team_base_key = (team_id, opponent_team_id, is_home, limit, self._history_key(boundary))
-            cached_team_base = self._base_proj_cache.get(team_base_key)
+            cached_team_base = None if unified else self._base_proj_cache.get(team_base_key)
             all_base_pids: list[int] = []
             all_base_rows: list[dict[str, float]] = []
 
@@ -2208,7 +2356,7 @@ class WhatIfSimulator:
                 if team_opp_defense is None:
                     team_opp_defense = opp_def_ctx
 
-                player_feats = self._get_player_recent_features_cached(con, rp, boundary)
+                player_feats = {} if unified else self._get_player_recent_features_cached(con, rp, boundary)
                 base_row: dict[str, float] = {
                     **player_feats,
                     **matchup_feats,
@@ -2338,42 +2486,39 @@ class WhatIfSimulator:
                 else {}
             )
 
+        forecast = None
         if unified and roster_rows:
-            roster_names = [(pid, name) for pid, name, _, _ in roster_rows]
+            names = tuple((pid, name) for pid, name, _, _ in roster_rows)
             hypothetical = None
-            if not replay_injuries and not live_injuries and (out_id_set or opp_out_id_set):
-                hypothetical = {team_id: sorted(out_id_set)}
+            if not live_injuries and (requested_out or requested_opp_out):
+                hypothetical = {team_id: requested_out}
                 if opponent_team_id is not None:
-                    hypothetical[opponent_team_id] = sorted(opp_out_id_set)
-            shared_scenario = self._contract_rows(
-                game_id, boundary, team_id, opponent_team_id, is_home, roster_names, hypothetical,
+                    hypothetical[opponent_team_id] = requested_opp_out
+            context = self._scheduled_rotation_context(
+                game_id, boundary, team_id, opponent_team_id, is_home, names, hypothetical,
             )
-            scenario_rows = [shared_scenario[row[0]] for row in active_meta]
+            options = RotationOptions(complete=complete_rotation, overtime_periods=overtime_periods)
+            forecast = self.project_rotation(
+                context, options, include_shap=include_shap,
+                rest_override=0 if is_back_to_back and not live_injuries and team_rest is None else None,
+            )
+            if include_base:
+                baseline = self.project_rotation(context, replace(options, neutral=True))
+                cached_team_base = baseline.allocation.projections
+            scenario_rows = [forecast.features.loc[row[0]].to_dict() for row in active_meta]
+            scen_projs = [forecast.allocation.projections[row[0]] for row in active_meta]
+            scen_drivers = [forecast.drivers[row[0]] for row in active_meta]
+        else:
             if include_base and cached_team_base is None:
-                shared_base = self._contract_rows(
-                    game_id, boundary, team_id, opponent_team_id, is_home, roster_names, {},
+                new_base_projs, _ = self._predict_batch(
+                    all_base_rows, with_pts_shap=False, apply_team_minutes_budget=True,
                 )
-                all_base_rows = [shared_base[pid] for pid in all_base_pids]
-
-        # Vectorized batch inference (both Base and Scenario apply the same team minutes budget!)
-        if include_base and cached_team_base is None:
-            new_base_projs, _ = self._predict_batch(
-                all_base_rows,
-                with_pts_shap=False,
-                apply_team_minutes_budget=True,
+                cached_team_base = dict(zip(all_base_pids, new_base_projs, strict=True))
+                with self._cache_lock:
+                    self._base_proj_cache[team_base_key] = cached_team_base
+            scen_projs, scen_drivers = self._predict_batch(
+                scenario_rows, with_pts_shap=include_shap, top_k=3, apply_team_minutes_budget=True,
             )
-            cached_team_base = {
-                pid: proj for pid, proj in zip(all_base_pids, new_base_projs, strict=True)
-            }
-            with self._cache_lock:
-                self._base_proj_cache[team_base_key] = cached_team_base
-
-        scen_projs, scen_drivers = self._predict_batch(
-            scenario_rows,
-            with_pts_shap=include_shap,
-            top_k=3,
-            apply_team_minutes_budget=True,
-        )
 
         active_entries: dict[int, dict[str, Any]] = {}
         for idx, (pid, pname, pgroup, ewma_min, wowy_ctx, pfeats) in enumerate(active_meta):
@@ -2389,6 +2534,8 @@ class WhatIfSimulator:
                 if base_proj is not None
                 else None
             )
+            if forecast:
+                pfeats = forecast.features.loc[pid].to_dict()
             usg_val = pfeats.get("usg_pct_avg_10")
             active_entries[pid] = {
                 "player_id": pid,
@@ -2413,6 +2560,15 @@ class WhatIfSimulator:
             for pid, _, _, _ in roster_rows
         ]
 
+        if forecast:
+            for entry in result_rows:
+                pid = entry["player_id"]
+                entry["minutes_context"] = forecast.player_minutes(pid)
+                entry["wowy_analysis"] = forecast.wowy[pid]
+                entry["wowy"] = None
+                entry["scenario"] = forecast.allocation.projections[pid]
+                entry["is_out"] = forecast.availability[pid] in {"confirmed_out", "hypothetical_out"}
+
         team_result = {
             "team_id": team_id,
             "team_abbreviation": team_abbr,
@@ -2423,13 +2579,25 @@ class WhatIfSimulator:
             "opponent_defense": team_opp_defense,
             "opp_dvp_by_pos": opp_dvp_by_pos,
             "rows": result_rows,
+            "rotation": {
+                **forecast.allocation.summary(), "base_mode": "neutral_counterfactual",
+                "projection_mode": "hypothetical" if (
+                    (not live_injuries and (requested_out or requested_opp_out or team_rest is None and is_back_to_back))
+                    or overtime_periods
+                ) else "observed",
+            } if forecast else None,
             "history_basis": "nba_date_approximation" if boundary is not None else "live",
-            "injury_evidence": "confirmed_out_only" if replay_injuries else "scenario",
+            "injury_evidence": (
+                "observed_plus_hypothetical" if forecast and not live_injuries and (requested_out or requested_opp_out)
+                else "observed" if forecast else "confirmed_out_only" if replay_injuries else "scenario"
+            ),
         }
         hypothetical_run = not live_injuries and bool(
             out_id_set or opp_out_id_set or is_back_to_back
         )
-        if active_meta and not replay and not hypothetical_run:
+        if active_meta and not replay and not hypothetical_run and (
+            not unified or (live_injuries and not overtime_periods and rotation_players is None)
+        ):
             run_meta = self._persist_prediction_run(
                 run_id=run_id or str(uuid.uuid4()),
                 source=source,
@@ -2447,7 +2615,8 @@ class WhatIfSimulator:
                     "include_base": bool(include_base),
                     "out_player_ids": sorted(int(x) for x in out_id_set),
                     "opponent_out_player_ids": sorted(int(x) for x in opp_out_id_set),
-                    "apply_team_minutes_budget": not unified,
+                    "apply_team_minutes_budget": True,
+                    "rotation_policy": ROTATION_POLICY if unified else None,
                     "history_basis": team_result["history_basis"],
                     "feature_contract": self.feature_contract if unified else "legacy-unversioned",
                 },
