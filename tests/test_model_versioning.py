@@ -6,6 +6,7 @@ import hashlib
 import json
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import duckdb
 import pytest
@@ -289,6 +290,7 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
     """End-to-end offline regression test for POST /api/v1/models/shadow/capture (exercises _get_shadow_simulator)."""
     import shutil
 
+    from nba_stats.api.security import create_access_token
     from nba_stats.data.schema import init_schema
     from nba_stats.data.storage import REMOTE_DB_PATH
     from nba_stats.ml.registry import ModelRegistry, ModelRegistryEntry
@@ -296,11 +298,16 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
 
     data_dir = tmp_path / "data"
     artifacts_dir = tmp_path / "artifacts"
+    origin = "https://example.test"
+    auth_secret = "shadow-test-auth-signing-secret-123456789"
     settings = Settings(
         project_root=tmp_path,
         nba_stats_data_dir=data_dir,
         nba_stats_artifacts_dir=artifacts_dir,
         app_env="test",
+        auth_password="offline-shadow-password",
+        auth_token_secret=auth_secret,
+        cors_origins=origin,
         cron_api_token="test-cron-token-1234567890",
         hf_dataset_repo="offline-test/nba-stats-data",
         hf_token="",
@@ -395,27 +402,27 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
         fname = Path(filename).name
         return str(remote_src / fname)
 
-    tipoff_future = (datetime.now(UTC) + timedelta(hours=3)).isoformat()
+    tipoff_future = datetime.now(UTC) + timedelta(hours=3)
+    slate_date = tipoff_future.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    pregame = {
+        "game_id": "G-FUTURE",
+        "home_team_id": 1,
+        "home_abbr": "AAA",
+        "away_team_id": 2,
+        "away_abbr": "BBB",
+        "game_status": "7:30 PM EST",
+        "status_name": "STATUS_SCHEDULED",
+        "commence_time_utc": tipoff_future.isoformat(),
+        "game_state": "pre",
+        "schedule_source": "espn_scoreboard",
+    }
     monkeypatch.setattr(huggingface_hub, "hf_hub_download", _offline_hf_download)
     monkeypatch.setattr(reg_mod, "load_registry", lambda *_a, **_kw: registry)
     monkeypatch.setattr(
         SlateService,
         "get_today_slate",
         lambda _self, game_date=None, force_refresh=False: {
-            "games": [
-                {
-                    "game_id": "G0018",
-                    "home_team_id": 1,
-                    "home_abbr": "AAA",
-                    "away_team_id": 2,
-                    "away_abbr": "BBB",
-                    "game_status": "7:30 PM EST",
-                    "status_name": "STATUS_SCHEDULED",
-                    "commence_time_utc": tipoff_future,
-                    "game_state": "pre",
-                    "schedule_source": "espn_scoreboard",
-                }
-            ]
+            "games": [pregame, {**pregame, "game_id": "G-POSTPONED", "status_name": "STATUS_POSTPONED"}]
         },
     )
     monkeypatch.setattr(
@@ -432,12 +439,32 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
     app = create_app(settings=settings, enable_scheduler=False, storage_backend=backend)
     with TestClient(app) as client:
         resp = client.post(
-            "/api/v1/models/shadow/capture?game_date=2025-12-05",
+            f"/api/v1/models/shadow/capture?game_date={slate_date}",
             headers={"X-Cron-Token": "test-cron-token-1234567890"},
         )
-    assert resp.status_code == 200, resp.text
+        assert resp.status_code == 200, resp.text
+        token, _, _ = create_access_token(auth_secret, ttl_minutes=60)
+        headers = {"Authorization": f"Bearer {token}", "Origin": origin}
+        # Both routes must coexist with an open writer on the live warehouse.
+        with duckdb.connect(str(settings.duckdb_path)):
+            comparison = client.get(
+                f"/api/v1/models/shadow/compare?game_date={slate_date}&stat=pts&limit=150",
+                headers=headers,
+            )
+            grade = client.get("/api/v1/models/shadow/grade", headers=headers)
+        assert comparison.status_code == 200, comparison.text
+        assert comparison.headers["access-control-allow-origin"] == origin
+        assert comparison.json()["rows"]
+        assert all(row["prospective_eligible"] for row in comparison.json()["rows"])
+        assert grade.status_code == 200, grade.text
+        assert grade.headers["access-control-allow-origin"] == origin
+        assert grade.json()["counts"]["captured_player_games"] > 0
     body = resp.json()
     assert body["captured_runs"] >= 1
+    assert all(team["prospective_eligible"] for team in body["teams"])
+    assert body["skipped_games"] == [
+        {"game_id": "G-POSTPONED", "reason": "game_postponed_or_suspended"}
+    ]
     assert body["persistence"]["durable"] is True
     assert backend.head_sha != initial_head
     assert len(download_calls) == len(artifact_hashes)
