@@ -192,6 +192,87 @@
         "joblib": "1.6.0"
       },
       "notes": "Frozen Phase 1.4 causal candidate trained through 2026-11-23 (outer embargo 2026-11-24; internal/OOF split used strict < date pre-d9affcb). Preserved immutably at HF commit 50fffc839eb85fc723fdbf31ff70b65676ae92e5. Isolated for shadow validation; not active in production."
+    },
+    "lgbm-v1-prob-phase17-20261123": {
+      "model_id": "lgbm-v1-prob-phase17-20261123",
+      "status": "candidate",
+      "training_code_sha": "3d8697317f086a6c2fd2945e4ff3f5bb8fa072b2",
+      "data_snapshot_commit": "e10c075614d58e5be6da9f7b1fc81a2b14093f3c",
+      "data_snapshot_sha256": "bc0698cbead02d7d343fe09242a05cf8bb22005ed2c56a0ec89af26bb51d9ff0",
+      "evaluation_manifest_sha256": "9ccc9abb6b55ee7ade53f6758be7ef5525447c0b112242779c17cf777245bf2a",
+      "feature_contract": "nba-pregame-v1",
+      "features_config_sha256": "2c67b4747a0ee5bc65b0d8e038c1b87ef789a776cf6be78724519b20886684c7",
+      "internal_embargo_policy": "d9affcb_internal_and_outer_embargo_days_1",
+      "hyperparameters": {
+        "distribution_contract": "nba-dist-v1",
+        "calibration_contract": "nba-prob-v1",
+        "calibrators_selected_on_dev": {
+          "min": "uncalibrated",
+          "pts": "uncalibrated",
+          "reb": "uncalibrated",
+          "ast": "uncalibrated",
+          "stl": "uncalibrated",
+          "blk": "uncalibrated",
+          "tov": "uncalibrated",
+          "fg3m": "uncalibrated",
+          "pra": "uncalibrated",
+          "pr": "platt",
+          "pa": "uncalibrated",
+          "ra": "platt"
+        },
+        "cqr_interval_calibration": ["min", "pts", "reb", "ast"]
+      },
+      "seeds": {
+        "lightgbm_random_state": 42,
+        "bootstrap_seed": 20261204,
+        "bootstrap_replicas": 2000
+      },
+      "train_max_date": "2026-11-23",
+      "train_rows": 55092,
+      "selected_iterations": {},
+      "artifact_location": "hf://datasets/gonzalo-agostino/nba-stats-data/artifacts/candidates/lgbm-v1-prob-phase17-20261123/",
+      "artifact_remote_commit": "7b78106300181f46e862ccd56493d92c3ba79030",
+      "artifact_sha256": {
+        "calibrators.joblib": "3dfefcd20a22802a0a921b7a6fa6cc3034bc0a6a6e72f5bedc51d38c46bc7241",
+        "distribution_models.joblib": "493d6d7a4d949556c3bff862c1c72b9b2e2893dbe4ce861a4625ffe39c19765e",
+        "point_models.joblib": "875ada46688142cb7d97c540e934702baaccd78813a86af9d3c0556ddac7dee4",
+        "quantile_and_cqr_models.joblib": "50eeda942b7a6e5d9a0f3408f136565ece04ff06c8b13b73bc614d9db475aa81"
+      },
+      "metrics_development": {
+        "min": {"brier": 0.2125, "log_loss": 0.6138, "ece_10bin": 0.0062, "calibrator": "uncalibrated"},
+        "pts": {"brier": 0.2154, "log_loss": 0.6199, "ece_10bin": 0.0316, "calibrator": "uncalibrated"},
+        "reb": {"brier": 0.2202, "log_loss": 0.631, "ece_10bin": 0.0174, "calibrator": "uncalibrated"},
+        "ast": {"brier": 0.2111, "log_loss": 0.611, "ece_10bin": 0.0131, "calibrator": "uncalibrated"},
+        "fg3m": {"brier": 0.1562, "log_loss": 0.4705, "ece_10bin": 0.0094, "calibrator": "uncalibrated"},
+        "pr": {"brier": 0.2226, "log_loss": 0.6357, "ece_10bin": 0.0442, "calibrator": "platt"},
+        "ra": {"brier": 0.2286, "log_loss": 0.6486, "ece_10bin": 0.0109, "calibrator": "platt"}
+      },
+      "metrics_holdout": {
+        "min": {"brier": 0.2111, "log_loss": 0.6121, "ece_10bin": 0.0366, "retrospective_known": true},
+        "pts": {"brier": 0.2187, "log_loss": 0.6282, "ece_10bin": 0.0146, "retrospective_known": true},
+        "fg3m": {"brier": 0.1512, "log_loss": 0.4546, "ece_10bin": 0.0116, "retrospective_known": true},
+        "pr": {"brier": 0.2252, "log_loss": 0.6418, "ece_10bin": 0.0117, "retrospective_known": true},
+        "ra": {"brier": 0.2315, "log_loss": 0.6565, "ece_10bin": 0.0288, "retrospective_known": true}
+      },
+      "rotation_policy": {
+        "primary_reference": "raw",
+        "experimental_variants": ["budget", "wowy", "availability_role", "full"],
+        "role_multipliers_enabled_by_default": false,
+        "ex_post_inputs_forbidden": true,
+        "note": "Conditioned on playing; availability/DNP tracked separately. Preserved immutably in private HF commit 7b78106300181f46e862ccd56493d92c3ba79030."
+      },
+      "stat_selection": {},
+      "dependency_versions": {
+        "python": "3.12.16",
+        "lightgbm": "4.7.0",
+        "duckdb": "2.0.1",
+        "pandas": "3.1.1",
+        "numpy": "2.5.5",
+        "scipy": "1.17.1",
+        "scikit-learn": "1.9.1",
+        "joblib": "1.6.0"
+      },
+      "notes": "Phase 1.7 probabilistic candidate (post-d9affcb internal embargo + nba-dist-v1 + nba-prob-v1 + CQR). Preserved immutably in private HF at commit 7b78106300181f46e862ccd56493d92c3ba79030 (CAS parent_commit 50fffc83; 27 production + phase14 files untouched). Artifact compatibility note: point_models.joblib was fit on train+dev whereas distribution_models.joblib (b1->b2) and calibrators.joblib (b1->b3) were fit on earlier chronological splits; calibration does not automatically transfer across distinct fits and requires independent prospective validation before any ranking or Phase 2 use."
     }
   }
 }

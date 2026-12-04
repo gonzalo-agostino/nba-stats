@@ -26,8 +26,8 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 1.3 | Feature Builder unificado | Integrada en `main` vía PR #12 (`20eefe7`) con contrato `nba-pregame-v1`, lector legado y paridad sintética | P1 |
 | 1.4 | Validación temporal y baselines | Integrada en `main` (`9231ea8`) tras revisión focalizada y CI verde (`d9affcb`) | P1 |
 | 1.5 | Versionado y reentrenamiento | Implementada en `feat/ml-model-versioning`; candidato `lgbm-v1-phase14-20261123` publicado inmutablemente en HF privado (`50fffc83`), modo sombra operativo y vista experimental Vercel listos; despliegue Cloud Run pendiente de consola `gcloud` | P1 |
-| 1.6 | Distribuciones predictivas | Implementada y evaluada sobre snapshot real congelado (`e10c0756`) en `feat/ml-predictive-distributions` (`nba-dist-v1`, residuos OOF/heterocedásticos, Quantile LightGBM, conteo Poisson/NB/ZINB incl. `3PM`, compuestos multivariados); calibración pendiente en 1.7 | P1 |
-| 1.7 | Calibración de probabilidades | Planificada | P1 |
+| 1.6 | Distribuciones predictivas | Integrada en `main` (`3d86973`) tras revisión focalizada y CI verde (`c1f70aa`) | P1 |
+| 1.7 | Calibración de probabilidades | Implementada, revisada focalizadamente y preservada en HF privado (`lgbm-v1-prob-phase17-20261123` @ `7b781063`); pendiente de despliegue Cloud Run, validación prospectiva y activación oficial (sin declarar mejora de ROI) | P1 |
 | 2.1 | Backtesting Lab | Planificada | P2 |
 | 2.2 | Monitorización de salud del modelo | Planificada | P2 |
 | 2.3 | Correlaciones entre estadísticas y jugadores | Planificada | P2 |
@@ -302,6 +302,8 @@ La elección dependerá de cuál funcione mejor fuera de muestra para cada estad
 **Criterio de aceptación propuesto:** Evaluar intervalos/cobertura, pinball loss y error fuera de muestra por estadística y segmento; preservar coherencia de conteos y estadísticas derivadas, incertidumbre de minutos y escenarios. No presentar una proyección puntual como probabilidad.
 
 ### 1.7 — Calibración de probabilidades
+
+**Estado al 2026-12-04.** Fase 1 (1.1–1.7) implementada, con evaluación retrospectiva completada sobre `e10c0756` y revisión focalizada de 1.7 cerrada (caché de features vinculado por sidecar, compatibilidad entre fits documentada, líneas enteras con PUSH y Brier/LogLoss multiclase verificados, tablas contrastadas contra `phase17_results.json`, inferencia determinista en proceso limpio y anidamiento estricto CQR). Candidato `lgbm-v1-prob-phase17-20261123` preservado en HF privado (`7b78106300181f46e862ccd56493d92c3ba79030`, 27 archivos productivos + `phase14` intactos). **Despliegue Cloud Run, validación prospectiva y activación oficial siguen pendientes; no se declara demostrada mejora de ROI ni rentabilidad.** [Informe de Fase 1.7](reports/2026-12-04-phase-1.7-probability-calibration.md) · [Guía PC personal](DEPLOYMENT.md#guía-de-continuación-desde-pc-personal--cierre-técnico-de-fase-1-11–17).
 
 **Prioridad: alta.**
 

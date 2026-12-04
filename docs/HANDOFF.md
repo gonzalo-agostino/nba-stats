@@ -1,10 +1,26 @@
 # Handoff — Estado Actual del Proyecto
 
 > **Última actualización:** 2026-12-04 (UTC-3)
-> **Rama activa de trabajo:** `feat/ml-predictive-distributions`, desde `main` @ `db16f87`
+> **Rama activa de trabajo:** `feat/ml-probability-calibration`, desde `main` @ `3d86973`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
-## Continuidad vigente — Fase 1.6
+## Continuidad vigente — Cierre técnico de Fase 1 (1.1–1.7) y preparación para PC personal
+
+- **Estado diferenciado al 2026-12-04:**
+  - **Fase 1 implementada:** 1.1–1.7 completadas (1.7 revisada focalizadamente en puntos A.1–A.7: caché de features vinculado por sidecar `.meta.json` a snapshot+manifiesto+contrato+config, compatibilidad entre fits documentada, líneas enteras con PUSH y Brier/LogLoss multiclase verificados con coherencia `1,11e-16`, tablas contrastadas contra `phase17_results.json`, carga e inferencia en proceso limpio bit-a-bit determinista, anidamiento estricto CQR `50% ⊆ 80% ⊆ 90% ⊆ 95%` y respeto de soporte).
+  - **Evaluación retrospectiva realizada:** sobre el snapshot congelado `e10c0756` (manifiesto `9ccc9abb`). **No se declara demostrada mejora de ROI ni rentabilidad.**
+  - **Candidatos preservados (privados e inmutables en HF `gonzalo-agostino/nba-stats-data`):**
+    - Sombra puntual `lgbm-v1-phase14-20261123`: commit HF **`50fffc839eb85fc723fdbf31ff70b65676ae92e5`**.
+    - Probabilístico `lgbm-v1-prob-phase17-20261123`: commit HF **`7b78106300181f46e862ccd56493d92c3ba79030`** (CAS `parent_commit: 50fffc83`, 27 archivos productivos + `phase14` verificados intactos, descarga y verificación `4/4 + cohort_manifest.json` comprobadas).
+  - **Despliegue pendiente:** Cloud Run permanece en `nba-stats-api-p0-rw-b57dd7e` (despliegue pendiente desde PC personal con `gcloud` o Cloud Shell; guía completa en [docs/DEPLOYMENT.md](DEPLOYMENT.md#guía-de-continuación-desde-pc-personal--cierre-técnico-de-fase-1-11–17)).
+  - **Validación prospectiva pendiente:** ventana sombra (14 jornadas / >=2.000 filas prepartido) no iniciada hasta primera captura durable en producción.
+  - **Activación oficial pendiente:** `legacy-prod-20261126` sigue siendo el único modelo activo; ranking oficial intacto.
+  - **Scheduler:** `keepalive-and-sync.yml` permanece `disabled_manually`.
+  - **Licencia:** verificado que `README.md` no contiene declaración MIT y mantiene reserva de propiedad intelectual preservando licencias de terceros.
+  - **Próxima acción (desde PC personal):** desplegar Cloud Run desde `main`, comprobar modo sombra en Vercel e iniciar capturas prospectivas. **No iniciar Fase 2 todavía.**
+  - Informe técnico: [docs/reports/2026-12-04-phase-1.7-probability-calibration.md](reports/2026-12-04-phase-1.7-probability-calibration.md).
+
+## Continuidad anterior — Fase 1.6
 
 - **1.5 integrada en `main` (`db16f87`):** CI post-merge 4/4 verde. Candidato `lgbm-v1-phase14-20261123` preservado inmutablemente en HF privado (`50fffc839eb85fc723fdbf31ff70b65676ae92e5`, intacto). Despliegue Cloud Run pendiente de consola `gcloud` personal/Cloud Shell; ventana prospectiva aún no iniciada hasta primera captura real prepartido en producción.
 - **1.6 implementada y evaluada sobre datos reales en `feat/ml-predictive-distributions`:**

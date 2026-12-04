@@ -182,7 +182,7 @@ def publish_bundle_to_hf(
     parent_prod_blobs = {
         s.rfilename: (s.blob_id, s.size)
         for s in (info.siblings or [])
-        if s.rfilename in PROTECTED_PRODUCTION_PATHS
+        if s.rfilename in PROTECTED_PRODUCTION_PATHS or s.rfilename.startswith("artifacts/candidates/")
     }
 
     commit_info = api.upload_folder(
@@ -202,9 +202,10 @@ def publish_bundle_to_hf(
         s.rfilename: (s.blob_id, s.size)
         for s in (new_info.siblings or [])
         if s.rfilename in PROTECTED_PRODUCTION_PATHS
+        or (s.rfilename.startswith("artifacts/candidates/") and not s.rfilename.startswith(prefix))
     }
     if new_prod_blobs != parent_prod_blobs:
-        raise RuntimeError("Production files changed unexpectedly during candidate upload!")
+        raise RuntimeError("Production or prior candidate files changed unexpectedly during upload!")
 
     return {
         "published": True,

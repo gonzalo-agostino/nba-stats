@@ -168,3 +168,96 @@ uv run python -m scripts.package_candidate_model download lgbm-v1-phase14-202611
 - **Inicio del modo sombra tras desplegar Cloud Run:**
   1. Verificar `GET /api/v1/models/registry` (confirma `active_model_id: legacy-prod-20261126`, `shadow_model_ids: ["lgbm-v1-phase14-20261123"]`).
   2. Disparar `POST /api/v1/models/shadow/capture` (o `workflow_dispatch` en `keepalive-and-sync.yml` con `run_shadow=true`, 0 créditos pagos) antes del tipoff y verificar resultados en la pestaña **Sombra** de Vercel (`GET /api/v1/models/shadow/compare` y `GET /api/v1/models/shadow/grade`).
+
+---
+
+## Guía de continuación desde PC personal — Cierre técnico de Fase 1 (1.1–1.7)
+
+### 1. Estado diferenciado al cierre técnico de Fase 1
+- **Fase 1 implementada:** 1.1–1.7 implementadas, revisadas y validadas offline/CI (sin modificar ranking oficial ni activar candidatos).
+- **Evaluación retrospectiva realizada:** completada sobre el snapshot congelado `e10c075614d58e5be6da9f7b1fc81a2b14093f3c` (manifiesto `9ccc9abb6b55ee7ade53f6758be7ef5525447c0b112242779c17cf777245bf2a`). **No se declara demostrada mejora de ROI ni rentabilidad.**
+- **Candidatos preservados (privados e inmutables en Hugging Face `gonzalo-agostino/nba-stats-data`):**
+  1. **Candidato sombra puntual (`lgbm-v1-phase14-20261123`):**
+     - Prefijo: `artifacts/candidates/lgbm-v1-phase14-20261123/`
+     - Commit remoto HF: **`50fffc839eb85fc723fdbf31ff70b65676ae92e5`** (`parent_commit: e10c075614d58e5be6da9f7b1fc81a2b14093f3c`)
+     - Archivos verificados (11 + `cohort_manifest.json`):
+       - `min_model.joblib`: `1ffc9b4eca51fc83c71a8873309c456752935c9240008037cbe1dfd44a35c04b`
+       - `pts_model.joblib`: `904d56831d8734339f1a3c77cdf8b72973bffab61d42469346de144cde9285b5`
+       - `reb_model.joblib`: `64fe15f70b73a9938f097438553979a2acffe16e9d4967746c4a4ec381b9b4ca`
+       - `ast_model.joblib`: `e9c6c1345e8b26919cd5429ef185bd0119f82924bec88a5a452140d0da0dd0cc`
+       - `stl_model.joblib`: `27100c76b5c0981d001dcaa9046dd2508bf203831c25a9fd7b6e28c8afc8fb90`
+       - `blk_model.joblib`: `ff20969d6d8c4695959e08a9faf6dc57b47810afcf579c9703562d71f0eba515`
+       - `tov_model.joblib`: `070f8da36cc853651c1725f8c34b1394250561459226235f34fc8cc0debd6719`
+       - `pf_model.joblib`: `a147acff01fc9122c27a7a1b61cdb8fd7ba3d7040b4c49d66352c5eee46a3426`
+       - `fga_model.joblib`: `1b8646ced85a51dc44844fcab45bae003aa83e05b5cf93b94f160b1c3728415e`
+       - `ftm_model.joblib`: `2a39d842c5b1a7013d4afb583eb9ed97eda18fbd7e411512fe0e8a679f2d7afa`
+       - `metadata.json`: `49204d4010333eaec39279acf5eb4bdbaabeff153b4a620280ed83cd00cce5b2`
+       - `cohort_manifest.json`: `9ccc9abb6b55ee7ade53f6758be7ef5525447c0b112242779c17cf777245bf2a`
+  2. **Candidato probabilístico (`lgbm-v1-prob-phase17-20261123`):**
+     - Prefijo: `artifacts/candidates/lgbm-v1-prob-phase17-20261123/`
+     - Commit remoto HF: **`7b78106300181f46e862ccd56493d92c3ba79030`** (`parent_commit: 50fffc839eb85fc723fdbf31ff70b65676ae92e5`, 27 archivos productivos + `phase14` verificados sin cambios)
+     - Archivos verificados (4 + `cohort_manifest.json`):
+       - `point_models.joblib`: `875ada46688142cb7d97c540e934702baaccd78813a86af9d3c0556ddac7dee4`
+       - `distribution_models.joblib`: `493d6d7a4d949556c3bff862c1c72b9b2e2893dbe4ce861a4625ffe39c19765e`
+       - `quantile_and_cqr_models.joblib`: `50eeda942b7a6e5d9a0f3408f136565ece04ff06c8b13b73bc614d9db475aa81`
+       - `calibrators.joblib`: `3dfefcd20a22802a0a921b7a6fa6cc3034bc0a6a6e72f5bedc51d38c46bc7241`
+       - `cohort_manifest.json`: `9ccc9abb6b55ee7ade53f6758be7ef5525447c0b112242779c17cf777245bf2a`
+- **Despliegue pendiente:** Cloud Run sigue en la revisión de Fase 0 **`nba-stats-api-p0-rw-b57dd7e`** (pendiente de desplegar desde PC personal con `gcloud` o Cloud Shell).
+- **Validación prospectiva pendiente:** la ventana prospectiva del modo sombra (14 jornadas / >=2.000 filas prepartido) no se considera iniciada hasta la primera captura durable en producción tras desplegar Cloud Run.
+- **Activación oficial pendiente:** `legacy-prod-20261126` continúa siendo el único modelo activo; ningún candidato ha sido promovido ni modificado el ranking oficial.
+
+### 2. Comandos de recuperación desde la PC personal (requiere token HF de solo lectura)
+
+```bash
+git pull origin main
+uv sync --locked --python 3.12
+
+# Recuperar y verificar candidato sombra puntual (Fase 1.4/1.5)
+uv run python scripts/package_candidate_model.py download lgbm-v1-phase14-20261123 \
+  /ruta/fuera/del/repo/lgbm-v1-phase14-20261123 \
+  --revision 50fffc839eb85fc723fdbf31ff70b65676ae92e5
+
+# Recuperar y verificar candidato probabilístico (Fase 1.7)
+uv run python scripts/package_candidate_model.py download lgbm-v1-prob-phase17-20261123 \
+  /ruta/fuera/del/repo/lgbm-v1-prob-phase17-20261123 \
+  --revision 7b78106300181f46e862ccd56493d92c3ba79030
+```
+
+### 3. Variables de configuración requeridas en Cloud Run (sin cambios de recursos ni APIs pagas)
+
+- Mantener los recursos y controles vigentes de `nba-stats-api-p0-rw-b57dd7e`:
+  - Servicio: `nba-stats-api` · Proyecto: `project-ef97d99c-fa46-42c1-80d` · Región: `us-central1`
+  - `2 vCPU`, `2 GiB`, `minScale=0`, `maxScale=1`, `concurrency=80`, `timeout=300s`
+  - `STORAGE_SYNC_BUDGET_SECONDS=120`, `STORAGE_REQUIRE_MANIFEST=true`, `STORAGE_REQUIRE_REMOTE_DURABILITY=true`, `STORAGE_ALLOW_EMPTY_BOOTSTRAP=false`, `AUTO_SYNC_ENABLED=false`
+  - Secretos ya configurados en el servicio: `HF_DATASET_REPO`, `HF_TOKEN`, `CRON_API_TOKEN`, `JWT_SECRET_KEY`, `APP_USERS_JSON` (o auth configurado), `CORS_ORIGINS`, `THE_ODDS_API_KEY` (opcional; el modo sombra usa `0` créditos de The Odds API).
+
+### 4. Procedimiento de despliegue de Cloud Run desde la PC personal o Cloud Shell
+
+1. Confirmar el estado actual del servicio y el último HEAD durable de HF (`e10c0756` o posterior si hubo actividad):
+   ```bash
+   gcloud run services describe nba-stats-api \
+     --project project-ef97d99c-fa46-42c1-80d --region us-central1 \
+     --format="value(status.latestReadyRevisionName,status.traffic)"
+   ```
+2. Verificar que el scheduler `keepalive-and-sync.yml` sigue pausado (`disabled_manually`) y que no hay escrituras en curso.
+3. Construir y desplegar el backend desde `main` (con `legacy-prod-20261126` activo y `lgbm-v1-phase14-20261123` en modo sombra), conservando exactamente los límites de recursos y variables anteriores (sin modificar `artifacts/models/` ni activar candidatos):
+   ```bash
+   gcloud run deploy nba-stats-api \
+     --project project-ef97d99c-fa46-42c1-80d \
+     --region us-central1 \
+     --source . \
+     --cpu 2 --memory 2Gi --min-instances 0 --max-instances 1 \
+     --concurrency 80 --timeout 300
+   ```
+4. Verificar salud, persistencia y registro:
+   - `GET /api/v1/health` → `200 OK`
+   - `GET /api/v1/models/registry` (autenticado) → `active_model_id: "legacy-prod-20261126"`, `shadow_model_ids: ["lgbm-v1-phase14-20261123"]`.
+
+### 5. Comprobación del modo sombra desde Vercel e inicio de capturas prospectivas
+
+1. Abrir [https://nba-stats-blond-phi.vercel.app/](https://nba-stats-blond-phi.vercel.app/), iniciar sesión y entrar en la pestaña **Sombra**.
+2. Antes del tipoff de una jornada NBA, disparar la primera captura prepartido (consume `0` créditos pagos):
+   - Opción A (API con `CRON_API_TOKEN`): `POST /api/v1/models/shadow/capture`
+   - Opción B (GitHub Actions manual): ejecutar `workflow_dispatch` sobre `.github/workflows/keepalive-and-sync.yml` con `run_shadow=true` (y el resto en `false`).
+3. Confirmar en la pestaña **Sombra** de Vercel que aparecen las proyecciones comparadas (`GET /api/v1/models/shadow/compare`) y, tras finalizar la jornada, la calificación emparejada (`GET /api/v1/models/shadow/grade`).
+4. **Estado del scheduler:** `.github/workflows/keepalive-and-sync.yml` permanece **`disabled_manually`** (0 ejecuciones automáticas) hasta decisión explícita del propietario tras validar en vivo el nuevo despliegue.
