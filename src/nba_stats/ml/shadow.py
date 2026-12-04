@@ -17,6 +17,7 @@ from nba_stats.data.prediction_history import (
     deterministic_prediction_id,
     publish_prediction_availability,
 )
+from nba_stats.data.temporal_integrity import evaluate_game_pregame_policy
 from nba_stats.features.unified import PregameContext
 from nba_stats.ml.phase14_evaluation import (
     BOOTSTRAP_REPLICAS,
@@ -204,9 +205,9 @@ def run_shadow_comparison(
     if tipoff_dt is None:
         prospective_reasons.append("missing_tipoff_utc")
     else:
-        if cutoff_utc > tipoff_dt:
+        if cutoff_utc >= tipoff_dt:
             prospective_reasons.append("cutoff_after_tipoff")
-        if generated_at > tipoff_dt:
+        if generated_at >= tipoff_dt:
             prospective_reasons.append("generated_after_tipoff")
     prospective_eligible = len(prospective_reasons) == 0
 
@@ -692,9 +693,9 @@ def grade_prospective_shadow(
             and cutoff_dt is not None
             and gen_dt is not None
             and avail_dt is not None
-            and gen_dt <= tipoff_dt
-            and cutoff_dt <= tipoff_dt
-            and avail_dt <= tipoff_dt
+            and gen_dt < tipoff_dt
+            and cutoff_dt < tipoff_dt
+            and avail_dt < tipoff_dt
         )
         if not is_prospective:
             excluded_non_prospective += 1
@@ -904,6 +905,7 @@ def capture_slate_shadow_predictions(
     active_model_id: str,
     games: list[dict[str, Any]],
     game_date_str: str,
+    slate_meta: dict[str, Any] | None = None,
     injury_context: dict[str, Any] | None = None,
     experimental_variant: str | None = "budget",
     storage_repo: str | None = None,
@@ -912,6 +914,7 @@ def capture_slate_shadow_predictions(
     from nba_stats.data.historical_context import HistoryBoundary
 
     now_utc = datetime.now(UTC)
+    day = datetime.fromisoformat(game_date_str[:10]).date()
     inj_prov = (injury_context or {}).get("history_provenance") or {}
     injury_capture_id = inj_prov.get("capture_id")
     by_name = (injury_context or {}).get("by_name") or {}
@@ -922,25 +925,27 @@ def capture_slate_shadow_predictions(
 
     for game in games:
         gid = str(game.get("game_id") or "")
-        raw_state = str(game.get("game_state") or "").strip().lower()
         status_name = str(game.get("status_name") or "").strip().upper()
-        status = str(game.get("status") or game.get("game_status") or "UNKNOWN").strip().upper()
-        tipoff_dt = _to_utc(
-            game.get("tipoff_utc")
-            or game.get("commence_time_utc")
-            or game.get("commence_time")
-            or game.get("game_time_utc")
+        status = str(game.get("game_status") or game.get("status") or "").strip()
+        game_state = str(game.get("game_state") or "").strip()
+        if not game_state and (
+            status_name == "STATUS_SCHEDULED" or status.upper() in {"SCHEDULED", "PREGAME", "PRE"}
+        ):
+            game_state = "pre"
+        decision = evaluate_game_pregame_policy(
+            {
+                **game,
+                "game_state": game_state,
+                "game_status": status,
+                "commence_time_utc": game.get("tipoff_utc") or game.get("commence_time_utc"),
+            },
+            ref_date=day,
+            now_utc=now_utc,
+            slate_meta=slate_meta,
+            con=con,
         )
-        is_pregame_status = (
-            raw_state == "pre"
-            or status_name == "STATUS_SCHEDULED"
-            or status in {"SCHEDULED", "PREGAME", "PRE"}
-        )
-        if not gid or not is_pregame_status:
-            skipped_games.append({"game_id": gid, "reason": f"status_{status.lower()}"})
-            continue
-        if tipoff_dt is None or now_utc >= tipoff_dt:
-            skipped_games.append({"game_id": gid, "reason": "tipoff_missing_or_passed"})
+        if not gid or not decision.eligible or decision.cutoff_utc is None:
+            skipped_games.append({"game_id": gid, "reason": decision.reason if gid else "missing_game_id"})
             continue
 
         home_id = game.get("home_team_id")
@@ -949,7 +954,6 @@ def capture_slate_shadow_predictions(
             skipped_games.append({"game_id": gid, "reason": "missing_team_ids"})
             continue
 
-        day = datetime.fromisoformat(game_date_str[:10]).date()
         first_year = day.year if day.month >= 7 else day.year - 1
         season = f"{first_year}-{(first_year + 1) % 100:02d}"
         boundary = HistoryBoundary.build(game_date_str[:10], now_utc)
@@ -994,8 +998,8 @@ def capture_slate_shadow_predictions(
                 ctx,
                 active_projections=active_projs,
                 active_model_id=active_model_id,
-                tipoff_utc=tipoff_dt,
-                game_status=status,
+                tipoff_utc=decision.cutoff_utc,
+                game_status=decision.game_state_category,
                 retrospective=False,
                 injury_capture_id=injury_capture_id,
                 experimental_variant=experimental_variant,

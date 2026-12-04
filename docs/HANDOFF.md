@@ -18,6 +18,14 @@ En el código de `main` en `1b26999`, ambos estados que degradan la salud (`RECO
 
 **Pendiente operativo.** Verificar la revisión y los pendientes del escritor activo antes de autorizar una sustitución. Si hay cambios locales sin publicar, preservarlos y reconciliarlos según [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md). Tras la autorización, ensayar el candidato con escritura deshabilitada y promover solo después de verificar el snapshot y el escritor único. Confirmar en producción `storage_ready=true`, una captura prepartido durable desde Vercel y la calificación de los picks pendientes.
 
+### Evaluación prospectiva y consultas de Sombra
+
+**Producción observada después de la recuperación del PR #14.** La API quedó en `nba-stats-api-pr14-rw-49d7729`. La [evidencia de recuperación](https://github.com/gonzalo-agostino/nba-stats/blob/8d08f0f/docs/HANDOFF.md#incidente-de-producción--capturar-sombra) registra cuatro ejecuciones guardadas en `f12c46a3` que quedaron fuera de la evaluación prospectiva porque se pasó la hora visible del partido como estado. Cloud Logging confirmó `OPTIONS 200` seguido de `GET 500` en `/api/v1/models/shadow/compare` entre las 20:08:03 y las 20:08:32 UTC del 4 de diciembre. DuckDB rechazó la conexión `read_only=True` al archivo en uso por conexiones con configuración de escritura. El navegador mostró un error CORS porque el 500 se produjo fuera de la respuesta habitual de esa consulta. Workbox repitió el fallo al procesar esa misma solicitud.
+
+**Corrección preparada en `fix/shadow-prospective-comparisons`.** La captura utiliza la política prepartido compartida con Paper Trading y guarda el estado canónico verificado. La evaluación exige que el corte, la generación y la disponibilidad precedan estrictamente al inicio. Las consultas de comparación y evaluación usan la conexión común de la API. Las cuatro ejecuciones históricas siguen registradas con la evidencia original. La validación posterior al despliegue debe comprobar una nueva captura elegible y ambas consultas autenticadas desde Vercel. Integración y despliegue pendientes de autorización del propietario.
+
+**Validación offline en Windows.** `uv run --no-sync pytest -q tests/test_model_versioning.py tests/test_security.py tests/test_paper_trading.py` pasó 47 pruebas. La regresión reproduce una hora visible de ESPN, comprueba que la captura durable entra en el conteo prospectivo y que un estado aplazado prevalece sobre una señal prepartido conflictiva. También mantiene abierta una conexión de escritura mientras las dos consultas autenticadas responden HTTP 200 con el origen permitido. Ruff, la comprobación global F821 y `git diff --check` pasaron.
+
 ## Continuidad vigente — Cierre técnico de Fase 1 (1.1–1.7) y preparación para PC personal
 
 - **Estado diferenciado al 2026-12-04:**

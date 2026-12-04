@@ -2561,6 +2561,7 @@ def create_app(
                 active_model_id=registry.active_model_id,
                 games=games,
                 game_date_str=game_date_str[:10],
+                slate_meta=slate,
                 injury_context=inj_ctx,
                 storage_repo=cfg.hf_dataset_repo or None,
             )
@@ -2612,19 +2613,16 @@ def create_app(
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
         """Read-only experimental shadow predictions vs active model (never mixed with official picks)."""
-        import duckdb
-
         from nba_stats.ml.shadow import read_shadow_comparisons
 
-        db_path = cfg.duckdb_path
-        if not db_path.exists():
+        if not cfg.duckdb_path.exists():
             return {
                 "experimental": True,
                 "not_included_in_official_picks": True,
                 "count": 0,
                 "rows": [],
             }
-        with duckdb.connect(str(db_path), read_only=True) as con:
+        with _connect_db() as con:
             return read_shadow_comparisons(
                 con, game_date=game_date, model_id=model_id, stat=stat, limit=limit
             )
@@ -2639,17 +2637,14 @@ def create_app(
         window_end_date: str | None = None,
     ) -> dict[str, Any]:
         """Read-only prospective grading summary for shadow candidate."""
-        import duckdb
-
         from nba_stats.ml.registry import load_registry
         from nba_stats.ml.shadow import grade_prospective_shadow
 
         registry = load_registry()
         target_id = model_id or (registry.shadow_model_ids[0] if registry.shadow_model_ids else registry.active_model_id)
-        db_path = cfg.duckdb_path
-        if not db_path.exists():
+        if not cfg.duckdb_path.exists():
             return {"model_id": target_id, "counts": {"captured_player_games": 0}}
-        with duckdb.connect(str(db_path), read_only=True) as con:
+        with _connect_db() as con:
             return grade_prospective_shadow(
                 con,
                 target_id,
