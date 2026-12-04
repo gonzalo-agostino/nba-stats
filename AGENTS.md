@@ -26,22 +26,14 @@ Todo el desarrollo de NBA Stats debe quedar publicado y documentado en GitHub. E
 | `docs/reports/` | Informes técnicos reproducibles por cada implementación relevante. |
 | `docs/adr/` | Registros de decisiones arquitectónicas relevantes (ADR). |
 
-## 3. Definition of Done obligatoria
+## 3. Flujo de trabajo y Definition of Done
 
-Ninguna implementación se considera terminada hasta cumplir **todos** los puntos siguientes:
+Desarrollo → tests → commit → push → integración → despliegue → pruebas en producción. NBA Stats es un proyecto personal. El propietario valida las funciones y la PWA desde [la aplicación en Vercel](https://nba-stats-blond-phi.vercel.app/) y acepta que el comportamiento real de la PWA pueda observarse después de desplegar.
 
-1. Código completo en una rama de desarrollo identificada (`feat/...` o `fix/...`).
-2. Tests y fixtures reproducibles versionados en `tests/` (sin llamadas reales a APIs pagas ni a Hugging Face).
-3. Migraciones (`src/nba_stats/data/migrations.py`) y scripts necesarios (`scripts/`) versionados.
-4. Suite completa y regresiones ejecutadas (`uv run pytest -v`, `uv run ruff check ...`, y en `frontend/`: `npx tsc --noEmit` + `npm run build`).
-5. Diff revisado (`git status`, `git diff`) verificando ausencia de archivos temporales, secretos o cambios fuera de alcance.
-6. Informe técnico guardado en `docs/reports/`.
-7. `docs/ROADMAP.md` actualizado.
-8. `docs/HANDOFF.md` actualizado (rama, SHA, PR, estado de CI, próxima tarea y bloqueantes).
-9. Commit realizado sobre la rama de desarrollo.
-10. Push de la rama a GitHub (`origin/<rama>`).
-11. Draft PR abierto en GitHub cuando corresponda (o enlace/instrucción registrada en `docs/HANDOFF.md` si la sesión no tiene token de API GitHub configurado).
-12. CI verificada y registrada (URL del run y resultado).
+- **Cambios de bajo riesgo.** Revisar el diff y ejecutar las validaciones pertinentes al cambio. Para documentación suele bastar verificar el contenido y `git diff --check`. Para código, ejecutar las pruebas, lint o build del área afectada y respetar los checks de CI aplicables. Registrar en GitHub la evidencia proporcional al cambio. Abrir o actualizar un PR cuando corresponda.
+- **Base de datos, persistencia, seguridad y cambios con riesgo de regresión material.** Ejecutar la suite y las regresiones pertinentes. Para migraciones persistentes, fijar y verificar el backup durable, ensayar en una copia aislada, verificar idempotencia, referencias y paridad del historial. Mantener durabilidad, CAS, escritor único y los controles de autenticación existentes. Versionar migraciones, fixtures sintéticos y scripts necesarios. Actualizar HANDOFF, ROADMAP o el informe técnico cuando cambie una decisión, un estado operativo o una evidencia relevante.
+- **Publicación y validación.** Hacer commit y push a la rama de trabajo. El push de una rama de trabajo puede generar un preview automático de Vercel. Para operaciones productivas, merge a `main` o publicación de imágenes, solicitar autorización final del propietario. Validar después desde producción según el alcance del cambio. El laboratorio PWA local, mkcert, firewall y pruebas físicas previas quedan fuera del flujo habitual.
+- **Alcance de infraestructura.** Incorporar controles adicionales solo cuando exista un riesgo concreto y demostrado para datos, seguridad o funcionamiento. El rollback activo queda como deuda `DEPLOY-02`. Mientras aplique, usar [ADR-0002](docs/adr/0002-safe-maintenance-forward-fix-recovery.md) y preservar siempre el último snapshot durable.
 
 ## 4. Artefactos y reproducibilidad
 
@@ -66,12 +58,13 @@ Nunca commitear ni publicar:
 ## 6. Restricciones operativas
 
 **Autorizado:**
-- Commit y push sobre ramas de desarrollo (`feat/...`, `fix/...`).
+- Commit y push sobre ramas de trabajo (`feat/...`, `fix/...`, `release/...`).
 - Ejecución de tests, linters, builds locales y validaciones offline con fixtures sintéticos o copias aisladas sin acceso a red.
+- Lectura autenticada para verificar backups de producción y descargar copias aisladas fuera de Git. Usar las credenciales locales autorizadas, sin imprimirlas ni versionarlas.
 
 **No autorizado sin aprobación explícita del propietario del repositorio:**
 - Merge automático a `main`.
-- Despliegue a producción (Hugging Face Spaces, Vercel u otro entorno productivo).
+- Despliegue a producción (Cloud Run, Vercel u otro entorno productivo) y publicación de imágenes.
 - Escrituras en el repositorio real de Hugging Face (`HF_DATASET_REPO`).
 - Consumo de APIs pagas (The Odds API, Vertex AI / LLMs pagos).
 - Modificaciones destructivas del historial Git (`git push --force`, `git reset --hard` sobre commits publicados, rebase de ramas compartidas).

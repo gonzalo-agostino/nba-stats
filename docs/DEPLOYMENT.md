@@ -1,14 +1,18 @@
 # Guía de Despliegue, Persistencia, Artefactos y Rollback
 
+## Flujo habitual
+
+Desarrollo → tests → commit → push → integración → despliegue → pruebas en [producción](https://nba-stats-blond-phi.vercel.app/). Las validaciones locales y de CI se eligen según el riesgo. Para cambios en base de datos, seguridad o persistencia, conservar las pruebas de regresión pertinentes y los controles de integridad. El push a una rama de trabajo puede generar un preview automático. Solo las operaciones productivas, el merge y la publicación de imágenes requieren autorización final. Los controles de infraestructura nuevos requieren un riesgo concreto y demostrado.
+
 ## Ventana controlada de Fase 0 — plan para autorización
 
-**Decisión del propietario (2026-12-03 ART).** La evidencia automatizada de PWA se acepta para preparar y autorizar la ventana. Las pruebas físicas en Windows y teléfonos pasan a la validación posterior al despliegue controlado. Se acepta expresamente el riesgo de detectar entonces diferencias de instalación standalone, actualización de service workers, sesiones, segundo plano y reconexión. La matriz física sigue pendiente y sus resultados deben registrarse antes de cerrar operativamente Fase 0.
+**Decisión del propietario.** La evidencia automatizada PWA permite avanzar al despliegue. La validación funcional y física se hace después, desde Vercel, sin laboratorio local, mkcert ni cambios de firewall. El propietario acepta el riesgo de detectar en producción diferencias de instalación, actualización, sesión, segundo plano y reconexión. El rollback activo se mantiene como deuda `DEPLOY-02`, fuera de los requisitos para autorizar el lanzamiento.
 
 **Antes de pedir el GO definitivo**
 
 1. Con acceso de solo lectura a HF, fijar el HEAD durable actual de `gonzalo-agostino/nba-stats-data`. Descargar el DuckDB y su manifiesto de ese mismo SHA a un directorio privado fuera de Git y del warehouse de trabajo. Verificar tamaño, SHA-256, migraciones y conteos del manifiesto. Ejecutar `uv run --no-sync python scripts/release/verify_production_snapshot.py <backup.duckdb> <manifest.json>`. Sobre una copia desechable aplica las migraciones pendientes de 003–007 y repite el runner para comprobar idempotencia. Compara por contenido y multiplicidad todas las filas de las tablas originales en ambos sentidos, incluyendo estados, resultados, legs, auditorías e idempotencia. Comprueba las referencias del esquema final. Si el HEAD cambia, repetir contra el nuevo par antes del corte. Publicar solo SHA, tamaños, conteos agregados y resultado.
 2. Validar el ZIP de Actions, `source-sha.txt`, `archive.sha256`, `build.json` y manifiesto OCI de `candidate.oci.tar`. Candidato `b57dd7e5a051c5d3d80fc95a586b2a54222f1ffe`, digest aprobado `sha256:43a084cb08c90cfb627d7afa589c7cd681c013a1205f0df66bc4312c58312301`. Confirmar permisos del repositorio existente y copia con `skopeo copy --preserve-digests` únicamente durante la ventana autorizada. Verificar entonces el digest remoto antes de usarlo en Cloud Run. [Artefacto 15762499504](https://github.com/gonzalo-agostino/nba-stats/actions/runs/47175077371/artifacts/15762499504).
-3. Confirmar en Vercel que Production sigue `main`, Root Directory es `frontend` y `VITE_API_BASE_URL` apunta al servicio Cloud Run esperado. Revisar cómo se omiten previews de `release/phase-0-final` y cómo se controla el despliegue de Production al hacer merge. Fijar el SHA a fusionar y verificar que `src/`, `frontend/`, lockfiles y Dockerfile corresponden al candidato probado.
+3. Confirmar en Vercel que Production sigue `main`, Root Directory es `frontend` y `VITE_API_BASE_URL` apunta al servicio Cloud Run esperado. Coordinar el despliegue automático de Production con el momento del merge. Fijar el SHA a fusionar y verificar que `src/`, `frontend/`, lockfiles y Dockerfile corresponden al candidato probado.
 
 **Secuencia de la ventana (requiere autorización explícita)**
 
@@ -16,7 +20,7 @@
 2. Pausar automatizaciones, comprobar que no haya ejecuciones en curso y bloquear el ingreso de nuevas mutaciones. Drenar el escritor actual **antes de cambiarlo**. Exigir ausencia de pendientes, igualdad de generaciones y confirmar el HEAD durable. Si hubo escrituras desde el ensayo, verificar y ensayar sobre el nuevo HEAD. Ante conflicto, divergencia, pendientes que no drenan o fallo de verificación, detener el corte y preservar los estados.
 3. Ensayar la revisión por digest sin tráfico público. Mantener `STORAGE_WRITE_ENABLED=false`, `STORAGE_AUTO_PERSIST_MIGRATIONS=false`, `AUTO_SYNC_ENABLED=false`, `STORAGE_REQUIRE_MANIFEST=true`, `STORAGE_REQUIRE_REMOTE_DURABILITY=true` y bootstrap vacío deshabilitado. Validar salud, estado de almacenamiento, lectura de históricos, el HEAD esperado y cero cambios en HF. Comprobar que ninguna instancia escritora saliente pueda recibir escrituras antes de habilitar la nueva.
 4. Con la entrada de mutaciones aún cerrada, habilitar al único escritor nuevo y publicar la migración bajo CAS contra el HEAD drenado. Verificar el nuevo snapshot durable con manifiesto y esquema 001–007, y comparar los históricos antes de abrir mutaciones. Revisar salud, estado y errores en Cloud Run. Autorizar el merge a `main` cuando el backend esté listo para el cliente nuevo y coordinar el despliegue de Vercel al SHA aprobado. Confirmar el despliegue activo, CORS, sesión y rutas principales. Reabrir mutaciones cuando ambos servicios pasen los controles. El scheduler queda pausado hasta una decisión explícita posterior.
-5. Ejecutar la [matriz física PWA](reports/2026-12-03-pwa-physical-protocol.md) durante la validación posterior. Usar datos sintéticos para los casos de error inyectado, offline con escritura y alternancia de versiones. Registrar los casos observados sobre producción sin inyectar fallos ni crear registros de prueba reales. Una regresión operativa suspende el cierre de Fase 0.
+5. Validar desde [Vercel](https://nba-stats-blond-phi.vercel.app/) en el navegador habitual y los dispositivos disponibles. Abrir la versión desplegada, iniciar sesión, consultar históricos y resultados, recargar y comprobar la sesión. Instalar o abrir la PWA, comprobar modo standalone, actualización del service worker al actualizar o reabrir, segundo plano y reconexión con navegación de solo lectura. Verificar salud y ausencia de nuevos errores relevantes. Mantener los casos de inyección de errores, compatibilidad entre versiones y reintentos con escritura en la evidencia automatizada. Registrar fecha, SHA, dispositivo y resultado breve. Una regresión que afecte datos, seguridad o uso normal suspende el cierre operativo y se corrige con ADR-0002 cuando corresponda.
 
 **Contingencia.** Rige [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md). Bloquear mutaciones, drenar antes de retirar al escritor, conservar el último HEAD durable y corregir hacia adelante. Tras avanzar el esquema durable, queda prohibido reactivar un escritor anterior incompatible o reemplazar el HEAD por uno histórico. `DEPLOY-02` sigue abierto. Fase 1 permanece pendiente de la aceptación operativa.
 
@@ -24,7 +28,7 @@
 
 ## 1. Arquitectura de despliegue
 
-- **Backend (FastAPI + DuckDB + LightGBM):** Contenedor Docker (`Dockerfile`, Python 3.12-slim, usuario no-root `user`, `PORT=8080` / `app_port: 7860` en HF Spaces) desplegable en Hugging Face Spaces mediante `scripts/deploy_hf_space.py`.
+- **Backend (FastAPI + DuckDB + LightGBM):** Contenedor Docker (`Dockerfile`, Python 3.12-slim, usuario no-root `user`, `PORT=8080`) en Cloud Run (`nba-stats-api`, `us-central1`).
 - **Persistencia remota:** Dataset privado de Hugging Face (`HF_DATASET_REPO`) con publicación atómica de `data/warehouse/nba.duckdb` y `data/warehouse/nba.duckdb.manifest.json` administrada por `StorageManager`.
 - **Frontend (React 19 + Vite PWA):** Desplegable en Vercel con Root Directory `frontend` (`frontend/vercel.json`) y variable `VITE_API_BASE_URL`.
 - **Automatización (GitHub Actions):**
@@ -41,7 +45,7 @@ Ver plantilla sin secretos en [`.env.example`](../.env.example). Variables crít
 - `CORS_ORIGINS` (orígenes autorizados del frontend).
 - `GOOGLE_CLOUD_PROJECT`, `GOOGLE_CLOUD_LOCATION`, `VERTEX_MODEL_NAME` (opcional, solo AI Copilot).
 
-## 3. Procedimiento de despliegue autorizado (solo cuando el propietario lo apruebe)
+## 3. Referencia histórica — procedimiento anterior con Hugging Face Spaces
 
 ### Pre-checks obligatorios (en local / CI)
 

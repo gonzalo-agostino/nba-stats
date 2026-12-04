@@ -4,7 +4,15 @@
 > **Rama activa de trabajo:** `feat/paper-trading-temporal-integrity` (basada en `feat/prediction-history` @ `384a5eb` + merge documental de `docs/restore-master-roadmap` @ `c216990`)
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
-## 1. Estado de ramas y commits (comprobado)
+## Estado vigente — cierre de Fase 0
+
+El propietario aprobó el flujo habitual **desarrollo → tests → commit → push → integración → despliegue → pruebas en producción**. Las pruebas físicas PWA se hacen en el dominio productivo de Vercel después del despliegue. El laboratorio, los certificados locales y el firewall quedan fuera de este flujo. El propietario acepta detectar durante la validación posterior diferencias de instalación, actualización, sesión y reconexión. Aplicar validación proporcional en cambios de bajo riesgo y controles reforzados en seguridad, persistencia y base de datos.
+
+Trabajar sobre `release/phase-0-final` y [PR #8](https://github.com/gonzalo-agostino/nba-stats/pull/8). El candidato técnico es `b57dd7e`. La rama puede publicarse con su preview automático. Antes del corte productivo quedan el backup HF actual y el ensayo con paridad sobre datos reales, la comprobación local del OCI y la autorización final de publicación de imagen, merge y despliegue. El ensayo sintético 002→007 pasó. HF exige una credencial de lectura que todavía no estaba disponible en la PC de escritorio al comprobar el acceso.
+
+Mantener 2 vCPU / 2 GiB, `minScale=0`, `maxScale=1` y el presupuesto de sync actual. [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md) conserva su carácter temporal y `DEPLOY-02` sigue abierto como deuda operativa sin condicionar el lanzamiento a rollback activo. Seguir [el plan de despliegue y pruebas en producción](DEPLOYMENT.md#ventana-controlada-de-fase-0--plan-para-autorización). Fase 1 continúa planificada.
+
+## 1. Estado de ramas y commits (histórico)
 
 | Rama | SHA (HEAD comprobado) | Estado respecto a `origin` | Rol / Contenido |
 | --- | --- | --- | --- |
@@ -99,4 +107,4 @@ Base `4200904`, rama `release/phase-0-final`, Draft PR #8. Se amplían fixture i
 
 **Reanudación desde la PC de escritorio (2026-12-04 UTC):** laboratorio sintético reconstruido con Python 3.12 y Node 22, CA exclusiva y HTTPS verificado en loopback. Pendientes la confianza de CA, el firewall LAN temporal y la matriz física. GitHub confirmó scheduler `active` con cero corridas y el artefacto OCI vigente. El bundle de producción contiene la URL Cloud Run. Falta verificar los ajustes efectivos y evitar el despliegue automático de Vercel antes del push de evidencia. Ver [evidencia de escritorio y propuesta de publicación](reports/2026-12-03-phase-0-operational-inventory.md#7-reanudación-en-la-pc-de-escritorio-2026-12-04-utc).
 
-**Decisión posterior del propietario (2026-12-03 ART):** se acepta el riesgo de realizar la matriz física PWA en la validación posterior al despliegue controlado. Se suspende el laboratorio local. El verificador de snapshot y migraciones pasó con un fixture sintético 002, incluidas la idempotencia y la paridad de filas. La verificación real sigue pendiente de acceso de solo lectura a HF (HTTP 401 en esta PC). Actions confirmó el run OCI y los metadatos del artefacto, con descarga completa y verificación local pendientes. El push a la rama del PR espera confirmar la omisión de previews automáticos de Vercel. Ver [plan de la ventana](DEPLOYMENT.md#ventana-controlada-de-fase-0--plan-para-autorización).
+**Decisión posterior del propietario (2026-12-03 ART):** se suspendió el laboratorio local. El verificador de snapshot y migraciones pasó con un fixture sintético 002, incluidas la idempotencia y la paridad de filas. La verificación real sigue pendiente de acceso de solo lectura a HF (HTTP 401 en esta PC). Actions confirmó el run OCI y los metadatos del artefacto, con descarga completa y verificación local pendientes. El estado vigente de esta página reemplaza la espera de confirmación de previews antes del push.
