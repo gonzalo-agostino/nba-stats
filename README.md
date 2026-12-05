@@ -105,6 +105,8 @@ Compara en paralelo las proyecciones del modelo activo en producción (`legacy-p
 
 ## Flujo Diario Recomendado
 
+Al abrir la app o volver del segundo plano, se muestra la jornada NBA vigente. La fecha cambia a las 04:00 de Nueva York. Podés consultar otras fechas durante el uso de la app.
+
 1. **Actualizar todo** sincroniza boxscores y lesiones, califica los picks y combinadas pendientes, y captura **Sombra** para la jornada seleccionada antes del inicio de los partidos. Si cancelás la descarga de líneas, la actualización gratuita continúa.
 2. **Revisar lesiones y partidos:** abrí **Partidos** para revisar cruces del día, B2B y bajas confirmadas de ESPN.
 3. **Filtrar y validar:** en **Props**, recorré oportunidades con `↑` / `↓`, revisá splits L10/L20, contexto de blowout/defensa rival y simulaciones **WOWY** si hay bajas relevantes.
