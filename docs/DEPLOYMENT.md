@@ -6,7 +6,7 @@ Desarrollo → tests → commit → push → integración → despliegue → pru
 
 ## Despliegue del fix de cierre operativo desde Cloud Shell
 
-Tras la autorización y el merge, validar el SHA integrado con CI y Release Validation. Mantener el scheduler pausado y aplicar el drenaje de [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md). Antes de retirar el escritor, comprobar generaciones iguales, cero pendientes y el último HEAD de HF verificado. Durante el ensayo de solo lectura, confirmar cero cambios en ese HEAD y cero instancias escritoras salientes antes de habilitar al nuevo escritor.
+Tras la autorización y el merge, validar el SHA integrado con CI. Usar el OCI aprobado por Release Validation del SHA integrado o de un árbol Git idéntico. Mantener el scheduler pausado y aplicar el drenaje de [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md). Antes de retirar el escritor, comprobar generaciones iguales, cero pendientes y el último HEAD de HF verificado. Durante el ensayo de solo lectura, confirmar cero cambios en ese HEAD y cero instancias escritoras salientes antes de habilitar al nuevo escritor.
 
 ```bash
 project=project-ef97d99c-fa46-42c1-80d
@@ -28,12 +28,12 @@ gcloud run deploy "$service" --project "$project" --region "$region" \
   --update-env-vars 'STORAGE_WRITE_ENABLED=false,STORAGE_AUTO_PERSIST_MIGRATIONS=false,AUTO_SYNC_ENABLED=false,STORAGE_REQUIRE_MANIFEST=true,STORAGE_REQUIRE_REMOTE_DURABILITY=true,STORAGE_ALLOW_EMPTY_BOOTSTRAP=false,STORAGE_SYNC_BUDGET_SECONDS=120'
 ```
 
-Comprobar salud, `storage/status`, el mismo HEAD y las lecturas autenticadas en la revisión de ensayo. Con el escritor anterior drenado y retirado de acuerdo con ADR-0002, preparar la revisión escritora con el mismo digest y configuración.
+Comprobar salud, `storage/status`, el mismo HEAD y las lecturas autenticadas en la revisión de ensayo. El calentamiento de inicio puede marcar `DIRTY` local en el ensayo de solo lectura. Comprobar que la revisión arrancó `CLEAN`, que sigue con `writes_enabled=false`, que Cloud Logging registra cero mutaciones exitosas y que HF conserva el HEAD drenado. Con el escritor anterior drenado y retirado de acuerdo con ADR-0002, preparar la revisión escritora con el mismo digest y configuración.
 
 ```bash
 gcloud run deploy "$service" --project "$project" --region "$region" \
   --image "$image@$digest" --no-traffic \
-  --update-env-vars 'STORAGE_WRITE_ENABLED=true'
+  --update-env-vars 'STORAGE_WRITE_ENABLED=true,STORAGE_AUTO_PERSIST_MIGRATIONS=true'
 writer=$(gcloud run services describe "$service" --project "$project" --region "$region" \
   --format='value(status.latestReadyRevisionName)')
 gcloud run services update-traffic "$service" --project "$project" --region "$region" \

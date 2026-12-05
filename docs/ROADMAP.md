@@ -560,7 +560,7 @@ No migrar únicamente por alcanzar un tamaño determinado de base de datos.
 
 ## 7. Trabajos transversales y cierre operativo (Etapa F)
 
-**2026-12-05 — Validación operativa de fases 0 y 1 en curso.** Se comprobó la recuperación del snapshot durable tras la terminación de una instancia, y la captura prospectiva quedó bloqueada por memoria en Cloud Run con 2 GiB. La matriz y los criterios pendientes se mantienen en el [informe de cierre operativo](reports/2026-12-05-phase-01-operational-close.md). El cierre requiere confirmar la primera captura elegible durable y la evaluación emparejada posterior a los partidos.
+**2026-12-05 — Validación operativa de fases 0 y 1 en curso.** Se comprobó la recuperación del snapshot durable tras la terminación de una instancia. El fix de memoria se desplegó con 2 GiB y la primera captura elegible quedó confirmada en Hugging Face. La matriz y los criterios pendientes se mantienen en el [informe de cierre operativo](reports/2026-12-05-phase-01-operational-close.md). La primera evaluación emparejada espera la liquidación de los partidos de esa captura.
 
 | ID | Estado y criterio |
 |---|---|
