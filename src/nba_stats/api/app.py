@@ -2624,7 +2624,7 @@ def create_app(
     ) -> dict[str, Any]:
         """Capture pregame shadow predictions alongside active model (0 paid API calls)."""
         _assert_storage_writable()
-        ref_date = (game_date or _now_nba_et().date().isoformat())[:10]
+        ref_date = (game_date or nba_today().isoformat())[:10]
         try:
             summary = _run_shadow_capture_for_date(game_date_str=ref_date, model_id=model_id)
         except FileNotFoundError as exc:
@@ -2666,7 +2666,7 @@ def create_app(
 
     @app.get(
         "/api/v1/models/shadow/grade",
-        dependencies=[require_user_auth],
+        dependencies=[require_operator_auth],
     )
     def get_shadow_grade(
         model_id: str | None = None,

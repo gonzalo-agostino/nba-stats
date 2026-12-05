@@ -142,14 +142,18 @@ def _add_shifted_ewma_features(
     df: pd.DataFrame,
     con: duckdb.DuckDBPyConnection,
     span: int = 10,
+    *,
+    game_id: str | None = None,
 ) -> pd.DataFrame:
     """Compute player EWMA through the last completed NBA date."""
     raw = con.execute(
-        """
+        f"""
         SELECT game_id, player_id, game_date, min, pts, reb, ast, fga, usg_pct
         FROM player_game_logs
+        {"WHERE player_id IN (SELECT player_id FROM player_game_logs WHERE game_id = ?)" if game_id is not None else ""}
         ORDER BY player_id, game_date, game_id
-        """
+        """,
+        [game_id] if game_id is not None else [],
     ).fetchdf()
 
     if raw.empty:
@@ -179,19 +183,21 @@ def _add_shifted_ewma_features(
 def build_feature_dataframe(
     con: duckdb.DuckDBPyConnection,
     config: FeaturesConfig | None = None,
+    *,
+    game_id: str | None = None,
 ) -> pd.DataFrame:
     """Build the training matrix using prior NBA dates and archived injury availability."""
     cfg = config or FeaturesConfig()
     logger.info("Computing base SQL features (fatigue, rolling, matchup, DvP)...")
-    base_df = compute_base_sql_features(con)
+    base_df = compute_base_sql_features(con, game_id=game_id)
     if base_df.empty:
         return base_df
 
     logger.info("Computing shifted EWMA features (span=%d)...", cfg.ewma_span)
-    df = _add_shifted_ewma_features(base_df, con, span=cfg.ewma_span)
+    df = _add_shifted_ewma_features(base_df, con, span=cfg.ewma_span, game_id=game_id)
 
     logger.info("Computing WOWY and team absence features...")
-    wowy_df = compute_wowy_features(con, config=cfg)
+    wowy_df = compute_wowy_features(con, config=cfg, game_id=game_id)
     df = df.merge(wowy_df, on=["game_id", "player_id"], how="left")
 
     df["history_basis"] = "nba_date_approximation_v1"

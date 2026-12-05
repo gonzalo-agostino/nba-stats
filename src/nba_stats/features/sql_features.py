@@ -411,6 +411,8 @@ ORDER BY pb.game_date, pb.game_id, pb.player_id
 """
 
 
-def compute_base_sql_features(con: duckdb.DuckDBPyConnection) -> pd.DataFrame:
+def compute_base_sql_features(con: duckdb.DuckDBPyConnection, *, game_id: str | None = None) -> pd.DataFrame:
     """Execute the anti-leakage SQL feature query against DuckDB."""
+    if game_id is not None:
+        return con.execute(f"SELECT * FROM ({BASE_SQL_FEATURES_QUERY}) WHERE game_id = ?", [game_id]).fetchdf()
     return con.execute(BASE_SQL_FEATURES_QUERY).fetchdf()

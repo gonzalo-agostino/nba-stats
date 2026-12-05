@@ -2,107 +2,84 @@ name: Keep-Alive, Auto-Sync & Daily Prop Snapshots
 
 on:
   schedule:
-    # Keep backend warm (every 6 hours)
-    - cron: "0 */6 * * *"
-    # Post East-Coast games sync & grade (04:30 UTC = 01:30 ART)
-    - cron: "30 4 * * *"
-    # Post West-Coast games sync & grade (08:30 UTC = 05:30 ART)
-    - cron: "30 8 * * *"
-    # Mid-morning catch-up sync & grade (13:30 UTC = 10:30 ART)
-    - cron: "30 13 * * *"
-    # Pre-game automatic prop lines snapshot & pick tracking (21:30 UTC = 18:30 ART)
-    - cron: "30 21 * * *"
+    # Postgame sync, grading and evaluation (UTC).
+    - cron: "30 4,8,13 * * *"
+    # Cover afternoon and evening tipoffs. The API excludes games already started.
+    - cron: "17 14,17,20,23 * * *"
   workflow_dispatch:
     inputs:
       run_snapshot:
-        description: "Also capture today's prop lines & picks (mode=saver)"
+        description: "Authorize a saver prop-lines snapshot (up to 3 Odds API credits per eligible game)"
         required: false
-        default: "false"
+        default: false
         type: boolean
       run_shadow:
-        description: "Capture pre-game shadow model predictions (0 paid API credits)"
+        description: "Capture paired pregame forecasts (0 paid API credits)"
         required: false
-        default: "false"
+        default: false
         type: boolean
+
+permissions: {}
+
+concurrency:
+  group: nba-stats-production-maintenance
+  cancel-in-progress: false
 
 jobs:
   ping-and-sync:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        shell: bash
+    env:
+      BACKEND_URL: ${{ secrets.BACKEND_URL }}
+      CRON_API_TOKEN: ${{ secrets.CRON_API_TOKEN }}
     steps:
-      - name: Wake up backend & check health
-        env:
-          BACKEND_URL: ${{ secrets.BACKEND_URL }}
+      - name: Verify backend and durable storage readiness
         run: |
-          if [ -z "$BACKEND_URL" ]; then
-            echo "Falta configurar el secret BACKEND_URL en GitHub"
-            exit 0
-          fi
-          URL="${BACKEND_URL%/}"
-          echo "Checking health at $URL/api/v1/health ..."
-          curl -fsS --retry 3 --retry-delay 5 --max-time 90 "$URL/api/v1/health"
-          echo ""
+          : "${BACKEND_URL:?Missing BACKEND_URL}" "${CRON_API_TOKEN:?Missing CRON_API_TOKEN}"
+          curl -fsS --retry 3 --retry-delay 5 --max-time 90 "${BACKEND_URL%/}/api/v1/health" |
+            jq -e '.status == "ok" and .storage_ready == true'
 
-      - name: Auto-sync NBA boxscores & grade pending picks/parlays
-        if: >-
-          github.event.schedule == '30 4 * * *' ||
-          github.event.schedule == '30 8 * * *' ||
-          github.event.schedule == '30 13 * * *' ||
-          github.event_name == 'workflow_dispatch'
-        env:
-          BACKEND_URL: ${{ secrets.BACKEND_URL }}
-          CRON_API_TOKEN: ${{ secrets.CRON_API_TOKEN }}
+      - name: Sync NBA box scores and durably grade picks and parlays
+        if: github.event.schedule == '30 4,8,13 * * *' || github.event_name == 'workflow_dispatch'
         run: |
-          if [ -z "$BACKEND_URL" ]; then
-            echo "Falta configurar el secret BACKEND_URL en GitHub"
-            exit 1
-          fi
-          if [ -z "$CRON_API_TOKEN" ]; then
-            echo "Falta configurar el secret CRON_API_TOKEN en GitHub"
-            exit 1
-          fi
-          URL="${BACKEND_URL%/}"
-          echo "Running incremental sync & grading at $URL/api/v1/sync ..."
-          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "$URL/api/v1/sync"
-          echo ""
+          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "${BACKEND_URL%/}/api/v1/sync" |
+            jq -e '
+              if .status == "ok" and .persistence.durable == true
+                and (.games_ingested | type == "number")
+                and (.graded_picks.graded | type == "number")
+                and (.graded_parlays.graded | type == "number")
+              then {games_ingested, picks_graded: .graded_picks.graded,
+                parlays_graded: .graded_parlays.graded, persistence: .persistence.status}
+              else error("NBA sync, grading or remote persistence unconfirmed") end'
 
-      - name: Pre-game automatic prop snapshot (saver mode, 0 duplicate credits)
-        if: >-
-          github.event.schedule == '30 21 * * *' ||
-          (github.event_name == 'workflow_dispatch' && inputs.run_snapshot == true)
-        env:
-          BACKEND_URL: ${{ secrets.BACKEND_URL }}
-          CRON_API_TOKEN: ${{ secrets.CRON_API_TOKEN }}
+      - name: Evaluate paired forecasts against final NBA results
+        if: github.event.schedule == '30 4,8,13 * * *' || github.event_name == 'workflow_dispatch'
         run: |
-          if [ -z "$BACKEND_URL" ]; then
-            echo "Falta configurar el secret BACKEND_URL en GitHub"
-            exit 1
-          fi
-          if [ -z "$CRON_API_TOKEN" ]; then
-            echo "Falta configurar el secret CRON_API_TOKEN en GitHub"
-            exit 1
-          fi
-          URL="${BACKEND_URL%/}"
-          echo "Running pre-game prop snapshot at $URL/api/v1/props/snapshot?mode=saver ..."
-          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "$URL/api/v1/props/snapshot?mode=saver"
-          echo ""
-          echo "Pre-warming Prop Board cache..."
-          curl -fsS --max-time 120 "$URL/api/v1/props/board" > /dev/null
-          echo "Board cache warmed."
+          curl -fsS -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 120 "${BACKEND_URL%/}/api/v1/models/shadow/grade" |
+            jq -e '
+              if (.counts.evaluable_player_games | type == "number") and (.progress | type == "object")
+              then {model_id, counts, progress, metrics_played}
+              else error("Missing prospective evaluation") end'
 
-      - name: Pre-game shadow capture (0 paid API credits, when snapshot not run)
+      - name: Capture active and shadow pregame forecasts (0 paid API credits)
         if: >-
-          github.event_name == 'workflow_dispatch' &&
-          inputs.run_shadow == true &&
-          inputs.run_snapshot != true
-        env:
-          BACKEND_URL: ${{ secrets.BACKEND_URL }}
-          CRON_API_TOKEN: ${{ secrets.CRON_API_TOKEN }}
+          github.event.schedule == '17 14,17,20,23 * * *' ||
+          (github.event_name == 'workflow_dispatch' && inputs.run_shadow && !inputs.run_snapshot)
         run: |
-          if [ -z "$BACKEND_URL" ] || [ -z "$CRON_API_TOKEN" ]; then
-            echo "Falta configurar BACKEND_URL o CRON_API_TOKEN en GitHub"
-            exit 1
-          fi
-          URL="${BACKEND_URL%/}"
-          echo "Running pre-game shadow capture at $URL/api/v1/models/shadow/capture ..."
-          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "$URL/api/v1/models/shadow/capture"
-          echo ""
+          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "${BACKEND_URL%/}/api/v1/models/shadow/capture" |
+            jq -e '
+              if .persistence.durable == true and (.captured_runs | type == "number")
+                and (.teams | type == "array") and all(.teams[]; .prospective_eligible == true)
+              then {game_date, captured_runs, teams_processed, skipped_games, persistence: .persistence.status}
+              else error("Pregame capture unavailable, ineligible or unconfirmed in remote storage") end'
+
+      - name: Capture paid prop lines only with explicit manual opt-in
+        if: github.event_name == 'workflow_dispatch' && inputs.run_snapshot
+        run: |
+          curl -fsS -X POST -H "X-Cron-Token: $CRON_API_TOKEN" --max-time 300 "${BACKEND_URL%/}/api/v1/props/snapshot?mode=saver" |
+            jq -e '
+              if .persistence.durable == true
+              then {persistence: .persistence.status, shadow_capture}
+              else error("Paid snapshot remote persistence unconfirmed") end'

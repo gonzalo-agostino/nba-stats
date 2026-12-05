@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -290,6 +290,7 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
     """End-to-end offline regression test for POST /api/v1/models/shadow/capture (exercises _get_shadow_simulator)."""
     import shutil
 
+    from nba_stats.api import app as api_app
     from nba_stats.api.security import create_access_token
     from nba_stats.data.schema import init_schema
     from nba_stats.data.storage import REMOTE_DB_PATH
@@ -437,10 +438,12 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
     backend = InMemoryFakeHFBackend()
     initial_head = backend.seed_from_db_path(settings.duckdb_path, include_manifest=True)
     app = create_app(settings=settings, enable_scheduler=False, storage_backend=backend)
+    monkeypatch.setattr(api_app, "nba_today", lambda: date.fromisoformat(slate_date))
+    cron_headers = {"X-Cron-Token": "test-cron-token-1234567890"}
     with TestClient(app) as client:
         resp = client.post(
-            f"/api/v1/models/shadow/capture?game_date={slate_date}",
-            headers={"X-Cron-Token": "test-cron-token-1234567890"},
+            "/api/v1/models/shadow/capture",
+            headers=cron_headers,
         )
         assert resp.status_code == 200, resp.text
         token, _, _ = create_access_token(auth_secret, ttl_minutes=60)
@@ -459,7 +462,10 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
         assert grade.status_code == 200, grade.text
         assert grade.headers["access-control-allow-origin"] == origin
         assert grade.json()["counts"]["captured_player_games"] > 0
+        assert client.get("/api/v1/models/shadow/grade", headers=cron_headers).json() == grade.json()
+        assert client.get("/api/v1/models/shadow/compare", headers=cron_headers).status_code == 403
     body = resp.json()
+    assert body["game_date"] == slate_date
     assert body["captured_runs"] >= 1
     assert all(team["prospective_eligible"] for team in body["teams"])
     assert body["skipped_games"] == [

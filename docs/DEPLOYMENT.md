@@ -4,6 +4,44 @@
 
 Desarrollo → tests → commit → push → integración → despliegue → pruebas en [producción](https://nba-stats-blond-phi.vercel.app/). Las validaciones locales y de CI se eligen según el riesgo. Para cambios en base de datos, seguridad o persistencia, conservar las pruebas de regresión pertinentes y los controles de integridad. El push a una rama de trabajo puede generar un preview automático. Solo las operaciones productivas, el merge y la publicación de imágenes requieren autorización final. Los controles de infraestructura nuevos requieren un riesgo concreto y demostrado.
 
+## Despliegue del fix de cierre operativo desde Cloud Shell
+
+Tras la autorización y el merge, validar el SHA integrado con CI y Release Validation. Mantener el scheduler pausado y aplicar el drenaje de [ADR-0002](adr/0002-safe-maintenance-forward-fix-recovery.md). Antes de retirar el escritor, comprobar generaciones iguales, cero pendientes y el último HEAD de HF verificado. Durante el ensayo de solo lectura, confirmar cero cambios en ese HEAD y cero instancias escritoras salientes antes de habilitar al nuevo escritor.
+
+```bash
+project=project-ef97d99c-fa46-42c1-80d
+region=us-central1
+service=nba-stats-api
+image="$region-docker.pkg.dev/$project/cloud-run-source-deploy/$service"
+gcloud run services describe "$service" --project "$project" --region "$region" \
+  --format='value(status.traffic)'
+gh workflow run release-validation.yml --ref main -R gonzalo-agostino/nba-stats
+```
+
+Descargar el OCI de la ejecución verde de ese SHA y verificar `source-sha.txt`, `archive.sha256` y el digest de `build.json` como en la ventana de Fase 0. Publicar con `skopeo copy --preserve-digests` en el repositorio autorizado y confirmar el digest remoto. Fijar `digest` al valor verificado y ejecutar el ensayo bajo la ventana autorizada.
+
+```bash
+gcloud run deploy "$service" --project "$project" --region "$region" \
+  --image "$image@$digest" --no-traffic --tag phase01-check \
+  --cpu 2 --memory 2Gi --min-instances 0 --max-instances 1 \
+  --concurrency 80 --timeout 300 \
+  --update-env-vars 'STORAGE_WRITE_ENABLED=false,STORAGE_AUTO_PERSIST_MIGRATIONS=false,AUTO_SYNC_ENABLED=false,STORAGE_REQUIRE_MANIFEST=true,STORAGE_REQUIRE_REMOTE_DURABILITY=true,STORAGE_ALLOW_EMPTY_BOOTSTRAP=false,STORAGE_SYNC_BUDGET_SECONDS=120'
+```
+
+Comprobar salud, `storage/status`, el mismo HEAD y las lecturas autenticadas en la revisión de ensayo. Con el escritor anterior drenado y retirado de acuerdo con ADR-0002, preparar la revisión escritora con el mismo digest y configuración.
+
+```bash
+gcloud run deploy "$service" --project "$project" --region "$region" \
+  --image "$image@$digest" --no-traffic \
+  --update-env-vars 'STORAGE_WRITE_ENABLED=true'
+writer=$(gcloud run services describe "$service" --project "$project" --region "$region" \
+  --format='value(status.latestReadyRevisionName)')
+gcloud run services update-traffic "$service" --project "$project" --region "$region" \
+  --to-revisions "$writer=100"
+```
+
+Verificar el digest y el 100% de tráfico en la nueva revisión, reabrir el acceso de la ventana, y confirmar salud y almacenamiento en la URL productiva. Antes del primer tipoff, ejecutar la captura gratuita de Sombra autorizada. Exigir equipos elegibles, filas comparables y `persistence.durable=true` con HEAD verificable en HF. Tras los partidos, correr sync y comprobar que `models/shadow/grade` devuelve filas evaluables y métricas emparejadas. Activar `keepalive-and-sync.yml` únicamente con autorización separada y vigilar la primera ejecución prepartido y la primera postpartido.
+
 ## Ventana controlada de Fase 0 — plan para autorización
 
 **Decisión del propietario.** La evidencia automatizada PWA permite avanzar al despliegue. La validación funcional y física se hace después, desde Vercel, sin laboratorio local, mkcert ni cambios de firewall. El propietario acepta el riesgo de detectar en producción diferencias de instalación, actualización, sesión, segundo plano y reconexión. El rollback activo se mantiene como deuda `DEPLOY-02`, fuera de los requisitos para autorizar el lanzamiento.
