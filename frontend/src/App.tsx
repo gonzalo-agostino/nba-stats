@@ -32,7 +32,9 @@ import {
   fetchTodaySlate,
   searchPlayers,
   simulateGame,
+  snapshotDailyProps,
   syncWarehouse,
+  triggerShadowCapture,
   type ActualGameBoxscoreResponse,
   type ExplainResponse,
   type GameSimulationResponse,
@@ -40,6 +42,7 @@ import {
   type PropBoardGameMeta,
   type PropBoardItem,
   type SlateGameItem,
+  type ShadowCaptureResponse,
   type TeamBoxscoreRow,
   type TeamItem,
   type TeamSimulationResponse,
@@ -70,6 +73,38 @@ function shiftIsoDate(isoDate: string, deltaDays: number): string {
   return base.toISOString().slice(0, 10);
 }
 
+function currentNbaDate() {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "America/New_York",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    hourCycle: "h23",
+  }).formatToParts(new Date());
+  const part = (name: string) => parts.find((entry) => entry.type === name)?.value;
+  const date = `${part("year")}-${part("month")}-${part("day")}`;
+  return Number(part("hour")) < 4 ? shiftIsoDate(date, -1) : date;
+}
+
+function describeShadow(result: ShadowCaptureResponse) {
+  if (result.reason === "shadow_unavailable") return "Sombra: la captura falló en el servidor.";
+  if (result.reason === "no_shadow_model_configured") return "Sombra: falta configurar el candidato.";
+  if ((result.captured_runs ?? 0) > 0) {
+    const count = result.captured_runs;
+    return result.persistence?.mode === "ephemeral_only"
+      ? `Sombra: ${count} capturas con guardado durable pendiente.`
+      : `Sombra: ${count} capturas guardadas.`;
+  }
+  if (result.teams_processed) return "Sombra: no se generaron capturas nuevas.";
+  const reasons = result.skipped_games?.map((game) => game.reason) ?? [];
+  if (reasons.some((reason) => ["stale_schedule_data", "ambiguous_game_status", "unknown_start_time"].includes(reason))) {
+    return "Sombra: no se pudo verificar el estado prepartido de la cartelera.";
+  }
+  if (reasons.length) return "Sombra: la cartelera no tiene partidos elegibles antes del inicio.";
+  return "Sombra: no se encontraron partidos o proyecciones para esta fecha.";
+}
+
 export function App() {
   const [darkMode, setDarkMode] = useState(true);
   const [activeTab, setActiveTab] = useState<"props" | "games" | "performance" | "chat" | "shadow">("props");
@@ -80,6 +115,9 @@ export function App() {
   const [teams, setTeams] = useState<TeamItem[]>([]);
   const [latestGameDate, setLatestGameDate] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
+  const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const updateInFlight = useRef(false);
+  const manualSlateDate = useRef<string | undefined>(undefined);
 
   // Session authentication state (short-lived Bearer token)
   const [authSession, setAuthSession] = useState<StoredAuthSession | null>(() =>
@@ -194,7 +232,7 @@ export function App() {
     setAiByPlayer({});
   }
 
-  async function loadSlateForDate(targetDate?: string) {
+  async function loadSlateForDate(targetDate: string, keepGame = false) {
     const reqId = ++slateReqSeqRef.current;
     if (targetDate) {
       setSlateDate(targetDate);
@@ -207,13 +245,16 @@ export function App() {
       setSlateDate(slate.game_date);
 
       if (!slate.fallback && slate.games.length > 0) {
-        selectSlateGame(slate.games[0]);
+        if (!keepGame || !slate.games.some((game) => game.game_id === selectedGameId)) {
+          selectSlateGame(slate.games[0]);
+        }
       } else {
         setSelectedGameId(null);
         setAwayTeamId(null);
         setHomeTeamId(null);
         setGameData(null);
       }
+      return slate;
     } catch {
       if (reqId !== slateReqSeqRef.current) return;
       setError(
@@ -224,6 +265,11 @@ export function App() {
         setSlateLoading(false);
       }
     }
+  }
+
+  function navigateToSlate(date: string) {
+    manualSlateDate.current = date;
+    void loadSlateForDate(date);
   }
 
   // Keep local session state in sync with storage & 401/403 triggers
@@ -259,7 +305,7 @@ export function App() {
     void fetchTeams()
       .then((teamList) => {
         setTeams(teamList);
-        return loadSlateForDate(undefined);
+        if (!manualSlateDate.current) return loadSlateForDate(currentNbaDate());
       })
       .catch(() => {
         setError(
@@ -269,19 +315,59 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function handleSyncWarehouse() {
-    if (syncing) return;
+  async function handleUpdateAll() {
+    if (updateInFlight.current) return;
+    if (authRequired && !getStoredAuthSession()) {
+      setAuthReason("Iniciá sesión para actualizar los datos y las capturas.");
+      setAuthModalOpen(true);
+      return;
+    }
+    updateInFlight.current = true;
     setSyncing(true);
     setError(null);
+    setUpdateStatus("Sincronizando resultados, lesiones y picks…");
+    const selectedDate = manualSlateDate.current;
+    const targetDate = selectedDate ?? currentNbaDate();
+    const messages: string[] = [];
+    let step = "Sincronización";
     try {
       const res = await syncWarehouse();
       setLatestGameDate(res.latest_game_date);
-      setSyncVersion((v) => v + 1);
-      await loadSlateForDate(slateDate || undefined);
+      messages.push(`${res.games_ingested} partidos incorporados · ${res.graded_picks?.graded ?? 0} picks calificados.`);
+      step = "Cartelera";
+      const slate = manualSlateDate.current === selectedDate
+        ? await loadSlateForDate(targetDate, targetDate === slateDate)
+        : await fetchTodaySlate(targetDate);
+      if (!slate) throw new Error("No se pudo cargar la fecha seleccionada.");
+      const upcoming = slate.games.filter((game) =>
+        game.game_state === "pre" && Date.parse(game.commence_time_utc ?? "") > Date.now()
+      );
+      let shadow: ShadowCaptureResponse | null | undefined;
+      if (!slate.fallback && upcoming.length && window.confirm(
+        `¿Actualizar también las líneas de mercado para ${targetDate}? The Odds API puede consumir créditos (modo ahorro, PTS + AST + PRA).\n\nSi cancelás, continúa la actualización gratuita, incluida Sombra.`
+      )) {
+        setUpdateStatus("Actualizando líneas de mercado y Sombra…");
+        try {
+          const snapshot = await snapshotDailyProps(targetDate, true);
+          messages.push(`${snapshot.lines_available} líneas disponibles · ${snapshot.picks_registered} picks nuevos.`);
+          shadow = snapshot.shadow_capture;
+        } catch (err) {
+          messages.push(`Líneas: ${err instanceof Error ? err.message : "falló la captura."}`);
+        }
+      }
+      step = "Sombra";
+      if (!shadow) {
+        setUpdateStatus("Capturando Sombra…");
+        shadow = await triggerShadowCapture(targetDate);
+      }
+      messages.push(describeShadow(shadow));
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Error sincronizando datos.");
+      messages.push(`${step}: ${err instanceof Error ? err.message : "no se pudo completar."}`);
     } finally {
+      setUpdateStatus(`${targetDate} · ${messages.join(" ")}`);
+      setSyncVersion((v) => v + 1);
       setSyncing(false);
+      updateInFlight.current = false;
     }
   }
 
@@ -567,7 +653,7 @@ export function App() {
               </span>
             </button>
 
-            {/* Mobile right-side quick actions (Sync, Install PWA, Theme) */}
+            {/* Mobile right-side quick actions (Install PWA, Session, Theme) */}
             <div className="ml-auto flex items-center gap-1.5 sm:hidden">
               {installPrompt ? (
                 <button
@@ -579,16 +665,6 @@ export function App() {
                   App
                 </button>
               ) : null}
-              <button
-                type="button"
-                onClick={() => void handleSyncWarehouse()}
-                disabled={syncing}
-                aria-label="Sincronizar datos"
-                className="inline-flex h-8 items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 text-[11px] font-medium text-[var(--text-secondary)] disabled:opacity-50 cursor-pointer"
-              >
-                <RefreshCw className={cn("h-3 w-3", syncing && "animate-spin text-[var(--accent)]")} />
-                <span className="num">{latestGameDate ? latestGameDate.slice(5) : "Sync"}</span>
-              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -733,27 +809,6 @@ export function App() {
 
             <button
               type="button"
-              onClick={() => void handleSyncWarehouse()}
-              disabled={syncing}
-              title={
-                latestGameDate
-                  ? `Datos locales al ${latestGameDate} · Clic para sincronizar últimos partidos`
-                  : "Sincronizar últimos partidos NBA"
-              }
-              className="hidden h-9 shrink-0 items-center gap-1.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 text-[11px] font-medium text-[var(--text-secondary)] transition-colors hover:text-[var(--text-primary)] disabled:opacity-50 sm:inline-flex cursor-pointer"
-            >
-              <RefreshCw className={cn("h-3 w-3", syncing && "animate-spin text-[var(--accent)]")} />
-              <span className="num">
-                {syncing
-                  ? "Sincronizando..."
-                  : latestGameDate
-                  ? `Datos ${latestGameDate.slice(5)}`
-                  : "Sincronizar"}
-              </span>
-            </button>
-
-            <button
-              type="button"
               onClick={() => {
                 setAuthReason(null);
                 setAuthModalOpen(true);
@@ -823,13 +878,29 @@ export function App() {
           ) : null}
         </div>
 
+        <div className="mb-3 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleUpdateAll()}
+            disabled={syncing || slateLoading}
+            title={latestGameDate ? `Últimos resultados al ${latestGameDate}` : undefined}
+            className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
+          >
+            <RefreshCw className={cn("h-3.5 w-3.5", syncing && "animate-spin")} />
+            {syncing ? "Actualizando…" : "Actualizar todo"}
+          </button>
+          {updateStatus && (
+            <p role="status" className="text-xs text-[var(--text-secondary)]">{updateStatus}</p>
+          )}
+        </div>
+
         {/* Main Content: Keep Props & Performance preloaded and mounted for instant tab switching */}
         <div className={activeTab === "props" ? "" : "hidden"}>
           <PropsBoardView
             activeDate={slateDate || undefined}
             isActive={activeTab === "props"}
             syncVersion={syncVersion}
-            onDateChange={(d) => void loadSlateForDate(d)}
+            onDateChange={navigateToSlate}
             externalGameFilter={propsGameFilter}
             externalSelectedPlayer={propsSelectedPlayer}
             lockedPickIds={lockedPickIds}
@@ -844,7 +915,6 @@ export function App() {
 
         <div className={activeTab === "performance" ? "" : "hidden"}>
           <PerformanceView
-            activeDate={slateDate || undefined}
             syncVersion={syncVersion}
             canAccessPrivate={!authRequired || Boolean(authSession)}
             onRequestLogin={() => {
@@ -869,7 +939,7 @@ export function App() {
             boardItems={boardItems}
             teams={teams}
             lockedPickIds={lockedPickIds}
-            onDateChange={(d) => void loadSlateForDate(d)}
+            onDateChange={navigateToSlate}
             onToggleLockPick={toggleLockPick}
             onOpenPropsForGame={(gid) => {
               setPropsGameFilter(gid);
@@ -918,7 +988,7 @@ export function App() {
             <button
               type="button"
               aria-label="Día anterior"
-              onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, -1))}
+              onClick={() => navigateToSlate(shiftIsoDate(slateDate, -1))}
               className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <ChevronLeft className="h-4 w-4" />
@@ -928,14 +998,14 @@ export function App() {
               aria-label="Fecha de partidos"
               value={slateDate}
               onChange={(e) => {
-                if (e.target.value) void loadSlateForDate(e.target.value);
+                if (e.target.value) navigateToSlate(e.target.value);
               }}
               className="num h-full bg-transparent px-1.5 text-xs font-semibold text-[var(--text-primary)] focus:outline-none cursor-pointer"
             />
             <button
               type="button"
               aria-label="Día siguiente"
-              onClick={() => void loadSlateForDate(shiftIsoDate(slateDate, 1))}
+              onClick={() => navigateToSlate(shiftIsoDate(slateDate, 1))}
               className="flex h-7 w-7 items-center justify-center rounded-md text-[var(--text-secondary)] hover:bg-[var(--bg-subtle)] hover:text-[var(--text-primary)] cursor-pointer"
             >
               <ChevronRight className="h-4 w-4" />
@@ -1344,8 +1414,7 @@ export function App() {
             ) : (
               <div className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-dashed border-[var(--border-hairline)] bg-[var(--bg-panel)]/60 px-4 py-2.5 text-xs">
                 <span className="text-[var(--text-muted)]">
-                  Sin líneas de mercado cacheadas para {gameData.game_date ?? slateDate ?? "esta fecha"}. Capturá líneas en{" "}
-                  <strong className="text-[var(--text-primary)]">Props</strong> para ver Edges reales y desbloqueos por bajas directamente acá.
+                  Sin líneas de mercado cacheadas para {gameData.game_date ?? slateDate ?? "esta fecha"}. Usá <strong className="text-[var(--text-primary)]">Actualizar todo</strong> para cargar las líneas.
                 </span>
                 <button
                   type="button"
@@ -1467,7 +1536,7 @@ export function App() {
         </div>
 
         {activeTab === "shadow" && (
-          <ShadowCompareView activeDate={slateDate || undefined} />
+          <ShadowCompareView activeDate={slateDate || undefined} syncVersion={syncVersion} />
         )}
       </div>
 

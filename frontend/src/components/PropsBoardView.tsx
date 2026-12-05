@@ -9,15 +9,12 @@ import {
   Loader2,
   Minus,
   Plus,
-  RefreshCw,
   Sparkles,
-  TrendingUp,
 } from "lucide-react";
 import {
   explainScenario,
   fetchPlayerChart,
   fetchPropBoard,
-  snapshotDailyProps,
   type ExplainResponse,
   type PlayerChartResponse,
   type PropBoardItem,
@@ -146,8 +143,6 @@ export function PropsBoardView({
   const [board, setBoard] = useState<PropBoardResponse | null>(initialCached);
   const [loading, setLoading] = useState(!initialCached);
   const [visiblePropsCount, setVisiblePropsCount] = useState(50);
-  const [capturing, setCapturing] = useState(false);
-  const [captureMode, setCaptureMode] = useState<"saver" | "full">("saver");
   const [error, setError] = useState<string | null>(null);
 
   // Filters
@@ -275,31 +270,6 @@ export function PropsBoardView({
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [syncVersion]);
-
-  async function handleCaptureLines(forceRefresh = false) {
-    if (capturing) return;
-    if (forceRefresh) {
-      const estGames = Math.max(1, board?.games.length ?? 6);
-      const perGame = captureMode === "full" ? 10 : 3;
-      const estCredits = estGames * perGame;
-      const ok = window.confirm(
-        `¿Refrescar líneas desde The Odds API en modo ${
-          captureMode === "full" ? "Completo (10 stats)" : "Ahorro (PTS + AST + PRA)"
-        }?\n\nConsumo estimado: ~${estCredits} créditos (Spread/Total de ESPN es gratis).`
-      );
-      if (!ok) return;
-    }
-    setCapturing(true);
-    setError(null);
-    try {
-      await snapshotDailyProps(activeDate || undefined, forceRefresh, captureMode);
-      await loadBoard(activeDate);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Error capturando líneas de The Odds API.");
-    } finally {
-      setCapturing(false);
-    }
-  }
 
   const allItems = board?.items ?? [];
   const availableStats = Array.from(new Set(allItems.map((i) => i.stat))).sort((a, b) => {
@@ -549,41 +519,6 @@ export function PropsBoardView({
               </span>
             </button>
 
-            <button
-              type="button"
-              disabled={capturing}
-              onClick={() => void handleCaptureLines(allItems.length > 0)}
-              title="Traer líneas desde The Odds API (Spread/Total de ESPN es 100% gratis)"
-              className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 sm:h-8 cursor-pointer"
-            >
-              {capturing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <TrendingUp className="h-3.5 w-3.5" />
-              )}
-              <span>{allItems.length > 0 ? "Refrescar líneas" : "Capturar líneas"}</span>
-            </button>
-
-            <div className="col-span-2 flex items-center gap-2 sm:col-span-1">
-              <select
-                aria-label="Modo de créditos Odds API"
-                value={captureMode}
-                onChange={(e) => setCaptureMode(e.target.value as "saver" | "full")}
-                title="Ahorro: PTS + AST + PRA (3 créd/partido) · Completo: 10 stats (10 créd/partido)"
-                className="ui-select flex-1 sm:w-auto"
-              >
-                <option value="saver">Ahorro (PTS+AST+PRA)</option>
-                <option value="full">Completo (10 stats)</option>
-              </select>
-              <button
-                type="button"
-                onClick={() => void loadBoard(activeDate)}
-                aria-label="Recargar tablero"
-                className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] sm:h-8 sm:w-8 cursor-pointer"
-              >
-                <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-              </button>
-            </div>
           </div>
         </div>
 
@@ -703,17 +638,8 @@ export function PropsBoardView({
             No hay líneas de mercado cacheadas para {board?.game_date ?? activeDate ?? "hoy"}.
           </p>
           <p className="mt-1 text-xs text-[var(--text-muted)]">
-            Hacé clic en el botón para descargar las líneas reales (PTS, REB, AST, PRA, P+R, P+A, R+A) y Spread/Total de Vegas.
+            Usá «Actualizar todo» para cargar las líneas de mercado.
           </p>
-          <button
-            type="button"
-            disabled={capturing}
-            onClick={() => void handleCaptureLines(false)}
-            className="mt-4 inline-flex h-8 items-center gap-1.5 rounded bg-amber-500 px-4 text-xs font-semibold text-slate-950 hover:opacity-90 disabled:opacity-50 cursor-pointer"
-          >
-            {capturing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <TrendingUp className="h-3.5 w-3.5" />}
-            Capturar líneas de {board?.game_date ?? "hoy"}
-          </button>
         </div>
       ) : (
         /* Main Outlier-Style Split Screen (Master-Detail on mobile, Side-by-Side on desktop) */

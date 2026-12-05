@@ -4,12 +4,84 @@ import re
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from urllib.request import urlopen
 
 from playwright.sync_api import expect, sync_playwright
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def check_update_all(browser):
+    context = browser.new_context(service_workers="block")
+    page = context.new_page()
+    page.clock.set_fixed_time(datetime(2026, 12, 5, 17, tzinfo=UTC))
+    game_date = "2026-12-05"
+    requests = []
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    payloads = {
+        "/api/v1/auth/status": {"auth_required": False},
+        "/api/v1/teams": [],
+        "/api/v1/slate/today": {
+            "game_date": game_date,
+            "games": [{"game_id": "synthetic", "game_state": "pre", "commence_time_utc": "2026-12-06T00:30Z"}],
+        },
+        "/api/v1/props/board": {"game_date": game_date, "games": [], "items": []},
+        "/api/v1/props/performance": {"by_stat": [], "by_edge_bucket": []},
+        "/api/v1/props/parlays": {"overall": {"total": 0}, "parlays": []},
+        "/api/v1/models/shadow/compare": {"rows": []},
+        "/api/v1/sync": {"games_ingested": 2, "graded_picks": {"graded": 1}},
+        "/api/v1/models/shadow/capture": {"captured_runs": 0, "skipped_games": [{"reason": "game_finished"}]},
+        "/api/v1/props/snapshot": {
+            "lines_available": 24,
+            "picks_registered": 3,
+            "shadow_capture": {"captured_runs": 2},
+        },
+    }
+
+    def route_page(route):
+        url = urlsplit(route.request.url)
+        if url.netloc != "update.test":
+            route.abort()
+        elif url.path.startswith("/api/"):
+            requests.append((route.request.method, url.path, parse_qs(url.query)))
+            route.fulfill(json=payloads.get(url.path, {}))
+        elif url.path == "/" or url.path.startswith("/assets/"):
+            route.fulfill(path=ROOT / "frontend" / "dist" / (url.path.lstrip("/") or "index.html"))
+        else:
+            route.fulfill(status=404)
+
+    def mutations():
+        return [(path, params) for method, path, params in requests if method == "POST"]
+
+    page.route("**/*", route_page)
+    page.goto("http://update.test/")
+    update = page.get_by_role("button", name="Actualizar todo", exact=True)
+    expect(update).to_be_enabled()
+    page.get_by_role("button", name="Sombra", exact=True).filter(visible=True).click()
+    page.once("dialog", lambda dialog: dialog.dismiss())
+    update.click()
+    expect(page.get_by_role("status")).to_contain_text("no tiene partidos elegibles")
+    assert mutations() == [
+        ("/api/v1/sync", {}),
+        ("/api/v1/models/shadow/capture", {"game_date": [game_date]}),
+    ], requests
+    assert all(params == {"game_date": [game_date]} for _, path, params in requests if path == "/api/v1/slate/today")
+
+    requests.clear()
+    page.once("dialog", lambda dialog: dialog.accept())
+    update.click()
+    expect(page.get_by_role("status")).to_contain_text("24 líneas disponibles")
+    expect(page.get_by_role("status")).to_contain_text("2 capturas guardadas")
+    assert mutations() == [
+        ("/api/v1/sync", {}),
+        ("/api/v1/props/snapshot", {"game_date": [game_date], "mode": ["saver"], "force_refresh": ["true"]}),
+    ], requests
+    assert not errors, errors
+    context.close()
 
 
 def main():
@@ -30,6 +102,7 @@ def main():
                 raise RuntimeError('Matrix startup timeout')
             with sync_playwright() as pw:
                 browser = pw.chromium.launch()
+                check_update_all(browser)
                 context = browser.new_context()
                 blocked = []
                 def route(request):

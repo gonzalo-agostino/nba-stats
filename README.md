@@ -66,10 +66,8 @@ La aplicación web (SPA/PWA en React 19 + Tailwind CSS) cuenta con **autenticaci
 
 Es el centro de trabajo diario para analizar líneas reales de jugadores:
 
-1. **Capturar líneas del día:**
-   - Elegí el modo de créditos de *The Odds API* antes de tocar **Capturar líneas**:
-     - **Ahorro (`PTS + PRA`):** consume solo **2 créditos por partido** (ideal para cuidar el cupo mensual).
-     - **Completo (10 stats):** trae `PTS`, `REB`, `AST`, `3PM`, `BLK`, `TOV`, `RA`, `PR`, `PA`, `PRA` (**10 créditos por partido**).
+1. **Actualizar líneas del día:**
+   - Tocá **Actualizar todo** y confirmá la descarga de *The Odds API* en modo ahorro (`PTS + AST + PRA`). Puede consumir hasta 3 créditos por partido.
    - Los **Spreads y Totales** de cada partido se obtienen **100% gratis** desde ESPN (0 créditos).
    - Cada captura registra procedencia exacta por lado (`OVER` / `UNDER`) y respeta el presupuesto y caché *single-flight*.
 2. **Filtros y ordenamiento:**
@@ -107,10 +105,9 @@ Compara en paralelo las proyecciones del modelo activo en producción (`legacy-p
 
 ## Flujo Diario Recomendado
 
-1. **Sincronizar datos:** tocá **Sincronizar** en la barra superior para descargar boxscores recientes en DuckDB y calificar automáticamente los picks pendientes en **Rendimiento**.
+1. **Actualizar todo** sincroniza boxscores y lesiones, califica los picks y combinadas pendientes, y captura **Sombra** para la jornada seleccionada antes del inicio de los partidos. Si cancelás la descarga de líneas, la actualización gratuita continúa.
 2. **Revisar lesiones y partidos:** abrí **Partidos** para revisar cruces del día, B2B y bajas confirmadas de ESPN.
-3. **Capturar líneas:** pasá a **Props**, elegí modo **Ahorro** o **Completo** y tocá **Capturar líneas**.
-4. **Filtrar y validar:** recorré oportunidades con `↑` / `↓`, revisá splits L10/L20, contexto de blowout/defensa rival y simulaciones **WOWY** si hay bajas relevantes.
+3. **Filtrar y validar:** en **Props**, recorré oportunidades con `↑` / `↓`, revisá splits L10/L20, contexto de blowout/defensa rival y simulaciones **WOWY** si hay bajas relevantes.
 
 ---
 
