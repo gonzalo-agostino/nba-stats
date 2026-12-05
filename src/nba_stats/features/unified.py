@@ -134,8 +134,7 @@ def pregame_frame(
             ]
             if ids:
                 scoped.executemany("INSERT INTO feature_out_overrides VALUES (?, ?, ?)", ids)
-        frame = build_feature_dataframe(scoped, config)
-        frame = frame.loc[frame.game_id == context.game_id].set_index("player_id")
+        frame = build_feature_dataframe(scoped, config, game_id=context.game_id).set_index("player_id")
         if not frame.index.is_unique:
             raise ValueError("Duplicate scheduled player IDs.")
         frame["prediction_cutoff"] = context.boundary.injury_cutoff

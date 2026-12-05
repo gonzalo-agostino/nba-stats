@@ -4,6 +4,12 @@
 > **Rama activa de trabajo:** `feat/ml-probability-calibration`, desde `main` @ `3d86973`
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
+## Cierre operativo de fases 0 y 1 — 2026-12-05 ART
+
+[Matriz y evidencia en producción](reports/2026-12-05-phase-01-operational-close.md). `origin/main` en `cbb4280` tiene CI verde y Vercel sirve el cambio del PR #18. Verificados el código del backend en Cloud Run, el backup en Hugging Face, el login y los recorridos de consulta. La prueba autorizada de sync publicó `42e9c610`. Sombra falló dos veces al superar los 2 GiB de la revisión activa y el backend recuperó el HEAD durable tras el primer reinicio. La ventana prospectiva aún tiene cero observaciones elegibles.
+
+La rama `fix/phase-01-operational-close` acota el cálculo prepartido a las filas solicitadas, conserva el historial causal y prepara la automatización sin consumo de APIs pagas programado. Quedan la validación de la revisión corregida y las autorizaciones de integración, despliegue y scheduler. [Comandos de Cloud Shell](DEPLOYMENT.md#despliegue-del-fix-de-cierre-operativo-desde-cloud-shell).
+
 ## Incidente de producción — Capturar sombra
 
 **Cartelera predeterminada, comprobada el 2026-12-05 a las 13:59 ART.** La salud pública de Cloud Run respondió `status=ok` y `storage_ready=true`. `GET /api/v1/slate/today` devolvió la fecha 2026-12-04 con dos partidos `post`, mientras `GET /api/v1/slate/today?game_date=2026-12-05` devolvió dos partidos `pre`. La PWA pasaba esa fecha predeterminada a Sombra e ignoraba el resumen de captura. Los partidos finalizados quedan excluidos por la política prepartido. La consulta pública permite reproducir el desvío de fecha. La ejecución autenticada del usuario queda sin verificar.

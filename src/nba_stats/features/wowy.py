@@ -11,6 +11,8 @@ from nba_stats.config import FeaturesConfig
 def compute_wowy_features(
     con: duckdb.DuckDBPyConnection,
     config: FeaturesConfig | None = None,
+    *,
+    game_id: str | None = None,
 ) -> pd.DataFrame:
     """Compute own-team absences, opponent absences, and shrunken WOWY deltas strictly prior to game_date."""
     cfg = config or FeaturesConfig()
@@ -97,6 +99,9 @@ def compute_wowy_features(
         SELECT DISTINCT game_id, team_id, season, game_date
         FROM team_game_logs
     ),
+    target_games AS (
+        SELECT * FROM team_games {"WHERE game_id = ?" if game_id is not None else ""}
+    ),
     prior_candidates AS (
         SELECT
             tg.game_id,
@@ -113,7 +118,7 @@ def compute_wowy_features(
                 ORDER BY pr.game_date DESC, pr.game_id DESC
             ) AS rn,
             pr.team_id AS last_team_id
-        FROM team_games tg
+        FROM target_games tg
         JOIN player_rolling_15 pr
           ON pr.season = tg.season
          AND pr.game_date < tg.game_date
@@ -332,5 +337,7 @@ def compute_wowy_features(
     LEFT JOIN wowy_agg wa
       ON p.game_id = wa.game_id
      AND p.player_id = wa.player_id
+    {"WHERE p.game_id = ?" if game_id is not None else ""}
     """
-    return con.execute(query).fetchdf()
+    params = [game_id, game_id] if game_id is not None else []
+    return con.execute(query, params).fetchdf()

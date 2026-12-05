@@ -15,7 +15,7 @@ import pytest
 from nba_stats.config import FeaturesConfig, Settings, TrainingConfig, ValidationConfig
 from nba_stats.data.historical_context import HistoryBoundary
 from nba_stats.data.injury_history import create_injury_history
-from nba_stats.features.pipeline import BASE_FEATURE_COLUMNS
+from nba_stats.features.pipeline import BASE_FEATURE_COLUMNS, build_feature_dataframe
 from nba_stats.features.unified import (
     FEATURE_CONTRACT,
     LEGACY_CONTRACT,
@@ -60,6 +60,20 @@ def test_full_vector_training_inference_parity_and_historical_causality() -> Non
         con.execute("UPDATE players SET team_id = 2, pos_group = 'C' WHERE player_id = 102")
         pd.testing.assert_frame_equal(model_matrix(inference), model_matrix(pregame_frame(con, _context(), cfg)))
         assert list(con.execute("SHOW TABLES").fetchnumpy()["name"]).count("feature_cutoffs") == 0
+
+
+def test_scoped_feature_build_matches_batch_with_archived_injuries() -> None:
+    with duckdb.connect() as con:
+        _seed_synthetic_warehouse(con)
+        create_injury_history(con)
+        observed = datetime(2025, 11, 19, 4, tzinfo=UTC)
+        _injury(con, observed, observed + timedelta(minutes=1))
+        batch = build_feature_dataframe(con)
+        expected = batch.loc[batch.game_id == "G0009"].reset_index(drop=True)
+        assert expected.team_injury_evidence.eq("confirmed_out").any()
+        pd.testing.assert_frame_equal(
+            build_feature_dataframe(con, game_id="G0009"), expected, check_dtype=False,
+        )
 
 
 def test_intraday_availability_and_scenario_are_separate_from_cold_start() -> None:
