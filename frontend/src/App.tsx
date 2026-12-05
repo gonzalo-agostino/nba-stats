@@ -68,8 +68,8 @@ import { TeamBoxscoreTable, type StatViewMode } from "@/components/TeamBoxscoreT
 import { cn, formatSigned } from "@/lib/utils";
 
 function shiftIsoDate(isoDate: string, deltaDays: number): string {
-  const base = isoDate ? new Date(`${isoDate}T12:00:00`) : new Date();
-  base.setDate(base.getDate() + deltaDays);
+  const base = isoDate ? new Date(`${isoDate}T12:00:00Z`) : new Date();
+  base.setUTCDate(base.getUTCDate() + deltaDays);
   return base.toISOString().slice(0, 10);
 }
 
@@ -128,7 +128,7 @@ export function App() {
   const [authReason, setAuthReason] = useState<string | null>(null);
 
   // Slate & date navigation
-  const [slateDate, setSlateDate] = useState<string>("");
+  const [slateDate, setSlateDate] = useState(currentNbaDate);
   const [slateGames, setSlateGames] = useState<SlateGameItem[]>([]);
   const [slateLoading, setSlateLoading] = useState(false);
   const [selectedGameId, setSelectedGameId] = useState<string | null>(null);
@@ -232,11 +232,23 @@ export function App() {
     setAiByPlayer({});
   }
 
+  function clearSlateGame() {
+    setSelectedGameId(null);
+    setAwayTeamId(null);
+    setHomeTeamId(null);
+    setGameData(null);
+  }
+
   async function loadSlateForDate(targetDate: string, keepGame = false) {
     const reqId = ++slateReqSeqRef.current;
-    if (targetDate) {
-      setSlateDate(targetDate);
+    if (targetDate !== slateDate) {
+      setSlateGames([]);
+      clearSlateGame();
+      setPropsGameFilter(null);
+      setBoardGames([]);
+      setBoardItems([]);
     }
+    setSlateDate(targetDate);
     setSlateLoading(true);
     try {
       const slate = await fetchTodaySlate(targetDate);
@@ -249,10 +261,7 @@ export function App() {
           selectSlateGame(slate.games[0]);
         }
       } else {
-        setSelectedGameId(null);
-        setAwayTeamId(null);
-        setHomeTeamId(null);
-        setGameData(null);
+        clearSlateGame();
       }
       return slate;
     } catch {
@@ -302,11 +311,9 @@ export function App() {
         // Keep conservative default (authRequired = true)
       });
 
+    void loadSlateForDate(currentNbaDate());
     void fetchTeams()
-      .then((teamList) => {
-        setTeams(teamList);
-        if (!manualSlateDate.current) return loadSlateForDate(currentNbaDate());
-      })
+      .then(setTeams)
       .catch(() => {
         setError(
           "No se pudo conectar con la API del servidor."
@@ -335,7 +342,7 @@ export function App() {
       setLatestGameDate(res.latest_game_date);
       messages.push(`${res.games_ingested} partidos incorporados · ${res.graded_picks?.graded ?? 0} picks calificados.`);
       step = "Cartelera";
-      const slate = manualSlateDate.current === selectedDate
+      const slate = manualSlateDate.current === selectedDate && targetDate === (selectedDate ?? currentNbaDate())
         ? await loadSlateForDate(targetDate, targetDate === slateDate)
         : await fetchTodaySlate(targetDate);
       if (!slate) throw new Error("No se pudo cargar la fecha seleccionada.");
@@ -394,12 +401,20 @@ export function App() {
     };
   }, [topInput]);
 
-  // Background auto-refresh: keep data fresh when app stays open or returns from background
+  // A PWA can reopen on the same document and a browser can restore it from the back/forward cache.
   const lastRefreshAtRef = useRef<number>(Date.now());
   useEffect(() => {
     const triggerBackgroundRefresh = () => {
+      if (document.visibilityState !== "visible") return;
+
       const now = Date.now();
-      if (now - lastRefreshAtRef.current < 3 * 60 * 1000) return;
+      const today = currentNbaDate();
+      const refreshDue = now - lastRefreshAtRef.current >= 3 * 60 * 1000;
+      if (!manualSlateDate.current && (today !== slateDate || refreshDue)) {
+        void loadSlateForDate(today, today === slateDate);
+      }
+      if (!refreshDue) return;
+
       lastRefreshAtRef.current = now;
       void fetchHealth()
         .then((h) => setLatestGameDate(h.latest_game_date))
@@ -410,15 +425,22 @@ export function App() {
     const intervalId = window.setInterval(triggerBackgroundRefresh, 5 * 60 * 1000);
     const onVisibility = () => {
       if (document.visibilityState === "visible") {
+        manualSlateDate.current = undefined;
         triggerBackgroundRefresh();
       }
     };
+    const onPageShow = (event: PageTransitionEvent) => {
+      if (event.persisted) onVisibility();
+    };
     document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", onPageShow);
     return () => {
       window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", onPageShow);
     };
-  }, []);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [slateDate, selectedGameId]);
 
   // Guard against duplicate simulateGame call when syncing resolved auto-injuries into state
   const skipNextAutoInjurySimRef = useRef(false);

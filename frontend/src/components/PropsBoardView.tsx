@@ -140,7 +140,8 @@ export function PropsBoardView({
     }
   }
   const initialCached = readCachedBoard(activeDate);
-  const [board, setBoard] = useState<PropBoardResponse | null>(initialCached);
+  const [loadedBoard, setBoard] = useState<PropBoardResponse | null>(initialCached);
+  const board = activeDate && loadedBoard?.game_date !== activeDate ? null : loadedBoard;
   const [loading, setLoading] = useState(!initialCached);
   const [visiblePropsCount, setVisiblePropsCount] = useState(50);
   const [error, setError] = useState<string | null>(null);
@@ -168,7 +169,6 @@ export function PropsBoardView({
   const [aiResp, setAiResp] = useState<ExplainResponse | null>(null);
   const [aiError, setAiError] = useState<string | null>(null);
 
-  const lastLoadedDateRef = useRef<string | null>(null);
   const boardAbortRef = useRef<AbortController | null>(null);
   const boardSeqRef = useRef(0);
   const explainSeqRef = useRef(0);
@@ -186,7 +186,6 @@ export function PropsBoardView({
     try {
       const res = await fetchPropBoard(targetDate, controller.signal);
       if (seq !== boardSeqRef.current || controller.signal.aborted) return;
-      lastLoadedDateRef.current = res.game_date;
       setBoard(res);
       onBoardLoaded?.(res);
       writeCachedBoard(res);
@@ -248,28 +247,20 @@ export function PropsBoardView({
 
   useEffect(() => {
     setVisiblePropsCount(50);
-    if (activeDate && lastLoadedDateRef.current === activeDate) {
-      return;
-    }
-    // Avoid firing an un-dated fetch that immediately races with App.tsx resolving slateDate
-    const hasWarm = Boolean(board && (!activeDate || board.game_date === activeDate));
-    void loadBoard(activeDate, hasWarm);
+    setGameFilter("ALL");
+  }, [activeDate]);
+
+  useEffect(() => {
+    void loadBoard(activeDate, Boolean(board) && !loading);
     return () => {
       boardAbortRef.current?.abort();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [activeDate]);
+  }, [activeDate, syncVersion]);
 
   useEffect(() => {
     setVisiblePropsCount(50);
   }, [statFilter, sideFilter, gameFilter, teamFilter, onlyMlAgrees, sortBy]);
-
-  useEffect(() => {
-    if (syncVersion > 0) {
-      void loadBoard(activeDate, true);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [syncVersion]);
 
   const allItems = board?.items ?? [];
   const availableStats = Array.from(new Set(allItems.map((i) => i.stat))).sort((a, b) => {

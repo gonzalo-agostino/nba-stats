@@ -22,6 +22,11 @@ def check_update_all(browser):
     requests = []
     errors = []
     page.on("pageerror", lambda error: errors.append(str(error)))
+    page.add_init_script("""
+        localStorage.setItem("nba_props_board_v1", JSON.stringify({
+            game_date: "2026-12-04", items: [], games: []
+        }));
+    """)
     payloads = {
         "/api/v1/auth/status": {"auth_required": False},
         "/api/v1/teams": [],
@@ -47,8 +52,12 @@ def check_update_all(browser):
         if url.netloc != "update.test":
             route.abort()
         elif url.path.startswith("/api/"):
-            requests.append((route.request.method, url.path, parse_qs(url.query)))
-            route.fulfill(json=payloads.get(url.path, {}))
+            params = parse_qs(url.query)
+            requests.append((route.request.method, url.path, params))
+            payload = payloads.get(url.path, {})
+            if url.path in {"/api/v1/slate/today", "/api/v1/props/board"}:
+                payload = {**payload, "game_date": params.get("game_date", ["2026-12-04"])[0]}
+            route.fulfill(json=payload)
         elif url.path == "/" or url.path.startswith("/assets/"):
             route.fulfill(path=ROOT / "frontend" / "dist" / (url.path.lstrip("/") or "index.html"))
         else:
@@ -61,6 +70,8 @@ def check_update_all(browser):
     page.goto("http://update.test/")
     update = page.get_by_role("button", name="Actualizar todo", exact=True)
     expect(update).to_be_enabled()
+    date_picker = page.locator('input[type="date"]').filter(visible=True)
+    expect(date_picker).to_have_value(game_date)
     page.get_by_role("button", name="Sombra", exact=True).filter(visible=True).click()
     page.once("dialog", lambda dialog: dialog.dismiss())
     update.click()
@@ -80,6 +91,21 @@ def check_update_all(browser):
         ("/api/v1/sync", {}),
         ("/api/v1/props/snapshot", {"game_date": [game_date], "mode": ["saver"], "force_refresh": ["true"]}),
     ], requests
+
+    requests.clear()
+    page.get_by_role("button", name="Props", exact=True).filter(visible=True).click()
+    page.get_by_role("button", name="Día anterior", exact=True).click()
+    expect(date_picker).to_have_value("2026-12-04")
+    page.evaluate("document.dispatchEvent(new Event('visibilitychange'))")
+    expect(date_picker).to_have_value(game_date)
+    expect(update).to_be_enabled()
+
+    page.clock.set_fixed_time(datetime(2026, 12, 6, 9, tzinfo=UTC))
+    with page.expect_request(lambda req: "/props/board?game_date=2026-12-06" in req.url):
+        page.evaluate("window.dispatchEvent(new PageTransitionEvent('pageshow', {persisted: true}))")
+    expect(date_picker).to_have_value("2026-12-06")
+    expect(update).to_be_enabled()
+    assert not mutations(), requests
     assert not errors, errors
     context.close()
 
