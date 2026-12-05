@@ -617,6 +617,9 @@ export interface SyncResponse {
   games_ingested: number;
   player_logs_ingested: number;
   latest_game_date: string | null;
+  graded_picks?: { graded: number };
+  graded_parlays?: { graded: number; legs_graded: number };
+  persistence?: PersistenceConfirmation;
 }
 
 export function fetchHealth(): Promise<HealthResponse> {
@@ -857,6 +860,16 @@ export interface PropsSnapshotResponse {
   picks_candidates?: number;
   requests_remaining: number | null;
   requests_used: number | null;
+  shadow_capture?: ShadowCaptureResponse | null;
+  persistence?: PersistenceConfirmation;
+}
+
+export interface ShadowCaptureResponse {
+  captured_runs?: number;
+  teams_processed?: number;
+  skipped_games?: { game_id: string; reason: string }[];
+  reason?: string;
+  persistence?: PersistenceConfirmation;
 }
 
 export function fetchPropsPerformance(
@@ -1527,9 +1540,9 @@ export function fetchShadowComparisons(params?: {
   return requestJson<ShadowCompareResponse>(`/api/v1/models/shadow/compare${suffix}`);
 }
 
-export function triggerShadowCapture(gameDate?: string): Promise<Record<string, unknown>> {
+export function triggerShadowCapture(gameDate?: string): Promise<ShadowCaptureResponse> {
   const suffix = gameDate ? `?game_date=${encodeURIComponent(gameDate)}` : "";
-  return requestJson<Record<string, unknown>>(`/api/v1/models/shadow/capture${suffix}`, {
+  return requestJson<ShadowCaptureResponse>(`/api/v1/models/shadow/capture${suffix}`, {
     method: "POST",
   });
 }

@@ -1,56 +1,40 @@
-import { useCallback, useEffect, useState } from "react";
-import { AlertTriangle, FlaskConical, Loader2, RefreshCw } from "lucide-react";
+import { useEffect, useState } from "react";
+import { AlertTriangle } from "lucide-react";
 import {
   fetchModelRegistry,
   fetchShadowComparisons,
-  triggerShadowCapture,
   type ModelRegistrySummary,
   type ShadowComparisonRow,
 } from "@/lib/api";
 
 const STAT_OPTIONS = ["pts", "min", "reb", "ast", "pra", "pr", "pa", "ra", "stl", "blk", "tov"] as const;
 
-export function ShadowCompareView({ activeDate }: { activeDate?: string }) {
+export function ShadowCompareView({ activeDate, syncVersion }: { activeDate?: string; syncVersion: number }) {
   const [stat, setStat] = useState<string>("pts");
   const [rows, setRows] = useState<ShadowComparisonRow[]>([]);
   const [registry, setRegistry] = useState<ModelRegistrySummary | null>(null);
   const [loading, setLoading] = useState(false);
-  const [capturing, setCapturing] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const loadData = useCallback(async () => {
+  useEffect(() => {
+    let current = true;
     setLoading(true);
     setError(null);
-    try {
-      const [reg, cmp] = await Promise.all([
-        fetchModelRegistry(),
-        fetchShadowComparisons({ gameDate: activeDate, stat, limit: 150 }),
-      ]);
+    setRows([]);
+    void Promise.all([
+      fetchModelRegistry(),
+      fetchShadowComparisons({ gameDate: activeDate, stat, limit: 150 }),
+    ]).then(([reg, cmp]) => {
+      if (!current) return;
       setRegistry(reg);
       setRows(cmp.rows ?? []);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "No se pudieron cargar las comparaciones sombra.");
-    } finally {
-      setLoading(false);
-    }
-  }, [activeDate, stat]);
-
-  useEffect(() => {
-    void loadData();
-  }, [loadData]);
-
-  const handleCapture = async () => {
-    setCapturing(true);
-    setError(null);
-    try {
-      await triggerShadowCapture(activeDate);
-      await loadData();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "No se pudo ejecutar la captura sombra.");
-    } finally {
-      setCapturing(false);
-    }
-  };
+    }).catch((err: unknown) => {
+      if (current) setError(err instanceof Error ? err.message : "No se pudieron cargar las comparaciones sombra.");
+    }).finally(() => {
+      if (current) setLoading(false);
+    });
+    return () => { current = false; };
+  }, [activeDate, stat, syncVersion]);
 
   return (
     <div className="space-y-4 pb-20 sm:pb-8">
@@ -86,26 +70,6 @@ export function ShadowCompareView({ activeDate }: { activeDate?: string }) {
           ))}
         </div>
 
-        <div className="flex items-center gap-2">
-          <button
-            type="button"
-            disabled={capturing}
-            onClick={() => void handleCapture()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-1.5 text-xs font-medium text-amber-300 hover:bg-amber-500/20 disabled:opacity-50 cursor-pointer"
-          >
-            {capturing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <FlaskConical className="h-3.5 w-3.5" />}
-            Capturar sombra (0 créditos)
-          </button>
-          <button
-            type="button"
-            disabled={loading}
-            onClick={() => void loadData()}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 py-1.5 text-xs font-medium text-[var(--text-primary)] hover:opacity-90 disabled:opacity-50 cursor-pointer"
-          >
-            <RefreshCw className={loading ? "h-3.5 w-3.5 animate-spin" : "h-3.5 w-3.5"} />
-            Actualizar
-          </button>
-        </div>
       </div>
 
       {error && (
@@ -133,7 +97,7 @@ export function ShadowCompareView({ activeDate }: { activeDate?: string }) {
             {rows.length === 0 ? (
               <tr>
                 <td colSpan={9} className="px-3 py-8 text-center text-[var(--text-muted)]">
-                  {loading ? "Cargando comparaciones experimentales..." : "Sin capturas sombra registradas para esta fecha/estadística."}
+                  {loading ? "Cargando comparaciones experimentales..." : "Sin capturas para esta fecha y estadística. Usá «Actualizar todo» antes del inicio de los partidos."}
                 </td>
               </tr>
             ) : (

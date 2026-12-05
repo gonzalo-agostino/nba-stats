@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Calendar, CheckCircle2, Layers, Loader2, Lock, Pencil, RefreshCw, ShieldCheck, Trash2, TrendingUp, X } from "lucide-react";
+import { Calendar, Layers, Lock, Pencil, RefreshCw, ShieldCheck, Trash2, X } from "lucide-react";
 import {
   createIdempotencyKey,
   deleteTrackedParlay,
@@ -10,11 +10,9 @@ import {
   gradeTrackedPicks,
   manualGradeParlayLeg,
   manualGradePick,
-  snapshotDailyProps,
   type ManualGradePayload,
   type ParlayHistoryResponse,
   type PerformanceSummaryResponse,
-  type PropsSnapshotResponse,
   type StorageStatusResponse,
   type UsageStatusResponse,
 } from "@/lib/api";
@@ -47,7 +45,6 @@ function writeCachedPerf(data: PerformanceSummaryResponse, parlays: ParlayHistor
 }
 
 interface PerformanceViewProps {
-  activeDate?: string;
   syncVersion?: number;
   canAccessPrivate: boolean;
   onRequestLogin: () => void;
@@ -55,7 +52,6 @@ interface PerformanceViewProps {
 }
 
 export function PerformanceView({
-  activeDate,
   syncVersion = 0,
   canAccessPrivate,
   onRequestLogin,
@@ -68,7 +64,6 @@ export function PerformanceView({
     initialCached?.parlays ?? null
   );
   const [loading, setLoading] = useState(canAccessPrivate && !initialCached);
-  const [snapLoading, setSnapLoading] = useState(false);
   const [gradeLoading, setGradeLoading] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -296,37 +291,14 @@ export function PerformanceView({
     setVisibleCount(100);
   }, [statusFilter, sideFilter, statFilter]);
 
-  async function handleSnapshot(forceRefresh = false) {
-    if (snapLoading) return;
-    setSnapLoading(true);
-    setError(null);
-    setBanner(null);
-    try {
-      const res: PropsSnapshotResponse = await snapshotDailyProps(
-        activeDate || undefined,
-        forceRefresh
-      );
-      setBanner(
-        `Fecha ${res.game_date}: ${res.lines_available} líneas ${
-          res.lines_from_cache ? "(caché local, 0 créditos)" : "descargadas"
-        } · ${res.picks_registered} picks con Edge registrados automáticamente.`
-      );
-      await loadPerformance();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Error capturando líneas de The Odds API.");
-    } finally {
-      setSnapLoading(false);
-    }
-  }
-
-  async function handleGrade(forceRegrade = false) {
+  async function handleGrade() {
     if (gradeLoading) return;
     setGradeLoading(true);
     setError(null);
     setBanner(null);
     try {
       const res = await gradeTrackedPicks(
-        forceRegrade,
+        true,
         selectedDate === "ALL" ? undefined : selectedDate
       );
       if (res.latest_game_date) {
@@ -350,7 +322,7 @@ export function PerformanceView({
           : "";
       const syncErrTxt = res.sync_error ? ` · Aviso sync NBA: ${res.sync_error}` : "";
       setBanner(
-        `${forceRegrade ? "Re-verificación" : "Calificación"} completada${syncTxt}: ${res.graded} picks verificados (${res.wins}G - ${res.losses}P - ${res.pushes}E - ${res.voids} anulados)${resetTxt}${skippedManualTxt}${skippedUnknownTxt}${syncErrTxt}.`
+        `Re-verificación completada${syncTxt}: ${res.graded} picks verificados (${res.wins}G - ${res.losses}P - ${res.pushes}E - ${res.voids} anulados)${resetTxt}${skippedManualTxt}${skippedUnknownTxt}${syncErrTxt}.`
       );
       await loadPerformance();
     } catch (err) {
@@ -421,7 +393,7 @@ export function PerformanceView({
   }
 
   return (
-    <div className="space-y-4">
+    <div className="space-y-4" aria-busy={loading}>
       {/* Action Header */}
       <div className="ui-card space-y-3 p-3.5 sm:flex sm:flex-wrap sm:items-center sm:justify-between sm:space-y-0 sm:gap-3">
         <div className="space-y-0.5">
@@ -475,58 +447,6 @@ export function PerformanceView({
             Registra picks con Edge y los califica contra los boxscores oficiales de la NBA.
           </p>
         </div>
-
-        <div className="grid grid-cols-2 gap-2 sm:flex sm:flex-wrap sm:items-center">
-          <button
-            type="button"
-            disabled={snapLoading}
-            onClick={() => void handleSnapshot(false)}
-            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg bg-[var(--accent)] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 sm:h-8 cursor-pointer"
-          >
-            {snapLoading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <TrendingUp className="h-3.5 w-3.5" />
-            )}
-            <span>Capturar{activeDate ? ` (${activeDate.slice(5)})` : ""}</span>
-          </button>
-
-          <button
-            type="button"
-            disabled={gradeLoading}
-            onClick={() => void handleGrade(false)}
-            className="inline-flex h-9 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-semibold text-[var(--text-primary)] hover:border-emerald-500 disabled:opacity-50 sm:h-8 cursor-pointer"
-          >
-            {gradeLoading ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-500" />
-            )}
-            <span>Calificar</span>
-          </button>
-
-          <div className="col-span-2 flex items-center gap-2 sm:col-span-1">
-            <button
-              type="button"
-              disabled={gradeLoading}
-              onClick={() => void handleGrade(true)}
-              title="Sincroniza boxscores y vuelve a verificar TODOS los picks contra DuckDB"
-              className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--text-primary)] hover:border-amber-500 disabled:opacity-50 sm:h-8 sm:flex-none cursor-pointer"
-            >
-              <ShieldCheck className="h-3.5 w-3.5 text-amber-500" />
-              <span>Re-verificar{selectedDate !== "ALL" ? ` (${selectedDate.slice(5)})` : ""}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => void loadPerformance()}
-              aria-label="Recargar"
-              className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] sm:h-8 sm:w-8 cursor-pointer"
-            >
-              <RefreshCw className={cn("h-3.5 w-3.5", loading && "animate-spin")} />
-            </button>
-          </div>
-        </div>
       </div>
 
       {/* Discreet on-demand API Usage & Cache Diagnostics (0 polling, real values only) */}
@@ -541,15 +461,27 @@ export function PerformanceView({
                 En memoria del proceso
               </span>
             </div>
-            <button
-              type="button"
-              disabled={usageLoading}
-              onClick={() => void loadUsageDiagnostics()}
-              className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
-            >
-              <RefreshCw className={cn("h-3 w-3", usageLoading && "animate-spin")} />
-              <span>Actualizar</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                disabled={gradeLoading}
+                onClick={() => void handleGrade()}
+                title="Sincroniza boxscores y vuelve a verificar TODOS los picks contra DuckDB"
+                className="inline-flex h-9 flex-1 items-center justify-center gap-1.5 rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 text-xs font-medium text-[var(--text-primary)] hover:border-amber-500 disabled:opacity-50 sm:h-8 sm:flex-none cursor-pointer"
+              >
+                <ShieldCheck className="h-3.5 w-3.5 text-amber-500" />
+                <span>Re-verificar{selectedDate !== "ALL" ? ` (${selectedDate.slice(5)})` : ""}</span>
+              </button>
+              <button
+                type="button"
+                disabled={usageLoading}
+                onClick={() => void loadUsageDiagnostics()}
+                className="inline-flex items-center gap-1 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={cn("h-3 w-3", usageLoading && "animate-spin")} />
+                <span>Actualizar</span>
+              </button>
+            </div>
           </div>
 
           {usageStatus ? (
@@ -1381,7 +1313,7 @@ export function PerformanceView({
         {filteredPicks.length === 0 ? (
           <div className="px-4 py-10 text-center text-xs text-[var(--text-muted)]">
             Todavía no hay picks registrados. Hacé clic en{" "}
-            <strong className="text-[var(--text-primary)]">Capturar líneas y picks</strong> para analizar la cartelera con líneas reales de mercado.
+            <strong className="text-[var(--text-primary)]">Actualizar todo</strong> para sincronizar picks y cargar líneas de mercado.
           </div>
         ) : (
           <>
