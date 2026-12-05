@@ -24,11 +24,11 @@ La captura prepartido para el 5 de diciembre tardó 47,39 segundos e incluyó lo
 | Actualización NBA y sincronización HF | Parcial | `POST /api/v1/sync` completó la sincronización durable 14/14, con cero partidos y cero boxscores nuevos. `GET /api/v1/games/actual-boxscore` devolvió los dos finales del 4 de diciembre con filas de jugadores. Los marcadores PHI–ATL 98–107 y SAS–DAL 129–122 coincidieron con [el scoreboard de ESPN](https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261204). Falta observar una ingestión nueva después del final. |
 | Predicciones de jugadores | Aprobado | La planilla de BOS–DET y Props mostraron proyecciones numéricas por jugador. |
 | Simulador What-if | Aprobado | La planilla recalculó ambas tablas con bajas. Derrick White pasó de 28,9 a 32,4 minutos y mostró el delta de puntos. |
-| Copilot | Pendiente | Falta enviar una consulta de extremo a extremo con autorización para Vertex. |
-| Registro de picks | Pendiente | La prueba puntual se limitó a sincronización, calificación automática y Sombra. |
-| Registro de combinadas | Pendiente | La vista cargó con cero combinadas. Falta guardar y verificar una combinada real autorizada. |
+| Copilot | Pendiente por decisión del propietario | Se difirió la consulta de extremo a extremo con Vertex. |
+| Registro de picks | Pendiente por decisión del propietario | Se difirió la escritura de prueba en el historial real. |
+| Registro de combinadas | Pendiente por decisión del propietario | La vista cargó con cero combinadas. Se difirió el alta de prueba. |
 | Calificación automática | Parcial | El sync ejecutó el grading, con cero transiciones. Los siete pendientes del snapshot inicial correspondían a los dos partidos aún por jugarse. |
-| Calificación manual | Pendiente | Falta una operación autorizada sobre un pick real. |
+| Calificación manual | Pendiente por decisión del propietario | Se difirió la modificación manual de un pick real. |
 | Historial de picks | Aprobado en lectura | 774 picks y nueve jornadas en la PWA. |
 | Win Rate, ROI y unidades | Aprobado | La PWA mostró 56,6%, +3,0% y +22,37u. La copia durable confirmó 418 ganados, 320 perdidos, 29 anulados y siete pendientes. Las cuotas de los ganados menos las unidades perdidas produjeron +22,37u sobre 738 decisiones. |
 | Captura Sombra | Aprobado tras el fix | La revisión anterior falló dos veces con 503 y picos de 2.243 y 2.326 MiB frente a 2.048 MiB. La nueva revisión obtuvo cuatro tandas elegibles con persistencia confirmada y el mismo límite de memoria. |
