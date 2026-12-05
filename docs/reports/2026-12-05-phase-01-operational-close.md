@@ -21,7 +21,7 @@ La captura prepartido para el 5 de diciembre tardó 47,39 segundos e incluyó lo
 | --- | --- | --- |
 | Login | Aprobado | Vercel pasó de «Iniciar sesión» a «Sesión activa» y habilitó las consultas privadas. |
 | Props Board | Aprobado con líneas en caché | PWA y API mostraron la fecha 2026-12-05, dos partidos y 198 ítems. Las líneas estaban marcadas `stale` y la cartelera figuraba fresca. La actualización de líneas pagas sigue pendiente. |
-| Actualización NBA y sincronización HF | Parcial | `POST /api/v1/sync` completó la sincronización durable 14/14, con cero partidos y cero boxscores nuevos. Falta observar una ingestión nueva después del final. |
+| Actualización NBA y sincronización HF | Parcial | `POST /api/v1/sync` completó la sincronización durable 14/14, con cero partidos y cero boxscores nuevos. `GET /api/v1/games/actual-boxscore` devolvió los dos finales del 4 de diciembre con filas de jugadores. Los marcadores PHI–ATL 98–107 y SAS–DAL 129–122 coincidieron con [el scoreboard de ESPN](https://site.api.espn.com/apis/site/v2/sports/basketball/nba/scoreboard?dates=20261204). Falta observar una ingestión nueva después del final. |
 | Predicciones de jugadores | Aprobado | La planilla de BOS–DET y Props mostraron proyecciones numéricas por jugador. |
 | Simulador What-if | Aprobado | La planilla recalculó ambas tablas con bajas. Derrick White pasó de 28,9 a 32,4 minutos y mostró el delta de puntos. |
 | Copilot | Pendiente | Falta enviar una consulta de extremo a extremo con autorización para Vertex. |
