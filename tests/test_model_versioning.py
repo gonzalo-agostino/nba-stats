@@ -747,3 +747,336 @@ def test_props_snapshot_hook_uses_get_injuries_and_records_shadow_observability(
         grade = client.get("/api/v1/models/shadow/grade", headers=headers)
         assert grade.status_code == 200
         assert grade.json()["capture_observability"]["last_error_type"] == "FileNotFoundError"
+
+
+def test_shadow_statistical_protocol_states_bootstrap_holm_and_experiment_separation(tmp_path: Path) -> None:
+    """Verify shadow-eval-v1: game-clustered bootstrap, practical 2% gate, Holm-Bonferroni,
+    experiment separation, weighted relative core aggregation, cumulative series, and O/U calibration."""
+    from datetime import date
+
+    from nba_stats.data.prediction_history import (
+        append_prediction_run,
+        deterministic_prediction_id,
+        publish_prediction_availability,
+    )
+    from nba_stats.data.schema import init_schema
+    from nba_stats.ml.shadow import (
+        CORE_EVAL_STATS,
+        _classify_stat_evaluation,
+        _holm_bonferroni,
+    )
+
+    # 1. Unit checks for Holm-Bonferroni and 2% practical materiality gate
+    adj = _holm_bonferroni({"pts": 0.004, "reb": 0.02, "ast": 0.04, "min": 0.50})
+    assert adj["pts"] == pytest.approx(0.016)
+    assert adj["reb"] == pytest.approx(0.06)
+    assert adj["ast"] == pytest.approx(0.08)
+    assert adj["min"] == pytest.approx(0.50)
+
+    # Statistically significant (CI < 0, p_holm < 0.05) BUT only +1.2% improvement (< 2% practical gate) -> inconclusive!
+    stage, status, reason = _classify_stat_evaluation(
+        n_games=35,
+        n_paired=350,
+        improvement_mae_pct=1.2,
+        delta_mae_ci95=[-0.12, -0.02],
+        p_holm=0.005,
+        min_practical_improvement_pct=2.0,
+    )
+    assert stage == "formal"
+    assert status == "inconclusive"
+    assert reason == "below_practical_improvement_threshold"
+
+    # Meets both formal sample, Holm significance, AND >= 2% practical improvement -> candidate_superior
+    stage_sup, status_sup, _ = _classify_stat_evaluation(
+        n_games=35,
+        n_paired=350,
+        improvement_mae_pct=4.5,
+        delta_mae_ci95=[-0.30, -0.10],
+        p_holm=0.008,
+        min_practical_improvement_pct=2.0,
+    )
+    assert (stage_sup, status_sup) == ("formal", "candidate_superior")
+
+    # Fails Holm at formal stage -> inconclusive even if nominal 95% CI < 0
+    stage_holm, status_holm, reason_holm = _classify_stat_evaluation(
+        n_games=35,
+        n_paired=350,
+        improvement_mae_pct=3.0,
+        delta_mae_ci95=[-0.20, -0.01],
+        p_holm=0.12,
+        min_practical_improvement_pct=2.0,
+    )
+    assert (stage_holm, status_holm, reason_holm) == (
+        "formal",
+        "inconclusive",
+        "not_significant_after_holm_adjustment",
+    )
+
+    # Regression >= 2% with CI > 0 and p_holm < 0.05 -> candidate_inferior
+    stage_inf, status_inf, _ = _classify_stat_evaluation(
+        n_games=35,
+        n_paired=350,
+        improvement_mae_pct=-3.5,
+        delta_mae_ci95=[0.08, 0.25],
+        p_holm=0.01,
+        min_practical_improvement_pct=2.0,
+    )
+    assert (stage_inf, status_inf) == ("formal", "candidate_inferior")
+
+    # Below preliminary threshold (9 games) -> insufficient_sample
+    stage_ins, status_ins, _ = _classify_stat_evaluation(
+        n_games=9,
+        n_paired=150,
+        improvement_mae_pct=10.0,
+        delta_mae_ci95=[-1.0, -0.4],
+        p_holm=0.001,
+        min_practical_improvement_pct=2.0,
+    )
+    assert (stage_ins, status_ins) == ("insufficient", "insufficient_sample")
+
+    # 2. End-to-end synthetic multi-game DB test: 14 consecutive dates, 30 games, 10 players/game
+    #    Also tests experiment separation, missing secondary baseline preservation, cumulative series, and O/U cal.
+    db_path = tmp_path / "shadow_protocol.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        init_schema(con)
+        create_prediction_history(con)
+        model_id = "lgbm-v1-phase14-20261123"
+        start_day = date(2026, 11, 1)
+
+        # Seed 14 consecutive dates with 12 games total (preliminary >=10 games, <30 formal; 120 player-games)
+        # Candidate consistently beats active by ~10% MAE on all core stats; plus 1 run from a different active_model_id
+        for g_idx in range(12):
+            gdate = start_day + timedelta(days=g_idx)
+            gdate_str = gdate.isoformat()
+            gid = f"002260{2000 + g_idx:04d}"
+            con.execute(
+                """
+                INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+                VALUES (?, '2026-27', 'Regular Season', ?, 1, 2, 112, 105)
+                """,
+                [gid, gdate],
+            )
+            tipoff = datetime(gdate.year, gdate.month, gdate.day, 23, 0, tzinfo=UTC)
+            cutoff = datetime(gdate.year, gdate.month, gdate.day, 18, 0, tzinfo=UTC)
+            run_id = str(
+                __import__("uuid").uuid5(
+                    __import__("uuid").NAMESPACE_DNS, f"shadow-proto-{gid}"
+                )
+            )
+            snaps = []
+            ordinal = 0
+            for p_idx in range(10):
+                pid = 1000 + p_idx
+                # Complete team minutes = 10 * 24 = 240
+                actual_min = 24.0
+                actual_pts = 16.0 + (p_idx % 5) * 3.0 + (g_idx % 3)
+                actual_reb = 5.0 + (p_idx % 4)
+                actual_ast = 4.0 + (p_idx % 3)
+                con.execute(
+                    """
+                    INSERT INTO player_game_logs (
+                        game_id, season, season_type, game_date, player_id, player_name, team_id, opp_team_id,
+                        is_home, wl, min, pts, reb, ast, stl, blk, tov, pf, fga, ftm
+                    ) VALUES (?, '2026-27', 'Regular Season', ?, ?, ?, 1, 2, TRUE, 'W', ?, ?, ?, ?, 1, 1, 2, 2, 12, 3)
+                    """,
+                    [gid, gdate, pid, f"Player {pid}", actual_min, actual_pts, actual_reb, actual_ast],
+                )
+                actuals_map = {
+                    "min": actual_min,
+                    "pts": actual_pts,
+                    "reb": actual_reb,
+                    "ast": actual_ast,
+                    "pra": actual_pts + actual_reb + actual_ast,
+                    "pr": actual_pts + actual_reb,
+                    "pa": actual_pts + actual_ast,
+                    "ra": actual_reb + actual_ast,
+                }
+                for stat in CORE_EVAL_STATS:
+                    ordinal += 1
+                    act_v = actuals_map[stat]
+                    # Active has larger error (2.0), Candidate has smaller error (1.0) -> ~50% MAE improvement
+                    sign = 1.0 if (g_idx + p_idx) % 2 == 0 else -1.0
+                    cand_v = round(act_v + sign * 1.0, 2)
+                    active_v = round(act_v + sign * 2.0, 2)
+                    meta = {
+                        "experimental": True,
+                        "not_included_in_official_picks": True,
+                        "model_id": model_id,
+                        "active_model_id": "legacy-prod-20261126",
+                        "rotation_policy": "raw",
+                        "prospective_eligible": True,
+                        "retrospective": False,
+                        "tipoff_utc": tipoff.isoformat(),
+                        "active_value": active_v,
+                        # Intentionally omit baseline_ewma for p_idx == 0 to verify H2H sample is NOT shrunk!
+                        "baseline_ewma": None if p_idx == 0 else active_v,
+                        "baseline_median_l10": None if p_idx == 0 else active_v,
+                        "method": "lgbm_v1",
+                    }
+                    # Add synthetic O/U probabilities on pts for half the games
+                    if stat == "pts":
+                        line = 18.5
+                        over_hit = act_v > line
+                        meta["market_line"] = line
+                        meta["candidate_p_over"] = 0.72 if over_hit else 0.28
+                        meta["active_p_over"] = 0.52 if over_hit else 0.48
+                    snaps.append({
+                        "prediction_id": deterministic_prediction_id(run_id, ordinal),
+                        "run_id": run_id,
+                        "snapshot_ordinal": ordinal,
+                        "storage_repo": None,
+                        "game_id": gid,
+                        "nba_player_id": pid,
+                        "player_name": f"Player {pid}",
+                        "team_abbreviation": "AAA",
+                        "opponent_abbreviation": "BBB",
+                        "stat": stat,
+                        "projected_value": cand_v,
+                        "projected_minutes": 24.0,
+                        "intermediate_json": json.dumps(meta),
+                        "prediction_cutoff": cutoff,
+                        "generated_at": cutoff,
+                        "model_version": model_id,
+                        "model_artifact_sha256": "abc",
+                        "feature_version": "nba-pregame-v1",
+                        "features_json": "{}",
+                        "injury_capture_id": None,
+                        "injury_observation_ordinal": None,
+                        "injury_provenance_status": "missing_reference",
+                        "completeness": "partial",
+                        "missing_reasons_json": "[]",
+                    })
+            run_row = {
+                "run_id": run_id,
+                "storage_repo": None,
+                "source": "shadow_candidate",
+                "game_id": gid,
+                "game_date": gdate_str,
+                "team_id": 1,
+                "opponent_team_id": 2,
+                "prediction_cutoff": cutoff,
+                "generated_at": cutoff,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "config_json": json.dumps({"active_model_id": "legacy-prod-20261126", "rotation_policy": "raw"}),
+                "injury_capture_id": None,
+                "injury_provenance_status": "missing_reference",
+                "injury_context_json": "{}",
+                "completeness": "partial",
+                "missing_reasons_json": "[]",
+            }
+            assert append_prediction_run(con, run_row, snaps) is True
+            publish_prediction_availability(con, cutoff, run_ids=[run_id])
+
+        # Insert 1 run from a DIFFERENT experiment cohort (active_model_id='legacy-old', policy='budget')
+        other_run_id = "99999999-9999-4999-8999-999999999999"
+        other_cutoff = datetime(2026, 11, 1, 17, 0, tzinfo=UTC)
+        other_tipoff = datetime(2026, 11, 1, 23, 0, tzinfo=UTC)
+        other_meta = {
+            "active_model_id": "legacy-old",
+            "rotation_policy": "budget",
+            "prospective_eligible": True,
+            "retrospective": False,
+            "tipoff_utc": other_tipoff.isoformat(),
+            "active_value": 10.0,
+        }
+        assert append_prediction_run(
+            con,
+            {
+                "run_id": other_run_id,
+                "storage_repo": None,
+                "source": "shadow_candidate",
+                "game_id": "0022602000",
+                "game_date": "2026-11-01",
+                "team_id": 1,
+                "opponent_team_id": 2,
+                "prediction_cutoff": other_cutoff,
+                "generated_at": other_cutoff,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "config_json": json.dumps(other_meta),
+                "injury_capture_id": None,
+                "injury_provenance_status": "missing_reference",
+                "injury_context_json": "{}",
+                "completeness": "partial",
+                "missing_reasons_json": "[]",
+            },
+            [{
+                "prediction_id": deterministic_prediction_id(other_run_id, 1),
+                "run_id": other_run_id,
+                "snapshot_ordinal": 1,
+                "storage_repo": None,
+                "game_id": "0022602000",
+                "nba_player_id": 1000,
+                "player_name": "Player 1000",
+                "team_abbreviation": "AAA",
+                "opponent_abbreviation": "BBB",
+                "stat": "pts",
+                "projected_value": 50.0,
+                "projected_minutes": 24.0,
+                "intermediate_json": json.dumps(other_meta),
+                "prediction_cutoff": other_cutoff,
+                "generated_at": other_cutoff,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "features_json": "{}",
+                "injury_capture_id": None,
+                "injury_observation_ordinal": None,
+                "injury_provenance_status": "missing_reference",
+                "completeness": "partial",
+                "missing_reasons_json": "[]",
+            }],
+        ) is True
+        publish_prediction_availability(con, other_cutoff, run_ids=[other_run_id])
+
+        # Reproducibility check: two identical calls with seed produce identical CIs
+        g1 = grade_prospective_shadow(con, model_id, bootstrap_replicas=200, bootstrap_seed=20261204)
+        g2 = grade_prospective_shadow(con, model_id, bootstrap_replicas=200, bootstrap_seed=20261204)
+        assert g1 == g2
+
+        assert g1["protocol_version"] == "shadow-eval-v1"
+        assert g1["auto_promotion_enabled"] is False
+        # Experiment separation: legacy-old/budget cohort MUST NOT be pooled into primary raw cohort
+        assert g1["experiment"]["active_model_id"] == "legacy-prod-20261126"
+        assert g1["experiment"]["rotation_policy"] == "raw"
+        assert g1["experiment"]["excluded_other_experiments_snapshots"] == 1
+        assert len(g1["experiment"]["available_experiments"]) == 2
+
+        # H2H sample must include all 120 player-games (NOT shrunk to 108 by missing ewma on p_idx=0)
+        pts = g1["by_stat"]["pts"]
+        assert pts["n_paired"] == 120
+        assert pts["n_games"] == 12
+        assert pts["evaluation_stage"] == "preliminary"
+        assert pts["evaluation_status"] == "candidate_superior"
+        assert pts["comparison"]["improvement_mae_pct"] == pytest.approx(50.0, abs=0.1)
+        assert pts["comparison"]["cluster_unit"] == "game_id"
+        assert pts["head_to_head"]["candidate_wins"] == 120
+        assert pts["head_to_head"]["active_wins"] == 0
+        assert pts["head_to_head"]["ties"] == 0
+
+        # Global formal status MUST remain insufficient_sample (12/14 dates, 120/2000 rows),
+        # while exploratory_status captures the preliminary signal transparently!
+        assert g1["evaluation"]["status"] == "insufficient_sample"
+        assert g1["evaluation"]["is_formal_ready"] is False
+        assert g1["evaluation"]["formal_stage"] == "preliminary"
+        assert g1["evaluation"]["exploratory_status"] == "candidate_superior"
+        assert g1["evaluation"]["weighted_core_relative"]["weighted_improvement_mae_pct"] == pytest.approx(50.0, abs=0.1)
+
+        # Cumulative temporal evolution has 12 chronological date points
+        assert len(g1["cumulative_evolution"]["by_stat"]["pts"]) == 12
+        assert g1["cumulative_evolution"]["by_stat"]["pts"][-1]["n_rows_cum"] == 120
+        assert len(g1["cumulative_evolution"]["core_weighted_relative"]) == 12
+
+        # Over/Under calibration enabled when synthetic prospective O/U probs are present
+        ou = g1["over_under_calibration"]
+        assert ou["available"] is True
+        assert ou["cluster_unit"] == "game_id"
+        assert ou["n_paired_binary"] == 120
+        assert ou["candidate"]["brier"] < ou["active"]["brier"]
+        assert ou["delta_brier_candidate_minus_active"] < 0
+    finally:
+        con.close()

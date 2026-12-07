@@ -2776,12 +2776,15 @@ def create_app(
     )
     def get_shadow_grade(
         model_id: str | None = None,
+        active_model_id: str | None = None,
+        rotation_policy: str | None = None,
         window_start_date: str | None = None,
         window_end_date: str | None = None,
+        min_practical_improvement_pct: float = Query(default=2.0, ge=0.0, le=50.0),
     ) -> dict[str, Any]:
-        """Read-only prospective grading summary for shadow candidate."""
+        """Read-only prospective grading & statistical evaluation summary for shadow candidate."""
         from nba_stats.ml.registry import load_registry
-        from nba_stats.ml.shadow import grade_prospective_shadow
+        from nba_stats.ml.shadow import BOOTSTRAP_REPLICAS, grade_prospective_shadow
 
         registry = load_registry()
         target_id = model_id or (registry.shadow_model_ids[0] if registry.shadow_model_ids else registry.active_model_id)
@@ -2795,9 +2798,12 @@ def create_app(
             payload = grade_prospective_shadow(
                 con,
                 target_id,
+                active_model_id=active_model_id,
+                rotation_policy=rotation_policy,
                 window_start_date=window_start_date,
                 window_end_date=window_end_date,
-                bootstrap_replicas=500,
+                bootstrap_replicas=BOOTSTRAP_REPLICAS,
+                min_practical_improvement_pct=min_practical_improvement_pct,
             )
             payload["capture_observability"] = _get_shadow_capture_telemetry()
             return payload
