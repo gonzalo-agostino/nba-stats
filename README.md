@@ -67,7 +67,7 @@ La aplicación web (SPA/PWA en React 19 + Tailwind CSS) cuenta con **autenticaci
 Es el centro de trabajo diario para analizar líneas reales de jugadores:
 
 1. **Actualizar líneas del día:**
-   - Tocá **Actualizar todo** y elegí cómo descargar las líneas de *The Odds API*: **Ahorro** (`PTS + AST + PRA`, hasta 3 créditos/partido), **Completo** (`10 stats`, hasta 10 créditos/partido) o **Solo gratis (sin líneas)** (0 créditos).
+   - Tocá **Actualizar todo** y elegí cómo descargar las líneas de *The Odds API*: **Ahorro** (`PTS + AST + RA + PRA`, hasta 4 créditos/partido), **Completo** (`10 stats`, hasta 10 créditos/partido) o **Solo gratis (sin líneas)** (0 créditos).
    - Los **Spreads y Totales** de cada partido se obtienen **100% gratis** desde ESPN (0 créditos).
    - Cada captura registra procedencia exacta por lado (`OVER` / `UNDER`) y respeta el presupuesto y caché *single-flight*.
 2. **Filtros y ordenamiento:**
@@ -107,7 +107,7 @@ Compara en paralelo las proyecciones del modelo activo en producción (`legacy-p
 
 Al abrir la app o volver del segundo plano, se muestra la jornada NBA vigente. La fecha cambia a las 04:00 de Nueva York. Podés consultar otras fechas durante el uso de la app.
 
-1. **Actualizar todo** abre un cuadro para elegir **Ahorro** (`PTS + AST + PRA`), **Completo** (`10 stats`) o **Solo gratis (sin líneas)**. En todos los casos sincroniza boxscores y lesiones, califica los picks y combinadas pendientes, y captura **Sombra** para la jornada seleccionada antes del inicio de los partidos.
+1. **Actualizar todo** abre un cuadro para elegir **Ahorro** (`PTS + AST + RA + PRA`), **Completo** (`10 stats`) o **Solo gratis (sin líneas)**. En todos los casos sincroniza boxscores y lesiones, califica los picks y combinadas pendientes, y captura **Sombra** para la jornada seleccionada antes del inicio de los partidos.
 2. **Revisar lesiones y partidos:** abrí **Partidos** para revisar cruces del día, B2B y bajas confirmadas de ESPN.
 3. **Filtrar y validar:** en **Props**, recorré oportunidades con `↑` / `↓`, revisá splits L10/L20, contexto de blowout/defensa rival y simulaciones **WOWY** si hay bajas relevantes.
 

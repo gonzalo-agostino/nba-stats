@@ -1685,10 +1685,10 @@ export function App() {
                       className="flex flex-col items-start rounded-xl border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--accent)]/20 cursor-pointer"
                     >
                       <span className="text-xs font-semibold text-[var(--text-primary)]">
-                        Ahorro (PTS + AST + PRA)
+                        Ahorro (PTS + AST + RA + PRA)
                       </span>
                       <span className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                        3 créd/partido{upcomingCount > 0 ? ` · ~${upcomingCount * 3} créd.` : ""} · Líneas principales + Sombra
+                        4 créd/partido{upcomingCount > 0 ? ` · ~${upcomingCount * 4} créd.` : ""} · Líneas principales + Sombra
                       </span>
                     </button>
 

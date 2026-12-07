@@ -1196,8 +1196,25 @@ def test_cache_02_partial_selection_thresholds_timestamps_and_saver_to_full(tmp_
     assert odds_svc.get_lines_freshness(today)["partial"] is True
 
     # Case E: Coverage & TTL per requested markets: saver -> full MUST fetch missing markets only!
-    # Seed fresh PRA so all 3 SAVER_MARKETS (pts, ast, pra) are fresh
+    # Verify SAVER_MARKETS order and composition (PTS, AST, RA, PRA)
+    assert SAVER_MARKETS == (
+        "player_points",
+        "player_assists",
+        "player_rebounds_assists",
+        "player_points_rebounds_assists",
+    )
+    # Seed fresh RA and PRA so all 4 SAVER_MARKETS (pts, ast, ra, pra) are fresh
+    now_naive = datetime.now(UTC).replace(tzinfo=None)
     with duckdb.connect(str(db_path)) as con:
+        con.execute(
+            """
+            INSERT OR REPLACE INTO prop_lines VALUES (
+                ?, 'ev_1', 'Denver Nuggets', 'Los Angeles Lakers', 'fanduel',
+                'Nikola Jokic', 'nikola jokic', 'ra', 21.5, 1.90, 1.90, ?
+            )
+            """,
+            [today, now_naive],
+        )
         con.execute(
             """
             INSERT OR REPLACE INTO prop_lines VALUES (
@@ -1205,7 +1222,7 @@ def test_cache_02_partial_selection_thresholds_timestamps_and_saver_to_full(tmp_
                 'Nikola Jokic', 'nikola jokic', 'pra', 47.5, 1.90, 1.90, ?
             )
             """,
-            [today, datetime.now(UTC).replace(tzinfo=None)],
+            [today, now_naive],
         )
 
     requested_markets_seen: list[tuple[str, ...]] = []
@@ -1239,7 +1256,7 @@ def test_cache_02_partial_selection_thresholds_timestamps_and_saver_to_full(tmp_
         _c, hit = odds_svc.fetch_and_cache_lines(today, markets=SAVER_MARKETS, force_refresh=False)
     assert hit is True
 
-    # Upgrading to FULL_MARKETS (force_refresh=False) -> MUST miss and fetch ONLY the 7 missing markets!
+    # Upgrading to FULL_MARKETS (force_refresh=False) -> MUST miss and fetch ONLY the 6 missing markets!
     with (
         patch.object(odds_svc, "_fetch_events", return_value=events),
         patch.object(odds_svc, "_fetch_event_props", side_effect=_capture_markets),
@@ -1650,6 +1667,7 @@ def test_field_by_field_equivalence_board_and_snapshot_fast_vs_full(
                 [
                     (today, "ev_1", "Denver Nuggets", "Los Angeles Lakers", "fanduel", "Nikola Jokic", "nikola jokic", "pts", 22.5, 1.91, 1.91, now_ts),
                     (today, "ev_1", "Denver Nuggets", "Los Angeles Lakers", "fanduel", "Nikola Jokic", "nikola jokic", "ast", 12.5, 1.88, 1.94, now_ts),
+                    (today, "ev_1", "Denver Nuggets", "Los Angeles Lakers", "fanduel", "Nikola Jokic", "nikola jokic", "ra", 21.5, 1.90, 1.90, now_ts),
                     (today, "ev_1", "Denver Nuggets", "Los Angeles Lakers", "fanduel", "Nikola Jokic", "nikola jokic", "pra", 41.5, 1.90, 1.90, now_ts),
                 ],
             )
@@ -1754,7 +1772,7 @@ def test_field_by_field_equivalence_board_and_snapshot_fast_vs_full(
     board_full = svc_full.build_prop_board(sim_full, slate_svc, inj_svc, game_date_str=today.isoformat())
     assert board_fast["game_date"] == board_full["game_date"]
     assert board_fast["games"] == board_full["games"]
-    assert board_fast["total_props"] == board_full["total_props"] == 3
+    assert board_fast["total_props"] == board_full["total_props"] == 4
     assert board_fast["items"] == board_full["items"]
 
     # Compare Snapshot + tracked_picks rows field by field

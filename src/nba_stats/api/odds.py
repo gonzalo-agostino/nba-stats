@@ -96,10 +96,11 @@ MARKET_TO_STAT: dict[str, str] = {
     "player_turnovers": "tov",
 }
 
-# Credit-saver default: 3 core markets (PTS + AST + PRA -> 3 credits/game)
+# Credit-saver default: 4 core markets (PTS + AST + RA + PRA -> 4 credits/game)
 SAVER_MARKETS: tuple[str, ...] = (
     "player_points",
     "player_assists",
+    "player_rebounds_assists",
     "player_points_rebounds_assists",
 )
 
