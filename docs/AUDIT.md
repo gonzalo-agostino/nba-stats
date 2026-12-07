@@ -1,5 +1,10 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Seguimiento Evaluación Sombra (`shadow-eval-v1`, 2026-12-07 ART)
+
+- **Integridad de captura/resolución y protocolo estadístico (`feat/shadow-evaluation-dashboard`):** auditoría en solo lectura sobre el snapshot durable `d1ef6a6d` (SHA-256 `59d871ab...`, `40.120.320` B, 25 tablas PASS). Se corrigieron el hook silencioso `get_today_injuries` → `get_injuries` en `/api/v1/props/snapshot` con observabilidad explícita, la resolución canónica *fail-closed* de IDs sintéticos `espn_*` a IDs oficiales NBA sin mutar tablas append-only, la deduplicación por enfrentamiento, el backfill CDN de corridas sombra pendientes y el bootstrap agrupado por partido (2.000 réplicas, semilla `20261204`, umbral práctico MAE 2 %, Holm-Bonferroni y agregación relativa ponderada sin mezclar escalas). Modelo activo intacto y sin autopromoción. [Informe y protocolo](reports/2026-12-07-shadow-evaluation-dashboard.md).
+- **Incidencia independiente de lesiones (`RISK-07`):** comprobado en `d1ef6a6d` que `6.260/6.260` filas de `injury_observations` tienen `team_abbreviation = NULL` y `raw_team_abbreviation = NULL`, provocando `confirmed_out = 0` y `wowy_signal_coverage = 0,0 %` en capturas sombra. Registrado para etapa posterior sin modificar el modelo activo en este lote.
+
 ## Seguimiento Fase 1.7 (2026-12-04 ART)
 
 - **Cierre 1.6 (`c1f70aa`, integrado en `main` @ `3d86973`):** eliminados *training-serving skew* de `pred_min` en cuantiles/`fg3m`, dependencia intra-jornada en `fg3m_ewma_10`, imputación de umbrales con mediana del bloque evaluado y error de cuadratura no uniforme en `crps_from_quantiles`.
@@ -72,6 +77,7 @@ El [diagnóstico inicial de Fase 1](reports/2026-12-04-phase-1-ml-diagnostic.md)
 | **RISK-04** | Baja | **Bundle JS del frontend > 500 kB:** `vite build` advierte que `dist/assets/index-*.js` supera 500 kB minificado (504.19 kB, 133.48 kB gzip). | No bloquea build ni PWA; evaluar *code-splitting* (`manualChunks` / `React.lazy`) en una etapa posterior de frontend. |
 | **RISK-05** | Baja | **Ruff en CI ejecutado por lista explícita de módulos:** CI valida los módulos críticos y recientes, no todo el árbol histórico `src/` y `tests/` de una sola vez. | Se agregan sistemáticamente los módulos nuevos en `.github/workflows/ci.yml` hasta limpiar deuda histórica de lint en módulos legacy. |
 | **RISK-06** | Operativa | **Integración pendiente hacia `main`:** PR #4, PR #5 y `feat/injury-history` aún no están mergeados en `main`. | Mantener `feat/phase-0-integration` y los Draft PRs sincronizados y esperar aprobación explícita del propietario antes de cualquier merge o despliegue. |
+| **RISK-07** | Media | **Cobertura de `team_abbreviation = NULL` en `injury_observations` y `wowy_signal_coverage = 0,0 %`:** Comprobado en el snapshot durable `d1ef6a6d` (2026-12-07): las `6.260/6.260` observaciones de lesiones persisten `team_abbreviation = NULL` y `raw_team_abbreviation = NULL`, impidiendo que el lookup *fail-closed* por equipo marque `confirmed_out` o active señal WOWY en el pipeline unificado. | Incidencia registrada de forma independiente para corregir el parser de `injury_history.py` frente al JSON real de ESPN en una etapa posterior, sin modificar el modelo activo en el lote del dashboard de evaluación sombra. |
 
 ## 3. Registro histórico restaurado — auditoría original y seguimiento posterior
 
