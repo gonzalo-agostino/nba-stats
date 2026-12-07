@@ -116,6 +116,7 @@ export function App() {
   const [latestGameDate, setLatestGameDate] = useState<string | null>(null);
   const [syncing, setSyncing] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
+  const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const updateInFlight = useRef(false);
   const manualSlateDate = useRef<string | undefined>(undefined);
 
@@ -322,7 +323,27 @@ export function App() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  async function handleUpdateAll() {
+  useEffect(() => {
+    if (!updateModalOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setUpdateModalOpen(false);
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [updateModalOpen]);
+
+  function handleOpenUpdateModal() {
+    if (updateInFlight.current) return;
+    if (authRequired && !getStoredAuthSession()) {
+      setAuthReason("Iniciá sesión para actualizar los datos y las capturas.");
+      setAuthModalOpen(true);
+      return;
+    }
+    setUpdateModalOpen(true);
+  }
+
+  async function handleUpdateAll(linesChoice: "free" | "saver" | "full") {
+    setUpdateModalOpen(false);
     if (updateInFlight.current) return;
     if (authRequired && !getStoredAuthSession()) {
       setAuthReason("Iniciá sesión para actualizar los datos y las capturas.");
@@ -350,16 +371,21 @@ export function App() {
         game.game_state === "pre" && Date.parse(game.commence_time_utc ?? "") > Date.now()
       );
       let shadow: ShadowCaptureResponse | null | undefined;
-      if (!slate.fallback && upcoming.length && window.confirm(
-        `¿Actualizar también las líneas de mercado para ${targetDate}? The Odds API puede consumir créditos (modo ahorro, PTS + AST + PRA).\n\nSi cancelás, continúa la actualización gratuita, incluida Sombra.`
-      )) {
-        setUpdateStatus("Actualizando líneas de mercado y Sombra…");
-        try {
-          const snapshot = await snapshotDailyProps(targetDate, true);
-          messages.push(`${snapshot.lines_available} líneas disponibles · ${snapshot.picks_registered} picks nuevos.`);
-          shadow = snapshot.shadow_capture;
-        } catch (err) {
-          messages.push(`Líneas: ${err instanceof Error ? err.message : "falló la captura."}`);
+      if (linesChoice !== "free") {
+        if (!slate.fallback && upcoming.length) {
+          const modeLabel = linesChoice === "full" ? "completo (10 stats)" : "ahorro";
+          setUpdateStatus(`Actualizando líneas de mercado (${modeLabel}) y Sombra…`);
+          try {
+            const snapshot = await snapshotDailyProps(targetDate, true, linesChoice);
+            messages.push(
+              `${snapshot.lines_available} líneas disponibles (${linesChoice === "full" ? "completo" : "ahorro"}) · ${snapshot.picks_registered} picks nuevos.`
+            );
+            shadow = snapshot.shadow_capture;
+          } catch (err) {
+            messages.push(`Líneas: ${err instanceof Error ? err.message : "falló la captura."}`);
+          }
+        } else {
+          messages.push("Líneas: sin partidos prepartido elegibles (0 créditos).");
         }
       }
       step = "Sombra";
@@ -903,7 +929,7 @@ export function App() {
         <div className="mb-3 flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => void handleUpdateAll()}
+            onClick={handleOpenUpdateModal}
             disabled={syncing || slateLoading}
             title={latestGameDate ? `Últimos resultados al ${latestGameDate}` : undefined}
             className="inline-flex h-9 shrink-0 items-center gap-1.5 rounded-md bg-[var(--accent)] px-3 text-xs font-semibold text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
@@ -1608,6 +1634,105 @@ export function App() {
           }}
         />
       ) : null}
+
+      {updateModalOpen
+        ? (() => {
+            const modalTargetDate = manualSlateDate.current ?? currentNbaDate();
+            const upcomingCount =
+              slateDate === modalTargetDate
+                ? slateGames.filter(
+                    (g) => g.game_state === "pre" && Date.parse(g.commence_time_utc ?? "") > Date.now()
+                  ).length
+                : 0;
+            return (
+              <div
+                className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
+                role="dialog"
+                aria-modal="true"
+                aria-label="Opciones de actualización"
+                onClick={() => setUpdateModalOpen(false)}
+              >
+                <div
+                  className="w-full max-w-sm rounded-2xl border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-5 shadow-2xl"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex items-center gap-2">
+                      <RefreshCw className="h-4 w-4 text-[var(--accent)]" />
+                      <h2 className="text-sm font-semibold text-[var(--text-primary)]">
+                        Actualizar todo ({modalTargetDate})
+                      </h2>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setUpdateModalOpen(false)}
+                      aria-label="Cerrar"
+                      className="rounded-md p-1 text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      <X className="h-4 w-4" />
+                    </button>
+                  </div>
+
+                  <p className="mt-2.5 text-xs leading-relaxed text-[var(--text-secondary)]">
+                    Sincroniza resultados, lesiones, calificación de picks y captura Sombra. Elegí cómo querés
+                    actualizar las líneas de The Odds API:
+                  </p>
+
+                  <div className="mt-4 flex flex-col gap-2">
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateAll("saver")}
+                      className="flex flex-col items-start rounded-xl border border-[var(--accent)]/40 bg-[var(--accent)]/10 px-3.5 py-2.5 text-left transition-colors hover:bg-[var(--accent)]/20 cursor-pointer"
+                    >
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        Ahorro (PTS + AST + PRA)
+                      </span>
+                      <span className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                        3 créd/partido{upcomingCount > 0 ? ` · ~${upcomingCount * 3} créd.` : ""} · Líneas principales + Sombra
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateAll("full")}
+                      className="flex flex-col items-start rounded-xl border border-amber-500/40 bg-amber-500/10 px-3.5 py-2.5 text-left transition-colors hover:bg-amber-500/20 cursor-pointer"
+                    >
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        Completo (10 stats)
+                      </span>
+                      <span className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                        10 créd/partido{upcomingCount > 0 ? ` · ~${upcomingCount * 10} créd.` : ""} · Todas las estadísticas + Sombra
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => void handleUpdateAll("free")}
+                      className="flex flex-col items-start rounded-xl border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3.5 py-2.5 text-left transition-colors hover:border-[var(--text-muted)] cursor-pointer"
+                    >
+                      <span className="text-xs font-semibold text-[var(--text-primary)]">
+                        Solo gratis (sin líneas)
+                      </span>
+                      <span className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
+                        0 créditos · Sincroniza resultados, picks y Sombra
+                      </span>
+                    </button>
+                  </div>
+
+                  <div className="mt-3 flex justify-end">
+                    <button
+                      type="button"
+                      onClick={() => setUpdateModalOpen(false)}
+                      className="rounded-lg px-3 py-1.5 text-xs font-medium text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                    >
+                      Cancelar
+                    </button>
+                  </div>
+                </div>
+              </div>
+            );
+          })()
+        : null}
 
       <AuthModal
         open={authModalOpen}
