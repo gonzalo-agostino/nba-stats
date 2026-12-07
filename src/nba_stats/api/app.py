@@ -1478,12 +1478,32 @@ def create_app(
         line: float = Query(...),
         side: str = Query(default="OVER"),
         without_player_id: int | None = Query(default=None),
+        without_player_ids: list[str] | None = Query(default=None),
         limit: int = Query(default=20, ge=5, le=30),
         game_date: date | None = None,
         prediction_cutoff: datetime | None = None,
     ) -> dict[str, Any]:
         """Recalculate real historical Hit Rates and bar chart for custom line or WOWY teammate filter."""
         svc: OddsService = state["odds_service"]
+        parsed_without_ids: list[int] = []
+        if without_player_ids:
+            for raw_entry in without_player_ids:
+                for token in raw_entry.split(","):
+                    cleaned = token.strip()
+                    if not cleaned:
+                        continue
+                    try:
+                        parsed_without_ids.append(int(cleaned))
+                    except ValueError as exc:
+                        raise HTTPException(
+                            status_code=422,
+                            detail="without_player_ids debe contener enteros válidos.",
+                        ) from exc
+            if len(parsed_without_ids) > 15:
+                raise HTTPException(
+                    status_code=422,
+                    detail="without_player_ids admite como máximo 15 IDs.",
+                )
         try:
             boundary = (
                 HistoryBoundary.build((game_date or nba_today()).isoformat(), prediction_cutoff)
@@ -1497,6 +1517,7 @@ def create_app(
             line=line,
             side=side,
             without_player_id=without_player_id,
+            without_player_ids=parsed_without_ids or None,
             limit=limit,
             **({"boundary": boundary} if boundary is not None else {}),
         )
@@ -1715,9 +1736,11 @@ def create_app(
                 team_id=request.team_id,
                 opponent_team_id=request.opponent_team_id,
                 out_player_ids=request.out_player_ids,
+                opponent_out_player_ids=request.opponent_out_player_ids,
                 is_back_to_back=request.is_back_to_back,
                 is_home=request.is_home,
                 limit=request.limit,
+                include_shap=request.include_shap,
                 **rotation_options,
             )
             return TeamSimulationResponse.model_validate(payload)

@@ -25,6 +25,7 @@ import {
   type PropBoardItem,
 } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
+import type { OpenPlayerCardRequest } from "@/components/PlayerCardModal";
 import { cn, formatParlayLegOddsSource, formatParlayOddsSource } from "@/lib/utils";
 
 interface ParlayBuilderModalProps {
@@ -35,6 +36,7 @@ interface ParlayBuilderModalProps {
   lockedPickIds: string[];
   onToggleLock: (pickId: string) => void;
   onClearLocks: () => void;
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
   onClose: () => void;
 }
 
@@ -60,6 +62,7 @@ export function ParlayBuilderModal({
   lockedPickIds,
   onToggleLock,
   onClearLocks,
+  onOpenPlayer,
   onClose,
 }: ParlayBuilderModalProps) {
   const [targetOdds, setTargetOdds] = useState<number>(4.0);
@@ -613,12 +616,37 @@ export function ParlayBuilderModal({
                     className="flex items-center justify-between gap-2 px-3 py-2.5"
                   >
                     <div className="flex items-center gap-2.5 min-w-0">
-                      <PlayerAvatar playerId={lg.player_id} name={lg.player_name} size="sm" />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenPlayer?.({
+                            playerId: lg.player_id,
+                            playerName: lg.player_name,
+                            preferredStat: lg.stat,
+                            preferredPickId: lg.pick_id,
+                          })
+                        }
+                        className="shrink-0 rounded-full hover:scale-105 transition-transform cursor-pointer"
+                        title={`Ver carta de ${lg.player_name}`}
+                      >
+                        <PlayerAvatar playerId={lg.player_id} name={lg.player_name} size="sm" />
+                      </button>
                       <div className="min-w-0">
                         <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenPlayer?.({
+                                playerId: lg.player_id,
+                                playerName: lg.player_name,
+                                preferredStat: lg.stat,
+                                preferredPickId: lg.pick_id,
+                              })
+                            }
+                            className="truncate text-xs font-semibold text-[var(--text-primary)] hover:text-amber-500 transition-colors cursor-pointer"
+                          >
                             {lg.player_name}
-                          </span>
+                          </button>
                           <span className="num text-[10px] text-[var(--text-muted)]">
                             {lg.team_abbreviation} vs {lg.opponent_abbreviation}
                           </span>
@@ -738,10 +766,21 @@ export function ParlayBuilderModal({
                               key={it.id}
                               className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs hover:bg-[var(--bg-subtle)]"
                             >
-                              <div className="flex items-center gap-2 min-w-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenPlayer?.({
+                                    playerId: it.player_id,
+                                    playerName: it.player_name,
+                                    preferredStat: it.stat,
+                                    preferredPickId: it.id,
+                                  })
+                                }
+                                className="flex flex-1 items-center gap-2 min-w-0 text-left group cursor-pointer"
+                              >
                                 <PlayerAvatar playerId={it.player_id} name={it.player_name} size="sm" />
                                 <div className="min-w-0">
-                                  <div className="truncate font-medium text-[var(--text-primary)]">
+                                  <div className="truncate font-medium text-[var(--text-primary)] group-hover:text-amber-500 transition-colors">
                                     {it.player_name}
                                   </div>
                                   <div className="num text-[11px]">
@@ -760,7 +799,7 @@ export function ParlayBuilderModal({
                                     </span>
                                   </div>
                                 </div>
-                              </div>
+                              </button>
 
                               <button
                                 type="button"

@@ -25,6 +25,7 @@ import {
   type ShadowGradeResponse,
 } from "@/lib/api";
 import { ShadowCumulativeChart } from "@/components/ShadowCumulativeChart";
+import type { OpenPlayerCardRequest } from "@/components/PlayerCardModal";
 import { cn } from "@/lib/utils";
 
 const STAT_ORDER = [
@@ -113,9 +114,11 @@ function fmtMethod(method: string | null | undefined): string {
 export function ShadowCompareView({
   activeDate,
   syncVersion = 0,
+  onOpenPlayer,
 }: {
   activeDate?: string;
   syncVersion?: number;
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
 }) {
   const [subTab, setSubTab] = useState<"dashboard" | "inspect">("dashboard");
   const [selectedStat, setSelectedStat] = useState<string>("pts");
@@ -1100,7 +1103,21 @@ export function ShadowCompareView({
                     }
                     return (
                       <tr key={`${r.run_id}-${r.player_id}-${r.stat}`} className="hover:bg-white/[0.02]">
-                        <td className="px-3 py-2 font-medium text-[var(--text-primary)]">{r.player_name}</td>
+                        <td className="px-3 py-2 font-medium text-[var(--text-primary)]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenPlayer?.({
+                                playerId: r.player_id,
+                                playerName: r.player_name,
+                                preferredStat: r.stat,
+                              })
+                            }
+                            className="text-left hover:text-amber-400 transition-colors cursor-pointer"
+                          >
+                            {r.player_name}
+                          </button>
+                        </td>
                         <td className="px-3 py-2 text-[var(--text-secondary)]">
                           {r.team_abbreviation ?? "?"} vs {r.opponent_abbreviation ?? "?"} ({r.game_date})
                         </td>

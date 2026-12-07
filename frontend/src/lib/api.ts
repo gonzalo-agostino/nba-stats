@@ -135,9 +135,11 @@ export interface TeamSimulationRequest {
   team_id: number;
   opponent_team_id: number | null;
   out_player_ids: number[];
+  opponent_out_player_ids?: number[];
   is_back_to_back: boolean;
   is_home: boolean;
   limit?: number;
+  include_shap?: boolean;
 }
 
 export interface PlayerMarketLine {
@@ -647,10 +649,14 @@ export function fetchTeamRoster(teamId: number): Promise<RosterPlayerItem[]> {
   return requestJson<RosterPlayerItem[]>(`/api/v1/teams/${teamId}/roster`);
 }
 
-export function runSimulation(payload: ScenarioRequest): Promise<SimulationResult> {
+export function runSimulation(
+  payload: ScenarioRequest,
+  signal?: AbortSignal
+): Promise<SimulationResult> {
   return requestJson<SimulationResult>("/api/v1/simulate", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
@@ -661,10 +667,14 @@ export function askAgent(query: string): Promise<AskResponse> {
   });
 }
 
-export function simulateTeam(payload: TeamSimulationRequest): Promise<TeamSimulationResponse> {
+export function simulateTeam(
+  payload: TeamSimulationRequest,
+  signal?: AbortSignal
+): Promise<TeamSimulationResponse> {
   return requestJson<TeamSimulationResponse>("/api/v1/simulate-team", {
     method: "POST",
     body: JSON.stringify(payload),
+    signal,
   });
 }
 
@@ -1117,6 +1127,8 @@ export interface PropBoardItem {
   player_id: number;
   player_name: string;
   pos_group: string;
+  team_id?: number;
+  opponent_team_id?: number;
   team_abbreviation: string;
   opponent_abbreviation: string;
   is_home: boolean;
@@ -1149,6 +1161,7 @@ export interface PropBoardItem {
   away_split: HitRateSummary;
   games: PropGamePoint[];
   teammates: PropTeammateOption[];
+  opponent_players?: PropTeammateOption[];
 }
 
 export interface PropBoardGameMeta {
@@ -1200,6 +1213,7 @@ export interface PlayerChartResponse {
   line: number;
   side: "OVER" | "UNDER";
   without_player_id: number | null;
+  without_player_ids?: number[];
   l5: HitRateSummary;
   l10: HitRateSummary;
   l20: HitRateSummary;
@@ -1220,6 +1234,7 @@ export function fetchPlayerChart(
     line: number;
     side: "OVER" | "UNDER";
     withoutPlayerId?: number | null;
+    withoutPlayerIds?: number[];
     limit?: number;
   },
   signal?: AbortSignal
@@ -1231,8 +1246,25 @@ export function fetchPlayerChart(
     side: params.side,
     limit: String(params.limit ?? 20),
   });
-  if (params.withoutPlayerId) {
-    sp.set("without_player_id", String(params.withoutPlayerId));
+  const ids: number[] = [];
+  const seen = new Set<number>();
+  if (params.withoutPlayerIds) {
+    for (const id of params.withoutPlayerIds) {
+      if (Number.isFinite(id) && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  if (params.withoutPlayerId && !seen.has(params.withoutPlayerId)) {
+    seen.add(params.withoutPlayerId);
+    ids.unshift(params.withoutPlayerId);
+  }
+  if (ids.length > 0) {
+    sp.set("without_player_id", String(ids[0]));
+    for (const id of ids) {
+      sp.append("without_player_ids", String(id));
+    }
   }
   return requestJson<PlayerChartResponse>(`/api/v1/props/player-chart?${sp.toString()}`, {
     signal,

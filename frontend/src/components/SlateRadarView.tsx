@@ -20,6 +20,7 @@ import type {
   TeamItem,
 } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
+import type { OpenPlayerCardRequest } from "@/components/PlayerCardModal";
 import { cn, formatSigned } from "@/lib/utils";
 
 interface SlateRadarViewProps {
@@ -32,6 +33,7 @@ interface SlateRadarViewProps {
   lockedPickIds: string[];
   onDateChange: (isoDate: string) => void;
   onToggleLockPick: (pickId: string) => void;
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
   onOpenPropsForGame: (gameId: string) => void;
   onOpenSgpForGame: (gameId: string, label: string) => void;
   onOpenGameDetail: (game: SlateGameItem) => void;
@@ -77,6 +79,7 @@ export function SlateRadarView({
   lockedPickIds,
   onDateChange,
   onToggleLockPick,
+  onOpenPlayer,
   onOpenPropsForGame,
   onOpenSgpForGame,
   onOpenGameDetail,
@@ -464,14 +467,25 @@ export function SlateRadarView({
                                   key={pick.id}
                                   className="flex items-center justify-between gap-2 px-3 py-2.5"
                                 >
-                                  <div className="flex items-center gap-2.5 min-w-0">
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onOpenPlayer?.({
+                                        playerId: pick.player_id,
+                                        playerName: pick.player_name,
+                                        preferredStat: pick.stat,
+                                        preferredPickId: pick.id,
+                                      })
+                                    }
+                                    className="flex flex-1 items-center gap-2.5 min-w-0 text-left group cursor-pointer"
+                                  >
                                     <PlayerAvatar
                                       playerId={pick.player_id}
                                       name={pick.player_name}
                                       size="sm"
                                     />
                                     <div className="min-w-0">
-                                      <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                                      <div className="truncate text-xs font-semibold text-[var(--text-primary)] group-hover:text-amber-500 transition-colors">
                                         {pick.player_name}
                                       </div>
                                       <div className="num mt-0.5 flex items-center gap-1.5 text-[11px]">
@@ -491,7 +505,7 @@ export function SlateRadarView({
                                         </span>
                                       </div>
                                     </div>
-                                  </div>
+                                  </button>
 
                                   <div className="flex items-center gap-2 shrink-0">
                                     <div className="num text-right">

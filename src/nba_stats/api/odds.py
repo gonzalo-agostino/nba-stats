@@ -2599,6 +2599,28 @@ class OddsService:
         }
         return round(mapping.get(stat, 0.0), 1)
 
+    @staticmethod
+    def _normalize_without_player_ids(
+        without_player_id: int | None = None,
+        without_player_ids: list[int] | None = None,
+        exclude_player_id: int | None = None,
+    ) -> list[int]:
+        """Deduplicate and preserve order of excluded player IDs."""
+        out: list[int] = []
+        seen: set[int] = set()
+        raw: list[int] = []
+        if without_player_id is not None:
+            raw.append(int(without_player_id))
+        if without_player_ids:
+            raw.extend(int(pid) for pid in without_player_ids)
+        for pid in raw:
+            if exclude_player_id is not None and pid == int(exclude_player_id):
+                continue
+            if pid not in seen:
+                seen.add(pid)
+                out.append(pid)
+        return out
+
     def _build_chart_from_rows(
         self,
         player_id: int,
@@ -2607,7 +2629,14 @@ class OddsService:
         line: float,
         side: str = "OVER",
         without_player_id: int | None = None,
+        without_player_ids: list[int] | None = None,
     ) -> dict[str, Any]:
+        normalized_without_ids = self._normalize_without_player_ids(
+            without_player_id=without_player_id,
+            without_player_ids=without_player_ids,
+            exclude_player_id=player_id,
+        )
+        primary_without_id = normalized_without_ids[0] if normalized_without_ids else None
         side_upper = side.upper()
         line_f = float(line)
         games: list[dict[str, Any]] = []
@@ -2673,7 +2702,8 @@ class OddsService:
             "stat": stat,
             "line": line_f,
             "side": side_upper,
-            "without_player_id": without_player_id,
+            "without_player_id": primary_without_id,
+            "without_player_ids": normalized_without_ids,
             "l5": _hr(games[:5]),
             "l10": _hr(games[:10]),
             "l15": _hr(games[:15]),
@@ -2749,47 +2779,89 @@ class OddsService:
         without_player_id: int | None = None,
         limit: int = 20,
         *,
+        without_player_ids: list[int] | None = None,
         boundary: HistoryBoundary | None = None,
     ) -> dict[str, Any]:
         """Return recent game logs and exact Hit Rates for a player/stat/line with optional WOWY filter."""
+        excluded_ids = self._normalize_without_player_ids(
+            without_player_id=without_player_id,
+            without_player_ids=without_player_ids,
+            exclude_player_id=player_id,
+        )
         with warehouse_history(
             self._connect_rw, boundary, hide_positions=False, tables=("player_game_logs",),
         ) as con:
-            if without_player_id is not None:
-                # Live charts preserve the legacy filter. A historical replay requires a
-                # recorded zero for the teammate on the same team.
-                rows = con.execute(
-                    """
-                    WITH other_games AS (
-                        SELECT DISTINCT game_id, team_id
-                        FROM player_game_logs
-                        WHERE player_id = ? AND CASE WHEN ? THEN min = 0 ELSE min > 0 END
-                    )
-                    SELECT
-                        l.game_id,
-                        CAST(l.game_date AS VARCHAR),
-                        COALESCE(opp.abbreviation, 'OPP'),
-                        COALESCE(l.is_home, false),
-                        l.wl,
-                        COALESCE(l.min, 0.0),
-                        COALESCE(l.pts, 0.0),
-                        COALESCE(l.reb, 0.0),
-                        COALESCE(l.ast, 0.0),
-                        COALESCE(l.stl, 0.0),
-                        COALESCE(l.blk, 0.0),
-                        COALESCE(l.tov, 0.0),
-                        COALESCE(l.fg3m, 0.0)
-                    FROM player_game_logs l
-                    LEFT JOIN teams opp ON l.opp_team_id = opp.team_id
-                    LEFT JOIN other_games po ON l.game_id = po.game_id AND (NOT ? OR l.team_id = po.team_id)
-                    WHERE l.player_id = ?
-                      AND COALESCE(l.min, 0) > 0
-                      AND (po.game_id IS NOT NULL) = ?
-                    ORDER BY l.game_date DESC, l.game_id DESC
-                    LIMIT ?
-                    """,
-                    [without_player_id, boundary is not None, boundary is not None, player_id, boundary is not None, limit],
-                ).fetchall()
+            if excluded_ids:
+                placeholders = ", ".join(["?"] * len(excluded_ids))
+                if boundary is not None:
+                    # Historical replay requires recorded zero minutes for ALL excluded teammates on the same team.
+                    rows = con.execute(
+                        f"""
+                        WITH other_games AS (
+                            SELECT game_id, team_id
+                            FROM player_game_logs
+                            WHERE player_id IN ({placeholders}) AND min = 0
+                            GROUP BY game_id, team_id
+                            HAVING COUNT(DISTINCT player_id) = ?
+                        )
+                        SELECT
+                            l.game_id,
+                            CAST(l.game_date AS VARCHAR),
+                            COALESCE(opp.abbreviation, 'OPP'),
+                            COALESCE(l.is_home, false),
+                            l.wl,
+                            COALESCE(l.min, 0.0),
+                            COALESCE(l.pts, 0.0),
+                            COALESCE(l.reb, 0.0),
+                            COALESCE(l.ast, 0.0),
+                            COALESCE(l.stl, 0.0),
+                            COALESCE(l.blk, 0.0),
+                            COALESCE(l.tov, 0.0),
+                            COALESCE(l.fg3m, 0.0)
+                        FROM player_game_logs l
+                        LEFT JOIN teams opp ON l.opp_team_id = opp.team_id
+                        INNER JOIN other_games po ON l.game_id = po.game_id AND l.team_id = po.team_id
+                        WHERE l.player_id = ?
+                          AND COALESCE(l.min, 0) > 0
+                        ORDER BY l.game_date DESC, l.game_id DESC
+                        LIMIT ?
+                        """,
+                        [*excluded_ids, len(excluded_ids), player_id, limit],
+                    ).fetchall()
+                else:
+                    # Live charts exclude every game in which ANY selected teammate played.
+                    rows = con.execute(
+                        f"""
+                        WITH other_games AS (
+                            SELECT DISTINCT game_id
+                            FROM player_game_logs
+                            WHERE player_id IN ({placeholders}) AND COALESCE(min, 0) > 0
+                        )
+                        SELECT
+                            l.game_id,
+                            CAST(l.game_date AS VARCHAR),
+                            COALESCE(opp.abbreviation, 'OPP'),
+                            COALESCE(l.is_home, false),
+                            l.wl,
+                            COALESCE(l.min, 0.0),
+                            COALESCE(l.pts, 0.0),
+                            COALESCE(l.reb, 0.0),
+                            COALESCE(l.ast, 0.0),
+                            COALESCE(l.stl, 0.0),
+                            COALESCE(l.blk, 0.0),
+                            COALESCE(l.tov, 0.0),
+                            COALESCE(l.fg3m, 0.0)
+                        FROM player_game_logs l
+                        LEFT JOIN teams opp ON l.opp_team_id = opp.team_id
+                        LEFT JOIN other_games po ON l.game_id = po.game_id
+                        WHERE l.player_id = ?
+                          AND COALESCE(l.min, 0) > 0
+                          AND po.game_id IS NULL
+                        ORDER BY l.game_date DESC, l.game_id DESC
+                        LIMIT ?
+                        """,
+                        [*excluded_ids, player_id, limit],
+                    ).fetchall()
             else:
                 rows = con.execute(
                     """
@@ -2823,7 +2895,8 @@ class OddsService:
             stat=stat,
             line=line,
             side=side,
-            without_player_id=without_player_id,
+            without_player_id=excluded_ids[0] if excluded_ids else None,
+            without_player_ids=excluded_ids,
         )
         if boundary is not None:
             result["history_basis"] = "nba_date_approximation"
@@ -3146,13 +3219,29 @@ class OddsService:
                     )
                     pred_ids_map = (run_meta or {}).get("prediction_ids") or {}
                     run_id_for_payload = (run_meta or {}).get("run_id")
+                    team_id_val = payload.get("team_id") or (
+                        g["home_team_id"] if is_home_side else g["away_team_id"]
+                    )
+                    opp_team_id_val = (
+                        opp_payload.get("team_id")
+                        or payload.get("opponent_team_id")
+                        or (g["away_team_id"] if is_home_side else g["home_team_id"])
+                    )
                     teammates = [
                         {
                             "player_id": int(r["player_id"]),
                             "player_name": str(r["player_name"]),
                             "is_out": bool(r["is_out"]),
                         }
-                        for r in payload["rows"][:7]
+                        for r in payload["rows"][:10]
+                    ]
+                    opponent_players = [
+                        {
+                            "player_id": int(r["player_id"]),
+                            "player_name": str(r["player_name"]),
+                            "is_out": bool(r["is_out"]),
+                        }
+                        for r in opp_payload["rows"][:8]
                     ]
                     out_names = [str(r["player_name"]) for r in payload["rows"] if r.get("is_out")]
                     opp_out_names = [
@@ -3282,6 +3371,8 @@ class OddsService:
                                     "player_id": pid,
                                     "player_name": p_name,
                                     "pos_group": str(row["pos_group"]),
+                                    "team_id": int(team_id_val),
+                                    "opponent_team_id": int(opp_team_id_val),
                                     "team_abbreviation": team_abbr,
                                     "opponent_abbreviation": opp_abbr,
                                     "is_home": is_home_side,
@@ -3315,6 +3406,7 @@ class OddsService:
                                     "away_split": chart["away"],
                                     "games": chart["games"],
                                     "teammates": [t for t in teammates if t["player_id"] != pid],
+                                    "opponent_players": opponent_players,
                                 }
                             )
 

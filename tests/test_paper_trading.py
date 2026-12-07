@@ -1502,3 +1502,62 @@ def test_snapshot_rechecks_tipoff_at_effective_insert_time(
     assert res["skipped_games_reasons"]["0022600250"] == "started_during_snapshot"
     with duckdb.connect(str(db_path)) as con:
         assert con.execute("SELECT COUNT(*) FROM tracked_picks").fetchone()[0] == 0
+
+
+def test_player_chart_multi_without_player_ids_live_and_replay(tmp_path: Path) -> None:
+    """Multi-teammate WOWY filter excludes games where ANY teammate played (live) or requires ALL min=0 (replay)."""
+    from nba_stats.data.historical_context import HistoryBoundary
+
+    db_path = tmp_path / "multi_wowy_chart.duckdb"
+    with duckdb.connect(str(db_path)) as con:
+        init_schema(con)
+        # G1: 102 played, 101 played, 103 absent (min=0)
+        _insert_boxscore(con, game_id="G001", game_date=date(2026, 11, 1), player_id=102, player_name="Jamal Murray", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=34.0, pts=21.0)
+        _insert_boxscore(con, game_id="G001", game_date=date(2026, 11, 1), player_id=101, player_name="Nikola Jokic", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=36.0, pts=28.0)
+        _insert_boxscore(con, game_id="G001", game_date=date(2026, 11, 1), player_id=103, player_name="Aaron Gordon", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=0.0, pts=0.0)
+        # G2: 102 played, 101 min=0, 103 played
+        _insert_boxscore(con, game_id="G002", game_date=date(2026, 11, 3), player_id=102, player_name="Jamal Murray", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=36.0, pts=26.0)
+        _insert_boxscore(con, game_id="G002", game_date=date(2026, 11, 3), player_id=101, player_name="Nikola Jokic", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=0.0, pts=0.0)
+        _insert_boxscore(con, game_id="G002", game_date=date(2026, 11, 3), player_id=103, player_name="Aaron Gordon", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=31.0, pts=14.0)
+        # G3: 102 played, BOTH 101 and 103 recorded min=0 on team 1
+        _insert_boxscore(con, game_id="G003", game_date=date(2026, 11, 5), player_id=102, player_name="Jamal Murray", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=39.0, pts=33.0)
+        _insert_boxscore(con, game_id="G003", game_date=date(2026, 11, 5), player_id=101, player_name="Nikola Jokic", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=0.0, pts=0.0)
+        _insert_boxscore(con, game_id="G003", game_date=date(2026, 11, 5), player_id=103, player_name="Aaron Gordon", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=0.0, pts=0.0)
+        # G4: 102 played, 101 min=0, 103 has no log row at all (live excludes; replay requires recorded 0)
+        _insert_boxscore(con, game_id="G004", game_date=date(2026, 11, 7), player_id=102, player_name="Jamal Murray", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=35.0, pts=29.0)
+        _insert_boxscore(con, game_id="G004", game_date=date(2026, 11, 7), player_id=101, player_name="Nikola Jokic", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=0.0, pts=0.0)
+        # G5 (future after boundary): 102 played, both min=0
+        _insert_boxscore(con, game_id="G005", game_date=date(2026, 11, 12), player_id=102, player_name="Jamal Murray", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=37.0, pts=31.0)
+        _insert_boxscore(con, game_id="G005", game_date=date(2026, 11, 12), player_id=101, player_name="Nikola Jokic", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=0.0, pts=0.0)
+        _insert_boxscore(con, game_id="G005", game_date=date(2026, 11, 12), player_id=103, player_name="Aaron Gordon", team_id=1, team_abbr="DEN", opp_team_id=2, minutes=0.0, pts=0.0)
+
+    svc = OddsService(duckdb_path=db_path)
+
+    # Live mode: G1 (101 played) and G2 (103 played) are excluded; G3, G4, G5 remain
+    live_both = svc.get_player_chart_data(
+        player_id=102,
+        stat="pts",
+        line=25.5,
+        side="OVER",
+        without_player_ids=[101, 103],
+    )
+    assert live_both["without_player_id"] == 101
+    assert live_both["without_player_ids"] == [101, 103]
+    assert [g["game_id"] for g in live_both["games"]] == ["G003", "G004", "G005"]
+    assert live_both["l10"]["total"] == 3
+    assert live_both["l10"]["hits"] == 3
+
+    # Replay mode before 2026-11-10: excludes G5 (future) and G4 (103 lacked recorded min=0) -> only G3
+    cutoff = datetime(2026, 11, 10, 12, 0, tzinfo=UTC)
+    replay_both = svc.get_player_chart_data(
+        player_id=102,
+        stat="pts",
+        line=25.5,
+        side="OVER",
+        without_player_ids=[101, 103],
+        boundary=HistoryBoundary.build("2026-11-10", cutoff),
+    )
+    assert replay_both["without_player_ids"] == [101, 103]
+    assert [g["game_id"] for g in replay_both["games"]] == ["G003"]
+    assert replay_both["l10"]["total"] == 1
+    assert replay_both["history_basis"] == "nba_date_approximation"

@@ -16,10 +16,12 @@ import {
 import { sendChatMessages, type ChatCard, type ChatMessage } from "@/lib/api";
 import { subscribeAuthChange } from "@/lib/auth";
 import { AiAnalysisBlock } from "@/components/AiAnalysisBlock";
+import type { OpenPlayerCardRequest } from "@/components/PlayerCardModal";
 import { cn, formatParlayLegOddsSource, formatParlayOddsSource, formatSigned } from "@/lib/utils";
 
 interface ChatCopilotProps {
   activeDate?: string;
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
 }
 
 interface SavedChatSession {
@@ -113,7 +115,13 @@ function chatMessageContent(message: ChatMessage): string {
   return message.content;
 }
 
-function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
+function ChatCardsBlock({
+  cards,
+  onOpenPlayer,
+}: {
+  cards: ChatCard[];
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
+}) {
   if (!cards || cards.length === 0) return null;
 
   return (
@@ -128,13 +136,20 @@ function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
               </div>
               <div className="grid grid-cols-1 gap-1.5 sm:grid-cols-2">
                 {card.items.map((it, i) => (
-                  <div
+                  <button
                     key={i}
-                    className="rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-2.5 space-y-1"
+                    type="button"
+                    onClick={() =>
+                      onOpenPlayer?.({
+                        playerName: it.player,
+                        preferredStat: it.stat,
+                      })
+                    }
+                    className="w-full text-left rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-2.5 space-y-1 hover:border-amber-500/60 transition-colors group cursor-pointer"
                   >
                     <div className="flex items-center justify-between gap-2">
                       <div className="min-w-0">
-                        <div className="truncate text-xs font-bold text-[var(--text-primary)]">
+                        <div className="truncate text-xs font-bold text-[var(--text-primary)] group-hover:text-amber-500 transition-colors">
                           {it.player}
                         </div>
                         <div className="num text-[10px] text-[var(--text-muted)]">
@@ -169,7 +184,7 @@ function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
                         </span>
                       ) : null}
                     </div>
-                  </div>
+                  </button>
                 ))}
               </div>
             </div>
@@ -207,9 +222,20 @@ function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
                         className="flex items-center justify-between gap-2 py-1 text-[11px]"
                       >
                         <div className="min-w-0">
-                          <span className="font-semibold text-[var(--text-primary)]">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenPlayer?.({
+                                playerId: lg.player_id,
+                                playerName: lg.player_name,
+                                preferredStat: lg.stat,
+                                preferredPickId: lg.pick_id,
+                              })
+                            }
+                            className="font-semibold text-[var(--text-primary)] hover:text-amber-500 transition-colors cursor-pointer"
+                          >
                             {lg.player_name}
-                          </span>{" "}
+                          </button>{" "}
                           <span className="num text-[10px] text-[var(--text-muted)]">
                             ({lg.team_abbreviation} vs {lg.opponent_abbreviation})
                           </span>
@@ -246,9 +272,13 @@ function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
               <div className="flex flex-wrap items-center justify-between gap-1.5">
                 <div className="flex items-center gap-1.5">
                   <Sparkles className="h-3.5 w-3.5 text-amber-500" />
-                  <span className="text-xs font-bold text-[var(--text-primary)]">
+                  <button
+                    type="button"
+                    onClick={() => onOpenPlayer?.({ playerName: d.player_name })}
+                    className="text-xs font-bold text-[var(--text-primary)] hover:text-amber-500 transition-colors cursor-pointer"
+                  >
                     {d.player_name}
-                  </span>
+                  </button>
                   <span className="num text-[10px] text-[var(--text-muted)]">
                     {d.team} {d.is_home ? "vs" : "@"} {d.opponent}
                   </span>
@@ -352,7 +382,7 @@ function ChatCardsBlock({ cards }: { cards: ChatCard[] }) {
   );
 }
 
-export function ChatCopilot({ activeDate }: ChatCopilotProps) {
+export function ChatCopilot({ activeDate, onOpenPlayer }: ChatCopilotProps) {
   const [sessions, setSessions] = useState<SavedChatSession[]>(() => loadSessions());
   const [activeId, setActiveId] = useState<string | null>(() =>
     loadActiveSessionId(loadSessions())
@@ -658,7 +688,7 @@ export function ChatCopilot({ activeDate }: ChatCopilotProps) {
                   <div className="space-y-2.5">
                     <AiAnalysisBlock text={chatMessageContent(msg)} compact />
                     {msg.cards && msg.cards.length > 0 ? (
-                      <ChatCardsBlock cards={msg.cards} />
+                      <ChatCardsBlock cards={msg.cards} onOpenPlayer={onOpenPlayer} />
                     ) : null}
                     {msg.tools_used && msg.tools_used.length > 0 ? (
                       <div className="flex flex-wrap items-center gap-1 border-t border-[var(--border-hairline)] pt-1.5 text-[10px] text-[var(--text-muted)]">

@@ -17,6 +17,7 @@ import {
   type UsageStatusResponse,
 } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
+import type { OpenPlayerCardRequest } from "@/components/PlayerCardModal";
 import { cn, formatParlayLegOddsSource, formatSigned } from "@/lib/utils";
 
 const PERF_CACHE_KEY = "nba_perf_summary_v1";
@@ -49,6 +50,7 @@ interface PerformanceViewProps {
   canAccessPrivate: boolean;
   onRequestLogin: () => void;
   onLatestGameDateChange?: (latestGameDate: string | null) => void;
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
 }
 
 export function PerformanceView({
@@ -56,6 +58,7 @@ export function PerformanceView({
   canAccessPrivate,
   onRequestLogin,
   onLatestGameDateChange,
+  onOpenPlayer,
 }: PerformanceViewProps) {
   const initialCached = canAccessPrivate ? readCachedPerf() : null;
   const [subTab, setSubTab] = useState<"singles" | "parlays">("singles");
@@ -790,11 +793,35 @@ export function PerformanceView({
                       <div key={lg.pick_id} className="py-1.5 text-xs">
                         <div className="flex items-center justify-between gap-2">
                           <div className="flex items-center gap-2 min-w-0">
-                            <PlayerAvatar playerId={lg.player_id} name={lg.player_name} size="sm" />
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onOpenPlayer?.({
+                                  playerId: lg.player_id,
+                                  playerName: lg.player_name,
+                                  preferredStat: lg.stat,
+                                  preferredPickId: lg.pick_id,
+                                })
+                              }
+                              className="shrink-0 rounded-full hover:scale-105 transition-transform cursor-pointer"
+                            >
+                              <PlayerAvatar playerId={lg.player_id} name={lg.player_name} size="sm" />
+                            </button>
                             <div className="min-w-0">
-                              <span className="font-medium text-[var(--text-primary)]">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onOpenPlayer?.({
+                                    playerId: lg.player_id,
+                                    playerName: lg.player_name,
+                                    preferredStat: lg.stat,
+                                    preferredPickId: lg.pick_id,
+                                  })
+                                }
+                                className="font-medium text-[var(--text-primary)] hover:text-amber-500 transition-colors cursor-pointer"
+                              >
                                 {lg.player_name}
-                              </span>{" "}
+                              </button>{" "}
                               <span className="num text-[10px] text-[var(--text-muted)]">
                                 ({lg.team_abbreviation} vs {lg.opponent_abbreviation})
                               </span>
@@ -1325,17 +1352,28 @@ export function PerformanceView({
                 return (
                 <div key={p.pick_id} className="space-y-2 px-3.5 py-3">
                   <div className="flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenPlayer?.({
+                          playerId: p.player_id,
+                          playerName: p.player_name,
+                          preferredStat: p.stat,
+                          preferredPickId: p.pick_id,
+                        })
+                      }
+                      className="flex flex-1 items-center gap-2 min-w-0 text-left group cursor-pointer"
+                    >
                       <PlayerAvatar playerId={p.player_id} name={p.player_name} size="sm" />
                       <div className="min-w-0">
-                        <div className="truncate text-xs font-semibold text-[var(--text-primary)]">
+                        <div className="truncate text-xs font-semibold text-[var(--text-primary)] group-hover:text-amber-500 transition-colors">
                           {p.player_name}
                         </div>
                         <div className="num text-[10px] text-[var(--text-muted)]">
                           {p.game_date} · {p.team_abbreviation} vs {p.opponent_abbreviation}
                         </div>
                       </div>
-                    </div>
+                    </button>
                     <button
                       type="button"
                       onClick={() => openPickEditor(p.pick_id, p.actual_value)}
@@ -1504,10 +1542,23 @@ export function PerformanceView({
                   <tr key={p.pick_id} className="hover:bg-[var(--bg-subtle)]">
                     <td className="px-3 py-2 text-[var(--text-muted)]">{p.game_date}</td>
                     <td className="px-2 py-2 font-sans">
-                      <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenPlayer?.({
+                            playerId: p.player_id,
+                            playerName: p.player_name,
+                            preferredStat: p.stat,
+                            preferredPickId: p.pick_id,
+                          })
+                        }
+                        className="flex items-center gap-1.5 text-left group cursor-pointer"
+                      >
                         <PlayerAvatar playerId={p.player_id} name={p.player_name} size="sm" />
-                        <span className="font-medium text-[var(--text-primary)]">{p.player_name}</span>
-                      </div>
+                        <span className="font-medium text-[var(--text-primary)] group-hover:text-amber-500 transition-colors">
+                          {p.player_name}
+                        </span>
+                      </button>
                     </td>
                     <td className="px-2 py-2 text-[var(--text-secondary)]">
                       {p.team_abbreviation} vs {p.opponent_abbreviation}

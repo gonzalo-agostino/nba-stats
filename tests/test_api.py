@@ -187,6 +187,24 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     assert by_id[102]["scenario"]["pra"] > 0
     assert len(by_id[102]["top_drivers"]) == 3
 
+    # Simulate Team Boxscore with opponent OUT + include_shap=False
+    team_sim_opp = client.post(
+        "/api/v1/simulate-team",
+        json={
+            "team_id": 1,
+            "opponent_team_id": 2,
+            "out_player_ids": [101],
+            "opponent_out_player_ids": [201],
+            "is_back_to_back": False,
+            "is_home": True,
+            "include_shap": False,
+        },
+    )
+    assert team_sim_opp.status_code == 200
+    tso_by_id = {r["player_id"]: r for r in team_sim_opp.json()["rows"]}
+    assert tso_by_id[102]["scenario"]["pts"] > 0
+    assert tso_by_id[102]["top_drivers"] == []
+
     # Full Game Simulation with automatic injury pre-loading + cached market lines & Vegas game odds
     from datetime import UTC, date as _date, datetime as _dt
     import duckdb as _duckdb
@@ -336,7 +354,11 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     # Visual Prop Board & Player Chart (with WOWY teammate filter)
     board_resp = client.get("/api/v1/props/board")
     assert board_resp.status_code == 200
-    assert "items" in board_resp.json()
+    board_items = board_resp.json()["items"]
+    assert len(board_items) >= 1
+    assert board_items[0]["team_id"] == 1
+    assert board_items[0]["opponent_team_id"] == 2
+    assert any(op["player_id"] == 201 for op in board_items[0]["opponent_players"])
 
     chart_resp = client.get(
         "/api/v1/props/player-chart",
@@ -346,6 +368,7 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     chart_data = chart_resp.json()
     assert chart_data["l10"]["total"] > 0
     assert len(chart_data["games"]) > 0
+    assert chart_data["without_player_ids"] == []
 
     wowy_chart = client.get(
         "/api/v1/props/player-chart",
@@ -359,6 +382,59 @@ def test_api_endpoints_end_to_end(tmp_path: Path) -> None:
     )
     assert wowy_chart.status_code == 200
     assert wowy_chart.json()["without_player_id"] == 101
+    assert wowy_chart.json()["without_player_ids"] == [101]
+
+    multi_wowy_csv = client.get(
+        "/api/v1/props/player-chart",
+        params={
+            "player_id": 102,
+            "stat": "pts",
+            "line": 15.5,
+            "side": "OVER",
+            "without_player_ids": "101,102,999999",
+        },
+    )
+    assert multi_wowy_csv.status_code == 200
+    assert multi_wowy_csv.json()["without_player_id"] == 101
+    # Self (102) is filtered out automatically
+    assert multi_wowy_csv.json()["without_player_ids"] == [101, 999999]
+    assert len(multi_wowy_csv.json()["games"]) == len(wowy_chart.json()["games"])
+
+    multi_wowy_rep = client.get(
+        "/api/v1/props/player-chart",
+        params=[
+            ("player_id", "102"),
+            ("stat", "pts"),
+            ("line", "15.5"),
+            ("side", "OVER"),
+            ("without_player_ids", "101"),
+            ("without_player_ids", "999999"),
+        ],
+    )
+    assert multi_wowy_rep.status_code == 200
+    assert multi_wowy_rep.json()["without_player_ids"] == [101, 999999]
+
+    bad_wowy = client.get(
+        "/api/v1/props/player-chart",
+        params={
+            "player_id": 102,
+            "stat": "pts",
+            "line": 15.5,
+            "without_player_ids": "101,abc",
+        },
+    )
+    assert bad_wowy.status_code == 422
+
+    too_many_wowy = client.get(
+        "/api/v1/props/player-chart",
+        params={
+            "player_id": 102,
+            "stat": "pts",
+            "line": 15.5,
+            "without_player_ids": ",".join(str(500 + i) for i in range(16)),
+        },
+    )
+    assert too_many_wowy.status_code == 422
 
     # Ask LangGraph agent (requires user auth)
     ask_resp = client.post(

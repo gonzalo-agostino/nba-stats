@@ -68,9 +68,11 @@ class TeamSimulationRequest(BaseModel):
     team_id: int
     opponent_team_id: int | None = None
     out_player_ids: list[int] = Field(default_factory=list)
+    opponent_out_player_ids: list[int] = Field(default_factory=list)
     is_back_to_back: bool = False
     is_home: bool = True
     limit: int = Field(default=10, ge=1, le=15)
+    include_shap: bool = True
 
 
 class PlayerMarketLine(BaseModel):

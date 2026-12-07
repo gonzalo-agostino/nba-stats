@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
   Check,
@@ -7,46 +7,22 @@ import {
   ChevronRight,
   Layers,
   Loader2,
-  Minus,
   Plus,
-  Sparkles,
 } from "lucide-react";
 import {
-  explainScenario,
-  fetchPlayerChart,
   fetchPropBoard,
-  type ExplainResponse,
-  type PlayerChartResponse,
   type PropBoardItem,
   type PropBoardResponse,
 } from "@/lib/api";
-import { AiAnalysisBlock } from "@/components/AiAnalysisBlock";
 import { ParlayBuilderModal } from "@/components/ParlayBuilderModal";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
-import { PropBarChart } from "@/components/PropBarChart";
+import type { OpenPlayerCardRequest } from "@/components/PlayerCardModal";
+import {
+  PropDetailPanel,
+  STAT_DISPLAY_ORDER,
+  statLabel,
+} from "@/components/PropDetailPanel";
 import { cn, formatSigned } from "@/lib/utils";
-
-const STAT_DISPLAY_ORDER = [
-  "pts",
-  "reb",
-  "ast",
-  "ra",
-  "pr",
-  "pa",
-  "pra",
-  "fg3m",
-  "blk",
-  "tov",
-  "stl",
-];
-
-function statLabel(stat: string): string {
-  if (stat === "ra") return "RA";
-  if (stat === "pr") return "PR";
-  if (stat === "pa") return "PA";
-  if (stat === "fg3m") return "3PM";
-  return stat.toUpperCase();
-}
 
 function hitRateColor(pct: number): string {
   if (pct >= 70) return "bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 border-emerald-500/30";
@@ -102,6 +78,7 @@ interface PropsBoardViewProps {
   onToggleLockPick?: (pickId: string) => void;
   onClearLocks?: () => void;
   onBoardLoaded?: (board: PropBoardResponse) => void;
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
 }
 
 export function PropsBoardView({
@@ -115,6 +92,7 @@ export function PropsBoardView({
   onToggleLockPick,
   onClearLocks,
   onBoardLoaded,
+  onOpenPlayer,
 }: PropsBoardViewProps) {
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [localLockedPickIds, setLocalLockedPickIds] = useState<string[]>([]);
@@ -154,24 +132,12 @@ export function PropsBoardView({
   const [onlyMlAgrees, setOnlyMlAgrees] = useState<boolean>(true);
   const [sortBy, setSortBy] = useState<"conviction" | "l10" | "edge">("conviction");
 
-  // Selected Prop & Interactive Evidence State
+  // Selected Prop
   const [selectedId, setSelectedId] = useState<string | null>(initialCached?.items[0]?.id ?? null);
   const itemRefs = useRef<Record<string, HTMLButtonElement | null>>({});
-  const [windowSize, setWindowSize] = useState<5 | 10 | 15 | 20>(10);
-  const [customLine, setCustomLine] = useState<number | null>(null);
-  const [customSide, setCustomSide] = useState<"OVER" | "UNDER" | null>(null);
-  const [withoutPlayerId, setWithoutPlayerId] = useState<number | null>(null);
-  const [customChart, setCustomChart] = useState<PlayerChartResponse | null>(null);
-  const [chartLoading, setChartLoading] = useState(false);
-
-  // AI Explanation
-  const [aiLoading, setAiLoading] = useState(false);
-  const [aiResp, setAiResp] = useState<ExplainResponse | null>(null);
-  const [aiError, setAiError] = useState<string | null>(null);
 
   const boardAbortRef = useRef<AbortController | null>(null);
   const boardSeqRef = useRef(0);
-  const explainSeqRef = useRef(0);
 
   async function loadBoard(targetDate?: string, silent = false) {
     boardAbortRef.current?.abort();
@@ -299,7 +265,22 @@ export function PropsBoardView({
     });
 
   const selected: PropBoardItem | null =
-    filteredItems.find((i) => i.id === selectedId) ?? filteredItems[0] ?? null;
+    allItems.find((i) => i.id === selectedId) ?? filteredItems[0] ?? null;
+
+  const selectedPlayerProps = useMemo(
+    () => (selected ? allItems.filter((i) => i.player_id === selected.player_id) : []),
+    [allItems, selected]
+  );
+
+  // When the user changes left-list filters/date and the active item is not in filteredItems, snap to first filtered item.
+  // (Allows picking any of the same player's other props from PropDetailPanel chips without snapping back.)
+  useEffect(() => {
+    if (filteredItems.length === 0) return;
+    if (!selectedId || !filteredItems.some((i) => i.id === selectedId)) {
+      setSelectedId(filteredItems[0].id);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [statFilter, sideFilter, gameFilter, teamFilter, onlyMlAgrees, activeDate]);
 
   // Keyboard navigation (ArrowUp / ArrowDown) through the filtered props list
   useEffect(() => {
@@ -313,7 +294,9 @@ export function PropsBoardView({
       e.preventDefault();
       const currIdx = selected ? filteredItems.findIndex((i) => i.id === selected.id) : -1;
       const nextIdx =
-        e.key === "ArrowDown"
+        currIdx === -1
+          ? 0
+          : e.key === "ArrowDown"
           ? Math.min(filteredItems.length - 1, currIdx + 1)
           : Math.max(0, currIdx - 1);
       const nextItem = filteredItems[nextIdx];
@@ -325,101 +308,6 @@ export function PropsBoardView({
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [filteredItems, selected, isActive]);
-
-  // Reset interactive overrides when selecting a different prop
-  useEffect(() => {
-    explainSeqRef.current += 1;
-    setCustomLine(null);
-    setCustomSide(null);
-    setWithoutPlayerId(null);
-    setCustomChart(null);
-    setAiResp(null);
-    setAiError(null);
-    setAiLoading(false);
-  }, [selected?.id]);
-
-  // Recalculate chart from backend whenever customLine, customSide, or withoutPlayerId changes
-  useEffect(() => {
-    if (!selected) return;
-    const isModified =
-      customLine !== null || customSide !== null || withoutPlayerId !== null;
-    if (!isModified) {
-      setCustomChart(null);
-      return;
-    }
-    const controller = new AbortController();
-    let cancelled = false;
-    setChartLoading(true);
-    void fetchPlayerChart(
-      {
-        playerId: selected.player_id,
-        stat: selected.stat,
-        line: customLine ?? selected.line,
-        side: customSide ?? selected.recommended_side,
-        withoutPlayerId,
-        limit: 20,
-      },
-      controller.signal
-    )
-      .then((res) => {
-        if (!cancelled) setCustomChart(res);
-      })
-      .catch(() => {
-        if (!cancelled) setCustomChart(null);
-      })
-      .finally(() => {
-        if (!cancelled) setChartLoading(false);
-      });
-    return () => {
-      cancelled = true;
-      controller.abort();
-    };
-  }, [selected?.id, customLine, customSide, withoutPlayerId]);
-
-  async function handleExplain(item: PropBoardItem) {
-    if (aiLoading) return;
-    const seq = ++explainSeqRef.current;
-    setAiLoading(true);
-    setAiError(null);
-    try {
-      const resp = await explainScenario({
-        player_name: item.player_name,
-        opponent_team: item.opponent_abbreviation,
-        out_players: item.team_outs,
-        opponent_out_players: item.opponent_outs ?? [],
-        is_back_to_back: item.is_back_to_back,
-        rest_days: item.is_back_to_back ? 0 : null,
-        is_home: item.is_home,
-        game_date: item.game_date,
-        use_team_context: true,
-        selected_stat: item.stat,
-        selected_line: effectiveLine,
-        selected_side: effectiveSide,
-      });
-      if (seq !== explainSeqRef.current) return;
-      setAiResp(resp);
-    } catch (err) {
-      if (seq !== explainSeqRef.current) return;
-      setAiError(err instanceof Error ? err.message : "Error explicando con IA.");
-    } finally {
-      if (seq === explainSeqRef.current) {
-        setAiLoading(false);
-      }
-    }
-  }
-
-  const effectiveLine = selected ? customLine ?? selected.line : 0;
-  const effectiveSide = selected ? customSide ?? selected.recommended_side : "OVER";
-  const effectiveL5 = customChart?.l5 ?? selected?.l5;
-  const effectiveL10 = customChart?.l10 ?? selected?.l10;
-  const effectiveL20 = customChart?.l20 ?? selected?.l20;
-  const effectiveLocSplit = selected
-    ? selected.is_home
-      ? customChart?.home ?? selected.home_split
-      : customChart?.away ?? selected.away_split
-    : null;
-  const effectiveGames = customChart?.games ?? selected?.games ?? [];
-  const effectiveEdge = selected ? round1(selected.ml_projection - effectiveLine) : 0;
 
   const displayDate = activeDate || board?.game_date || "";
   const visibleItems = filteredItems.slice(0, visiblePropsCount);
@@ -788,362 +676,32 @@ export function PropsBoardView({
 
           {/* RIGHT: Visual Evidence Panel */}
           {selected ? (
-            <div
-              className={cn(
-                "space-y-3.5 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] p-3.5 sm:p-4",
-                mobileDetailOpen ? "block" : "hidden lg:block"
-              )}
-            >
-              {/* Mobile back to list bar */}
-              <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] pb-2.5 lg:hidden">
-                <button
-                  type="button"
-                  onClick={() => setMobileDetailOpen(false)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 py-1.5 text-xs font-semibold text-[var(--text-primary)] cursor-pointer"
-                >
-                  <ChevronLeft className="h-4 w-4" />
-                  Volver ({filteredItems.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => toggleLockPick(selected.id)}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-semibold cursor-pointer",
-                    lockedPickIds.includes(selected.id)
-                      ? "bg-amber-500 text-slate-950"
-                      : "border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-primary)]"
-                  )}
-                >
-                  {lockedPickIds.includes(selected.id) ? (
-                    <>
-                      <Check className="h-3.5 w-3.5" /> En boleto
-                    </>
-                  ) : (
-                    <>
-                      <Plus className="h-3.5 w-3.5" /> Sumar a combinada
-                    </>
-                  )}
-                </button>
-              </div>
-
-              {/* Header: Avatar + Matchup + Vegas Spread/Total + Defense */}
-              <div className="flex flex-wrap items-start justify-between gap-3 border-b border-[var(--border-hairline)] pb-3">
-                <div className="flex items-center gap-3">
-                  <PlayerAvatar playerId={selected.player_id} name={selected.player_name} size="lg" />
-                  <div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <h2 className="text-lg font-bold text-[var(--text-primary)]">
-                        {selected.player_name}
-                      </h2>
-                      <span className="num rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-semibold text-[var(--text-secondary)]">
-                        {selected.team_abbreviation} · {selected.pos_group}
-                      </span>
-                      {selected.is_back_to_back ? (
-                        <span className="rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] font-semibold text-amber-500">
-                          B2B
-                        </span>
-                      ) : null}
-                    </div>
-                    <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-[var(--text-secondary)]">
-                      <span>
-                        {selected.is_home ? "Local vs" : "Visitante @"}{" "}
-                        <strong className="text-[var(--text-primary)]">
-                          {selected.opponent_abbreviation}
-                        </strong>
-                      </span>
-                      {selected.opp_def_rank ? (
-                        <span className="num text-[11px] text-[var(--text-muted)]">
-                          · Defensa rival #{selected.opp_def_rank} (DefRtg{" "}
-                          {selected.opp_def_rating_10?.toFixed(1)})
-                        </span>
-                      ) : null}
-                      {selected.opp_pace_rank ? (
-                        <span className="num text-[11px] text-[var(--text-muted)]">
-                          · Ritmo #{selected.opp_pace_rank}
-                        </span>
-                      ) : null}
-                    </div>
-
-                    {/* Vegas Spread / Total + Blowout warning */}
-                    {selected.team_spread !== null || selected.game_total !== null ? (
-                      <div className="mt-1.5 flex flex-wrap items-center gap-2 text-[11px]">
-                        <span className="num rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[var(--text-secondary)]">
-                          Vegas:{" "}
-                          {selected.team_spread !== null
-                            ? `Spread ${formatSigned(selected.team_spread, 1)}`
-                            : ""}
-                          {selected.team_spread !== null && selected.game_total !== null ? " · " : ""}
-                          {selected.game_total !== null ? `Total ${selected.game_total.toFixed(1)}` : ""}
-                        </span>
-                        {selected.blowout_risk ? (
-                          <span className="inline-flex items-center gap-1 rounded bg-rose-500/15 px-2 py-0.5 font-semibold text-rose-500">
-                            <AlertTriangle className="h-3 w-3" />
-                            Riesgo de paliza (titulares pueden descansar 4Q)
-                          </span>
-                        ) : null}
-                      </div>
-                    ) : null}
-                  </div>
-                </div>
-
-                {/* Interactive Line Adjuster (Match Betano exact line!) */}
-                <div className="flex flex-col items-end gap-1.5">
-                  <div className="flex items-center gap-1.5">
-                    <div className="inline-flex h-7 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[11px]">
-                      {(["OVER", "UNDER"] as const).map((s) => (
-                        <button
-                          key={s}
-                          type="button"
-                          onClick={() => setCustomSide(s)}
-                          className={cn(
-                            "rounded px-2 font-semibold cursor-pointer",
-                            effectiveSide === s
-                              ? s === "OVER"
-                                ? "bg-emerald-600 text-white"
-                                : "bg-sky-600 text-white"
-                              : "text-[var(--text-secondary)]"
-                          )}
-                        >
-                          {s}
-                        </button>
-                      ))}
-                    </div>
-
-                    <div className="inline-flex h-7 items-center rounded border border-amber-500/50 bg-[var(--bg-subtle)]">
-                      <button
-                        type="button"
-                        aria-label="Bajar línea 0.5"
-                        onClick={() => setCustomLine(Math.max(0.5, effectiveLine - 0.5))}
-                        className="flex h-full w-6 items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                      >
-                        <Minus className="h-3 w-3" />
-                      </button>
-                      <span className="num px-2 text-xs font-bold text-amber-500">
-                        {effectiveLine.toFixed(1)} {statLabel(selected.stat)}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label="Subir línea 0.5"
-                        onClick={() => setCustomLine(effectiveLine + 0.5)}
-                        className="flex h-full w-6 items-center justify-center text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer"
-                      >
-                        <Plus className="h-3 w-3" />
-                      </button>
-                    </div>
-                  </div>
-                  <div className="num text-[10px] text-[var(--text-muted)]">
-                    Ajustá ±0.5 para igualar la línea exacta de Betano · Casa: {selected.bookmaker}
-                  </div>
-                </div>
-              </div>
-
-              {/* Hit Rate & ML Confirmation Strip */}
-              <div className="grid grid-cols-2 gap-2 sm:grid-cols-5">
-                {[
-                  { label: "Últimos 5", data: effectiveL5 },
-                  { label: "Últimos 10", data: effectiveL10 },
-                  { label: "Últimos 20", data: effectiveL20 },
-                  {
-                    label: selected.is_home ? "De Local" : "De Visitante",
-                    data: effectiveLocSplit,
-                  },
-                ].map((card) => (
-                  <div
-                    key={card.label}
-                    className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-2"
-                  >
-                    <div className="text-[10px] text-[var(--text-muted)]">{card.label}</div>
-                    <div className="mt-0.5 flex items-baseline justify-between">
-                      <span className="num text-base font-bold text-[var(--text-primary)]">
-                        {card.data ? `${card.data.hits}/${card.data.total}` : "—"}
-                      </span>
-                      <span
-                        className={cn(
-                          "num text-xs font-semibold",
-                          (card.data?.pct ?? 0) >= 70
-                            ? "text-emerald-500"
-                            : (card.data?.pct ?? 0) >= 50
-                            ? "text-amber-500"
-                            : "text-rose-500"
-                        )}
-                      >
-                        {card.data ? `${card.data.pct.toFixed(0)}%` : ""}
-                      </span>
-                    </div>
-                    <div className="num text-[10px] text-[var(--text-muted)]">
-                      Prom: {card.data ? card.data.avg.toFixed(1) : "—"} ·{" "}
-                      {card.data ? `${card.data.avg_min.toFixed(0)}m` : ""}
-                    </div>
-                  </div>
-                ))}
-
-                {/* ML Projection Card */}
-                {(() => {
-                  const effMlAgrees =
-                    (effectiveSide === "OVER" && effectiveEdge > 0.3) ||
-                    (effectiveSide === "UNDER" && effectiveEdge < -0.3);
-                  const effMlOpposes =
-                    (effectiveSide === "OVER" && effectiveEdge < -0.3) ||
-                    (effectiveSide === "UNDER" && effectiveEdge > 0.3);
-                  return (
-                    <div
-                      className={cn(
-                        "rounded-md border px-3 py-2",
-                        effMlOpposes
-                          ? "border-rose-500/40 bg-rose-500/8"
-                          : "border-amber-500/35 bg-amber-500/8"
-                      )}
-                    >
-                      <div className="flex items-center justify-between gap-1 text-[10px] font-semibold">
-                        <span
-                          className={
-                            effMlOpposes
-                              ? "text-rose-600 dark:text-rose-400"
-                              : "text-amber-600 dark:text-amber-400"
-                          }
-                        >
-                          Proyección ML
-                        </span>
-                        {effMlOpposes ? (
-                          <span className="text-[9px] text-rose-500">En contra</span>
-                        ) : effMlAgrees ? (
-                          <span className="text-[9px] text-emerald-500">Coincide</span>
-                        ) : null}
-                      </div>
-                      <div className="mt-0.5 flex items-baseline justify-between">
-                        <span className="num text-base font-bold text-amber-500">
-                          {selected.ml_projection.toFixed(1)}
-                        </span>
-                        <span
-                          className={cn(
-                            "num text-xs font-semibold",
-                            effMlAgrees
-                              ? "text-emerald-500"
-                              : effMlOpposes
-                              ? "text-rose-500"
-                              : "text-[var(--text-muted)]"
-                          )}
-                        >
-                          {formatSigned(effectiveEdge, 1)}
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-[var(--text-muted)]">
-                        {effMlOpposes ? (
-                          <span className="text-rose-500 font-medium">
-                            ML apunta a {effectiveEdge >= 0 ? "OVER" : "UNDER"}
-                          </span>
-                        ) : (
-                          <>
-                            Convicción: <strong>{selected.conviction_score}/100</strong>
-                          </>
-                        )}
-                      </div>
-                    </div>
-                  );
-                })()}
-              </div>
-
-              {/* Window Selector + Visual WOWY Filter ("Sin compañero") */}
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="text-[11px] font-medium text-[var(--text-muted)]">
-                    Filtrar partidos reales:
-                  </span>
-                  <button
-                    type="button"
-                    onClick={() => setWithoutPlayerId(null)}
-                    className={cn(
-                      "h-6 rounded border px-2 text-[11px] font-medium cursor-pointer",
-                      withoutPlayerId === null
-                        ? "border-amber-500 bg-amber-500/15 text-amber-500"
-                        : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)]"
-                    )}
-                  >
-                    Todos
-                  </button>
-                  {selected.teammates.slice(0, 5).map((tm) => (
-                    <button
-                      key={tm.player_id}
-                      type="button"
-                      onClick={() =>
-                        setWithoutPlayerId((curr) =>
-                          curr === tm.player_id ? null : tm.player_id
-                        )
-                      }
-                      className={cn(
-                        "h-6 rounded border px-2 text-[11px] font-medium cursor-pointer",
-                        withoutPlayerId === tm.player_id
-                          ? "border-rose-500 bg-rose-500/15 text-rose-500"
-                          : tm.is_out
-                          ? "border-rose-500/40 bg-rose-500/5 text-rose-400"
-                          : "border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                      )}
-                    >
-                      Sin {tm.player_name.split(" ").slice(-1)[0]}
-                      {tm.is_out ? " (OUT)" : ""}
-                    </button>
-                  ))}
-                  {chartLoading ? <Loader2 className="h-3.5 w-3.5 animate-spin text-amber-500" /> : null}
-                </div>
-
-                <div className="inline-flex h-6 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] p-0.5 text-[10px]">
-                  {([5, 10, 15, 20] as const).map((w) => (
-                    <button
-                      key={w}
-                      type="button"
-                      onClick={() => setWindowSize(w)}
-                      className={cn(
-                        "rounded px-2 font-semibold cursor-pointer",
-                        windowSize === w
-                          ? "bg-[var(--accent)] text-white"
-                          : "text-[var(--text-secondary)]"
-                      )}
-                    >
-                      L{w}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              {/* HERO: Interactive Bar Chart vs Market Line */}
-              <PropBarChart
-                games={effectiveGames}
-                line={effectiveLine}
-                side={effectiveSide}
-                windowSize={windowSize}
-              />
-
-              {/* Bottom On-Demand AI Explanation */}
-              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-hairline)] pt-2.5">
-                <span className="text-[11px] text-[var(--text-muted)]">
-                  {selected.team_outs.length > 0
-                    ? `Bajas confirmadas en ${selected.team_abbreviation}: ${selected.team_outs.join(", ")}`
-                    : `Sin bajas confirmadas en ${selected.team_abbreviation}`}
-                </span>
-                <button
-                  type="button"
-                  disabled={aiLoading}
-                  onClick={() => void handleExplain(selected)}
-                  className="inline-flex h-7 items-center gap-1.5 rounded border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2.5 text-xs font-medium text-[var(--text-primary)] hover:border-[var(--accent)] hover:text-[var(--accent)] disabled:opacity-50 cursor-pointer"
-                >
-                  {aiLoading ? (
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                  ) : (
-                    <Sparkles className="h-3.5 w-3.5 text-[var(--accent)]" />
-                  )}
-                  Explicar este spot con IA
-                </button>
-              </div>
-
-              {aiError ? <div className="text-xs text-rose-500">{aiError}</div> : null}
-              {aiResp ? (
-                <AiAnalysisBlock
-                  text={aiResp.analysis}
-                  verified={aiResp.verification_passed}
-                  compact
-                />
-              ) : null}
-            </div>
+            <PropDetailPanel
+              selected={selected}
+              allPlayerProps={selectedPlayerProps}
+              allBoardItems={allItems}
+              onSelectProp={(prop) => setSelectedId(prop.id)}
+              lockedPickIds={lockedPickIds}
+              onToggleLockPick={toggleLockPick}
+              onOpenFullProfile={
+                onOpenPlayer
+                  ? () =>
+                      onOpenPlayer({
+                        playerId: selected.player_id,
+                        playerName: selected.player_name,
+                        preferredStat: selected.stat,
+                        preferredPickId: selected.id,
+                        initialTab: "profile",
+                      })
+                  : undefined
+              }
+              mobileBackLabel={`Volver (${filteredItems.length})`}
+              onMobileBack={() => setMobileDetailOpen(false)}
+              isOutsideLeftFilter={
+                Boolean(selected && !filteredItems.some((i) => i.id === selected.id))
+              }
+              className={mobileDetailOpen ? "block" : "hidden lg:block"}
+            />
           ) : null}
         </div>
       )}
@@ -1155,13 +713,10 @@ export function PropsBoardView({
           lockedPickIds={lockedPickIds}
           onToggleLock={toggleLockPick}
           onClearLocks={clearAllLocks}
+          onOpenPlayer={onOpenPlayer}
           onClose={() => setParlayOpen(false)}
         />
       ) : null}
     </div>
   );
-}
-
-function round1(val: number): number {
-  return Math.round(val * 10) / 10;
 }

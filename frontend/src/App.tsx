@@ -60,7 +60,7 @@ import { ChatCopilot } from "@/components/ChatCopilot";
 import { ParlayBuilderModal } from "@/components/ParlayBuilderModal";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
 import { PerformanceView } from "@/components/PerformanceView";
-import { PlayerDetailModal } from "@/components/PlayerDetailModal";
+import { PlayerCardModal, type OpenPlayerCardRequest } from "@/components/PlayerCardModal";
 import { PropsBoardView } from "@/components/PropsBoardView";
 import { ShadowCompareView } from "@/components/ShadowCompareView";
 import { SlateRadarView } from "@/components/SlateRadarView";
@@ -163,10 +163,6 @@ export function App() {
   const [boardGames, setBoardGames] = useState<PropBoardGameMeta[]>([]);
   const [boardItems, setBoardItems] = useState<PropBoardItem[]>([]);
   const [propsGameFilter, setPropsGameFilter] = useState<string | null>(null);
-  const [propsSelectedPlayer, setPropsSelectedPlayer] = useState<{
-    playerId: number;
-    seq: number;
-  } | null>(null);
   const [gameDetailOpen, setGameDetailOpen] = useState(false);
   const [sgpModalGame, setSgpModalGame] = useState<{ gameId: string; label: string } | null>(null);
   const [boxscoreParlayOpen, setBoxscoreParlayOpen] = useState(false);
@@ -177,14 +173,15 @@ export function App() {
     );
   }
 
-  // Per-row expandable details, stat view, player detail modal & fast AI
+  // Per-row expandable details, stat view, universal player card modal & fast AI
   const [statView, setStatView] = useState<StatViewMode>("main");
   const [expandedPlayerId, setExpandedPlayerId] = useState<number | null>(null);
-  const [modalPlayer, setModalPlayer] = useState<{
-    playerId: number;
-    side: "away" | "home";
-  } | null>(null);
+  const [playerCardRequest, setPlayerCardRequest] = useState<OpenPlayerCardRequest | null>(null);
   const [aiLoadingId, setAiLoadingId] = useState<number | null>(null);
+
+  function openPlayerCard(req: OpenPlayerCardRequest) {
+    setPlayerCardRequest(req);
+  }
   const [aiByPlayer, setAiByPlayer] = useState<Record<number, ExplainResponse>>({});
   const [aiError, setAiError] = useState<string | null>(null);
 
@@ -566,30 +563,10 @@ export function App() {
     setTopInput("");
     setPlayerMatches([]);
     setError(null);
-
-    // 1. If the player has cached props for today, jump straight to their Prop + Bar Chart
-    const hasProp = boardItems.some((it) => it.player_id === player.player_id);
-    if (hasProp) {
-      setPropsSelectedPlayer({ playerId: player.player_id, seq: Date.now() });
-      setActiveTab("props");
-      window.scrollTo({ top: 0, behavior: "smooth" });
-      return;
-    }
-
-    // 2. Otherwise, if their team plays on the active date, open their game detail
-    const slateMatch = slateGames.find(
-      (g) => g.away_team_id === player.team_id || g.home_team_id === player.team_id
-    );
-    if (slateMatch) {
-      selectSlateGame(slateMatch);
-      setGameDetailOpen(true);
-      setActiveTab("games");
-      setExpandedPlayerId(player.player_id);
-    } else {
-      setError(
-        `${player.full_name} (${player.team_abbreviation}) no tiene partido ni props programados para ${slateDate || "hoy"}.`
-      );
-    }
+    openPlayerCard({
+      playerId: player.player_id,
+      playerName: player.full_name,
+    });
   }
 
   function handleTopFormSubmit(e: FormEvent) {
@@ -950,7 +927,6 @@ export function App() {
             syncVersion={syncVersion}
             onDateChange={navigateToSlate}
             externalGameFilter={propsGameFilter}
-            externalSelectedPlayer={propsSelectedPlayer}
             lockedPickIds={lockedPickIds}
             onToggleLockPick={toggleLockPick}
             onClearLocks={() => setLockedPickIds([])}
@@ -958,6 +934,7 @@ export function App() {
               setBoardGames(b.games);
               setBoardItems(b.items);
             }}
+            onOpenPlayer={openPlayerCard}
           />
         </div>
 
@@ -974,6 +951,7 @@ export function App() {
             onLatestGameDateChange={(d) => {
               if (d) setLatestGameDate(d);
             }}
+            onOpenPlayer={openPlayerCard}
           />
         </div>
 
@@ -989,6 +967,7 @@ export function App() {
             lockedPickIds={lockedPickIds}
             onDateChange={navigateToSlate}
             onToggleLockPick={toggleLockPick}
+            onOpenPlayer={openPlayerCard}
             onOpenPropsForGame={(gid) => {
               setPropsGameFilter(gid);
               setActiveTab("props");
@@ -1174,6 +1153,7 @@ export function App() {
             data={actualBoxscore}
             awayTeamName={awayTeamObj?.full_name}
             homeTeamName={homeTeamObj?.full_name}
+            onOpenPlayer={openPlayerCard}
           />
         ) : gameData ? (
           <div className="relative mb-4">
@@ -1380,17 +1360,28 @@ export function App() {
                           )}
                         >
                           <div className="flex items-start justify-between gap-1.5">
-                            <div className="flex items-center gap-1.5 min-w-0">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                openPlayerCard({
+                                  playerId: opp.player_id,
+                                  playerName: opp.player_name,
+                                  preferredStat: opp.stat,
+                                  preferredPickId: opp.pick_id,
+                                })
+                              }
+                              className="flex items-center gap-1.5 min-w-0 text-left group cursor-pointer"
+                            >
                               <PlayerAvatar playerId={opp.player_id} name={opp.player_name} size="sm" />
                               <div className="min-w-0">
-                                <div className="truncate font-semibold text-[var(--text-primary)]">
+                                <div className="truncate font-semibold text-[var(--text-primary)] group-hover:text-amber-500 transition-colors">
                                   {opp.player_name}
                                 </div>
                                 <div className="num text-[10px] text-[var(--text-muted)]">
                                   {opp.team_abbreviation} · {opp.pos_group} · @{opp.odds_decimal.toFixed(2)}
                                 </div>
                               </div>
-                            </div>
+                            </button>
                             {opp.is_unlocked ? (
                               <span
                                 title={`Salto por bajas: Edge ${formatSigned(opp.base_edge, 1)} → ${formatSigned(opp.edge, 1)}`}
@@ -1525,7 +1516,13 @@ export function App() {
                   setExpandedPlayerId((curr) => (curr === pid ? null : pid))
                 }
                 onOpenPlayer={(row) =>
-                  setModalPlayer({ playerId: row.player_id, side: "away" })
+                  openPlayerCard({
+                    playerId: row.player_id,
+                    playerName: row.player_name,
+                    simRow: row,
+                    simTeamData: gameData.away,
+                    simTeamFullName: awayTeamObj?.full_name ?? gameData.away.team_abbreviation,
+                  })
                 }
                 lockedPickIds={lockedPickIds}
                 onToggleLockPick={toggleLockPick}
@@ -1548,7 +1545,13 @@ export function App() {
                   setExpandedPlayerId((curr) => (curr === pid ? null : pid))
                 }
                 onOpenPlayer={(row) =>
-                  setModalPlayer({ playerId: row.player_id, side: "home" })
+                  openPlayerCard({
+                    playerId: row.player_id,
+                    playerName: row.player_name,
+                    simRow: row,
+                    simTeamData: gameData.home,
+                    simTeamFullName: homeTeamObj?.full_name ?? gameData.home.team_abbreviation,
+                  })
                 }
                 lockedPickIds={lockedPickIds}
                 onToggleLockPick={toggleLockPick}
@@ -1580,38 +1583,34 @@ export function App() {
 
         {/* Interactive AI Chat Copilot (kept mounted so conversation persists across tabs) */}
         <div className={cn(activeTab === "chat" ? "block" : "hidden")}>
-          <ChatCopilot activeDate={slateDate || undefined} />
+          <ChatCopilot activeDate={slateDate || undefined} onOpenPlayer={openPlayerCard} />
         </div>
 
         {activeTab === "shadow" && (
-          <ShadowCompareView activeDate={slateDate || undefined} syncVersion={syncVersion} />
+          <ShadowCompareView
+            activeDate={slateDate || undefined}
+            syncVersion={syncVersion}
+            onOpenPlayer={openPlayerCard}
+          />
         )}
       </div>
 
-      {/* Dedicated Player Detail Modal (headshot, 13 stats, splits, 15 game logs, AI) */}
-      {gameData && modalPlayer
-        ? (() => {
-            const teamData = modalPlayer.side === "away" ? gameData.away : gameData.home;
-            const row = teamData.rows.find((r) => r.player_id === modalPlayer.playerId);
-            if (!row) return null;
-            const teamFullName =
-              modalPlayer.side === "away"
-                ? awayTeamObj?.full_name ?? gameData.away.team_abbreviation
-                : homeTeamObj?.full_name ?? gameData.home.team_abbreviation;
-            return (
-              <PlayerDetailModal
-                row={row}
-                teamData={teamData}
-                teamFullName={teamFullName}
-                aiLoading={aiLoadingId === row.player_id}
-                aiResponse={aiByPlayer[row.player_id]}
-                aiError={aiError}
-                onExplainWithAI={handleExplainWithAI}
-                onClose={() => setModalPlayer(null)}
-              />
-            );
-          })()
-        : null}
+      {/* Universal Player Card Modal (all picks, chart, multi-WOWY, 14 stats, splits, last 15 games) */}
+      {playerCardRequest ? (
+        <PlayerCardModal
+          request={playerCardRequest}
+          boardItems={boardItems}
+          gameData={gameData}
+          teams={teams}
+          lockedPickIds={lockedPickIds}
+          onToggleLockPick={toggleLockPick}
+          aiLoadingId={aiLoadingId}
+          aiByPlayer={aiByPlayer}
+          aiError={aiError}
+          onExplainWithAI={handleExplainWithAI}
+          onClose={() => setPlayerCardRequest(null)}
+        />
+      ) : null}
 
       {/* Boxscore / Partidos SGP Modal */}
       {boxscoreParlayOpen || sgpModalGame ? (
@@ -1628,6 +1627,7 @@ export function App() {
           lockedPickIds={lockedPickIds}
           onToggleLock={toggleLockPick}
           onClearLocks={() => setLockedPickIds([])}
+          onOpenPlayer={openPlayerCard}
           onClose={() => {
             setBoxscoreParlayOpen(false);
             setSgpModalGame(null);

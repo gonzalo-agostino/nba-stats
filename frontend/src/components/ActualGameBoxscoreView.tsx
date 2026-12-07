@@ -5,12 +5,14 @@ import type {
   ActualGamePickAudit,
 } from "@/lib/api";
 import { PlayerAvatar } from "@/components/PlayerAvatar";
+import type { OpenPlayerCardRequest } from "@/components/PlayerCardModal";
 import { cn, formatSigned } from "@/lib/utils";
 
 interface ActualGameBoxscoreViewProps {
   data: ActualGameBoxscoreResponse;
   awayTeamName?: string;
   homeTeamName?: string;
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
 }
 
 function statLabel(stat: string): string {
@@ -78,11 +80,13 @@ function ActualTeamTable({
   roleLabel,
   pts,
   rows,
+  onOpenPlayer,
 }: {
   teamName: string;
   roleLabel: "Visitante" | "Local";
   pts: number | null;
   rows: ActualBoxscorePlayerRow[];
+  onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
 }) {
   return (
     <div className="min-w-0">
@@ -123,10 +127,21 @@ function ActualTeamTable({
                 <tr key={row.player_id} className="h-9 hover:bg-[var(--bg-panel)] transition-colors">
                   <td className="sticky left-0 z-10 bg-[var(--bg-canvas)] px-1.5 py-1 align-middle sm:static sm:bg-transparent">
                     <div className="flex items-center gap-1.5">
-                      <PlayerAvatar playerId={row.player_id} name={row.player_name} size="sm" />
-                      <span className="truncate max-w-[125px] text-xs font-medium text-[var(--text-primary)]">
-                        {row.player_name}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onOpenPlayer?.({
+                            playerId: row.player_id,
+                            playerName: row.player_name,
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 text-left group cursor-pointer"
+                      >
+                        <PlayerAvatar playerId={row.player_id} name={row.player_name} size="sm" />
+                        <span className="truncate max-w-[125px] text-xs font-medium text-[var(--text-primary)] group-hover:text-amber-500 transition-colors">
+                          {row.player_name}
+                        </span>
+                      </button>
                       <span className="num text-[10px] text-[var(--text-muted)]">
                         {row.pos_group}
                       </span>
@@ -182,6 +197,7 @@ export function ActualGameBoxscoreView({
   data,
   awayTeamName,
   homeTeamName,
+  onOpenPlayer,
 }: ActualGameBoxscoreViewProps) {
   const summary = data.audit_summary;
   const absMargin = data.margin !== null ? Math.abs(data.margin) : 0;
@@ -259,12 +275,23 @@ export function ActualGameBoxscoreView({
                   )}
                 >
                   <div className="flex items-center justify-between gap-1.5">
-                    <div className="flex items-center gap-1.5 min-w-0">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenPlayer?.({
+                          playerId: p.player_id,
+                          playerName: p.player_name,
+                          preferredStat: p.stat,
+                          preferredPickId: p.pick_id,
+                        })
+                      }
+                      className="flex items-center gap-1.5 min-w-0 text-left group cursor-pointer"
+                    >
                       <PlayerAvatar playerId={p.player_id} name={p.player_name} size="sm" />
-                      <span className="truncate font-semibold text-[var(--text-primary)]">
+                      <span className="truncate font-semibold text-[var(--text-primary)] group-hover:text-amber-500 transition-colors">
                         {p.player_name}
                       </span>
-                    </div>
+                    </button>
                     <span
                       className={cn(
                         "inline-flex shrink-0 items-center gap-0.5 rounded px-1.5 py-0.5 text-[10px] font-bold",
@@ -334,12 +361,14 @@ export function ActualGameBoxscoreView({
           roleLabel="Visitante"
           pts={data.away_pts}
           rows={data.away_rows}
+          onOpenPlayer={onOpenPlayer}
         />
         <ActualTeamTable
           teamName={homeTeamName ?? data.home_abbreviation ?? "Local"}
           roleLabel="Local"
           pts={data.home_pts}
           rows={data.home_rows}
+          onOpenPlayer={onOpenPlayer}
         />
       </div>
     </div>
