@@ -73,8 +73,16 @@ def check_update_all(browser):
     date_picker = page.locator('input[type="date"]').filter(visible=True)
     expect(date_picker).to_have_value(game_date)
     page.get_by_role("button", name="Sombra", exact=True).filter(visible=True).click()
-    page.once("dialog", lambda dialog: dialog.dismiss())
     update.click()
+    dialog = page.get_by_role("dialog", name="Opciones de actualización")
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="Cancelar", exact=True).click()
+    expect(dialog).to_have_count(0)
+    assert not mutations(), requests
+
+    update.click()
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name=re.compile(r"Solo gratis")).click()
     expect(page.get_by_role("status")).to_contain_text("no tiene partidos elegibles")
     assert mutations() == [
         ("/api/v1/sync", {}),
@@ -83,13 +91,25 @@ def check_update_all(browser):
     assert all(params == {"game_date": [game_date]} for _, path, params in requests if path == "/api/v1/slate/today")
 
     requests.clear()
-    page.once("dialog", lambda dialog: dialog.accept())
     update.click()
-    expect(page.get_by_role("status")).to_contain_text("24 líneas disponibles")
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name=re.compile(r"Ahorro")).click()
+    expect(page.get_by_role("status")).to_contain_text("24 líneas disponibles (ahorro)")
     expect(page.get_by_role("status")).to_contain_text("2 capturas guardadas")
     assert mutations() == [
         ("/api/v1/sync", {}),
         ("/api/v1/props/snapshot", {"game_date": [game_date], "mode": ["saver"], "force_refresh": ["true"]}),
+    ], requests
+
+    requests.clear()
+    update.click()
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name=re.compile(r"Completo \(10 stats\)")).click()
+    expect(page.get_by_role("status")).to_contain_text("24 líneas disponibles (completo)")
+    expect(page.get_by_role("status")).to_contain_text("2 capturas guardadas")
+    assert mutations() == [
+        ("/api/v1/sync", {}),
+        ("/api/v1/props/snapshot", {"game_date": [game_date], "mode": ["full"], "force_refresh": ["true"]}),
     ], requests
 
     requests.clear()
