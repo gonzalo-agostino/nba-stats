@@ -6,12 +6,14 @@ import itertools
 import json
 import uuid
 from collections.abc import Mapping
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
 
 import duckdb
 import numpy as np
 
+from nba_stats.api.paper_trading import is_synthetic_game_id
 from nba_stats.data.prediction_history import (
     append_prediction_run,
     deterministic_prediction_id,
@@ -43,9 +45,356 @@ def _to_utc(dt: datetime | str | None) -> datetime | None:
     if dt is None:
         return None
     if isinstance(dt, str):
-        parsed = datetime.fromisoformat(dt)
+        raw = dt.strip()
+        if not raw:
+            return None
+        normalized = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        parsed = datetime.fromisoformat(normalized)
         return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
     return dt.astimezone(UTC) if dt.tzinfo else dt.replace(tzinfo=UTC)
+
+
+@dataclass(frozen=True)
+class OfficialGameRecord:
+    game_id: str
+    game_date: str
+    home_team_id: int | None
+    away_team_id: int | None
+    finalized: bool
+    has_partial_boxscore: bool
+
+
+@dataclass(frozen=True)
+class ResolvedShadowGame:
+    raw_game_id: str
+    resolved_game_id: str | None
+    canonical_matchup_key: str
+    canonical_cluster_id: str
+    resolution_status: str
+    is_synthetic: bool
+    is_finalized: bool
+
+
+def _canonical_matchup_key(
+    game_date: str,
+    raw_game_id: str,
+    team_id: int | None,
+    opponent_team_id: int | None,
+    resolved_game_id: str | None = None,
+) -> str:
+    """Stable matchup key that unifies early synthetic `espn_*` and later official NBA game IDs."""
+    gdate = str(game_date)[:10]
+    if team_id is not None and opponent_team_id is not None and team_id > 0 and opponent_team_id > 0:
+        lo, hi = sorted((int(team_id), int(opponent_team_id)))
+        return f"{gdate}|teams:{lo}:{hi}"
+    eff_gid = resolved_game_id or raw_game_id
+    return f"{gdate}|gid:{eff_gid}"
+
+
+def _build_official_game_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+    """Build read-only lookup maps of official NBA games, boxscore finality, and team minutes."""
+    partial_flags: dict[str, bool] = {}
+    log_teams_by_game: dict[str, set[int]] = {}
+    log_dates_by_game: dict[str, set[str]] = {}
+    team_min_map: dict[tuple[str, int], float] = {}
+    player_logs_by_game_player: dict[tuple[str, int], dict[str, float | None]] = {}
+
+    log_rows = con.execute(
+        """
+        SELECT
+            game_id,
+            game_date::VARCHAR,
+            team_id,
+            player_id,
+            wl,
+            min,
+            pts,
+            reb,
+            ast,
+            stl,
+            blk,
+            tov,
+            pf,
+            fga,
+            ftm
+        FROM player_game_logs
+        """
+    ).fetchall()
+    for row in log_rows:
+        gid = str(row[0] or "").strip()
+        if not gid or is_synthetic_game_id(gid):
+            continue
+        gdate = str(row[1])[:10] if row[1] is not None else ""
+        tid = int(row[2]) if row[2] is not None else -1
+        pid = int(row[3])
+        wl = str(row[4] or "").strip().upper()
+        if wl not in {"W", "L"}:
+            partial_flags[gid] = True
+        else:
+            partial_flags.setdefault(gid, False)
+        if tid > 0:
+            log_teams_by_game.setdefault(gid, set()).add(tid)
+            team_min_map[(gid, tid)] = team_min_map.get((gid, tid), 0.0) + float(row[5] or 0.0)
+        if gdate:
+            log_dates_by_game.setdefault(gid, set()).add(gdate)
+        pts_v, reb_v, ast_v = row[6], row[7], row[8]
+        actuals: dict[str, float | None] = {
+            "min": float(row[5]) if row[5] is not None else None,
+            "pts": float(pts_v) if pts_v is not None else None,
+            "reb": float(reb_v) if reb_v is not None else None,
+            "ast": float(ast_v) if ast_v is not None else None,
+            "stl": float(row[9]) if row[9] is not None else None,
+            "blk": float(row[10]) if row[10] is not None else None,
+            "tov": float(row[11]) if row[11] is not None else None,
+            "pf": float(row[12]) if row[12] is not None else None,
+            "fga": float(row[13]) if row[13] is not None else None,
+            "ftm": float(row[14]) if row[14] is not None else None,
+        }
+        if actuals["pts"] is not None and actuals["reb"] is not None and actuals["ast"] is not None:
+            actuals["pra"] = actuals["pts"] + actuals["reb"] + actuals["ast"]
+            actuals["pr"] = actuals["pts"] + actuals["reb"]
+            actuals["pa"] = actuals["pts"] + actuals["ast"]
+            actuals["ra"] = actuals["reb"] + actuals["ast"]
+        player_logs_by_game_player[(gid, pid)] = actuals
+
+    by_id: dict[str, OfficialGameRecord] = {}
+    by_date_pair: dict[tuple[str, frozenset[int]], list[OfficialGameRecord]] = {}
+    by_date_team: dict[tuple[str, int], list[OfficialGameRecord]] = {}
+    games_by_date: dict[str, set[str]] = {}
+
+    has_games_table = con.execute(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'games'"
+    ).fetchone()
+    if has_games_table and int(has_games_table[0]) > 0:
+        game_rows = con.execute(
+            """
+            SELECT game_id, game_date::VARCHAR, home_team_id, away_team_id, home_pts, away_pts
+            FROM games
+            """
+        ).fetchall()
+        for gid_raw, gdate_raw, h_tid, a_tid, h_pts, a_pts in game_rows:
+            gid = str(gid_raw or "").strip()
+            if not gid or is_synthetic_game_id(gid):
+                continue
+            gdate = str(gdate_raw)[:10] if gdate_raw is not None else ""
+            h_id = int(h_tid) if h_tid is not None else None
+            a_id = int(a_tid) if a_tid is not None else None
+            has_partial = bool(partial_flags.get(gid, False))
+            scores_valid = (
+                h_pts is not None and a_pts is not None and (float(h_pts) + float(a_pts)) > 0.0
+            )
+            finalized = scores_valid and not has_partial
+            rec = OfficialGameRecord(
+                game_id=gid,
+                game_date=gdate,
+                home_team_id=h_id,
+                away_team_id=a_id,
+                finalized=finalized,
+                has_partial_boxscore=has_partial,
+            )
+            by_id[gid] = rec
+            if gdate:
+                games_by_date.setdefault(gdate, set()).add(gid)
+                if h_id is not None and a_id is not None:
+                    by_date_pair.setdefault((gdate, frozenset({h_id, a_id})), []).append(rec)
+                if h_id is not None:
+                    by_date_team.setdefault((gdate, h_id), []).append(rec)
+                if a_id is not None:
+                    by_date_team.setdefault((gdate, a_id), []).append(rec)
+
+    # Fallback for synthetic test warehouses that seed `player_game_logs` without `games` rows
+    for gid, dates in log_dates_by_game.items():
+        if gid in by_id or len(dates) != 1:
+            continue
+        gdate = next(iter(dates))
+        tids = sorted(log_teams_by_game.get(gid, set()))
+        h_id = tids[0] if len(tids) >= 1 else None
+        a_id = tids[1] if len(tids) >= 2 else None
+        has_partial = bool(partial_flags.get(gid, False))
+        rec = OfficialGameRecord(
+            game_id=gid,
+            game_date=gdate,
+            home_team_id=h_id,
+            away_team_id=a_id,
+            finalized=not has_partial,
+            has_partial_boxscore=has_partial,
+        )
+        by_id[gid] = rec
+        games_by_date.setdefault(gdate, set()).add(gid)
+        if len(tids) == 2:
+            by_date_pair.setdefault((gdate, frozenset(tids)), []).append(rec)
+        for tid in tids:
+            by_date_team.setdefault((gdate, tid), []).append(rec)
+
+    return {
+        "by_id": by_id,
+        "by_date_pair": by_date_pair,
+        "by_date_team": by_date_team,
+        "games_by_date": games_by_date,
+        "team_min_map": team_min_map,
+        "player_logs": player_logs_by_game_player,
+    }
+
+
+def _resolve_shadow_game(
+    *,
+    raw_game_id: str,
+    game_date: str,
+    team_id: int | None,
+    opponent_team_id: int | None,
+    index: dict[str, Any],
+) -> ResolvedShadowGame:
+    """Fail-closed resolution of a shadow run's game identity to an official NBA game_id."""
+    gid = str(raw_game_id or "").strip()
+    gdate = str(game_date or "")[:10]
+    synthetic = is_synthetic_game_id(gid)
+    by_id: dict[str, OfficialGameRecord] = index["by_id"]
+    by_date_pair: dict[tuple[str, frozenset[int]], list[OfficialGameRecord]] = index["by_date_pair"]
+    by_date_team: dict[tuple[str, int], list[OfficialGameRecord]] = index["by_date_team"]
+
+    matchup_key = _canonical_matchup_key(gdate, gid, team_id, opponent_team_id)
+
+    if not synthetic:
+        rec = by_id.get(gid)
+        if rec is None:
+            return ResolvedShadowGame(
+                raw_game_id=gid,
+                resolved_game_id=gid,
+                canonical_matchup_key=matchup_key,
+                canonical_cluster_id=gid,
+                resolution_status="official_pending",
+                is_synthetic=False,
+                is_finalized=False,
+            )
+        if rec.game_date and gdate and rec.game_date != gdate:
+            return ResolvedShadowGame(
+                raw_game_id=gid,
+                resolved_game_id=None,
+                canonical_matchup_key=matchup_key,
+                canonical_cluster_id=matchup_key,
+                resolution_status="date_mismatch_rejected",
+                is_synthetic=False,
+                is_finalized=False,
+            )
+        valid_teams = {t for t in (rec.home_team_id, rec.away_team_id) if t is not None}
+        if valid_teams:
+            if team_id is not None and team_id not in valid_teams:
+                return ResolvedShadowGame(
+                    raw_game_id=gid,
+                    resolved_game_id=None,
+                    canonical_matchup_key=matchup_key,
+                    canonical_cluster_id=matchup_key,
+                    resolution_status="team_mismatch_rejected",
+                    is_synthetic=False,
+                    is_finalized=False,
+                )
+            if opponent_team_id is not None and opponent_team_id not in valid_teams:
+                return ResolvedShadowGame(
+                    raw_game_id=gid,
+                    resolved_game_id=None,
+                    canonical_matchup_key=matchup_key,
+                    canonical_cluster_id=matchup_key,
+                    resolution_status="team_mismatch_rejected",
+                    is_synthetic=False,
+                    is_finalized=False,
+                )
+        return ResolvedShadowGame(
+            raw_game_id=gid,
+            resolved_game_id=rec.game_id,
+            canonical_matchup_key=matchup_key,
+            canonical_cluster_id=rec.game_id,
+            resolution_status="official_exact" if rec.finalized else "official_unfinalized",
+            is_synthetic=False,
+            is_finalized=rec.finalized,
+        )
+
+    # Synthetic game_id (e.g. espn_*) -> fail-closed resolution on exact date & exact teams
+    if gdate and team_id is not None and opponent_team_id is not None:
+        pair_matches = by_date_pair.get((gdate, frozenset({team_id, opponent_team_id})), [])
+        if len(pair_matches) == 1:
+            rec = pair_matches[0]
+            return ResolvedShadowGame(
+                raw_game_id=gid,
+                resolved_game_id=rec.game_id,
+                canonical_matchup_key=matchup_key,
+                canonical_cluster_id=rec.game_id,
+                resolution_status="synthetic_resolved_by_matchup" if rec.finalized else "synthetic_unfinalized",
+                is_synthetic=True,
+                is_finalized=rec.finalized,
+            )
+        if len(pair_matches) > 1:
+            return ResolvedShadowGame(
+                raw_game_id=gid,
+                resolved_game_id=None,
+                canonical_matchup_key=matchup_key,
+                canonical_cluster_id=matchup_key,
+                resolution_status="ambiguous_game_resolution",
+                is_synthetic=True,
+                is_finalized=False,
+            )
+        # Fail-closed check: if either team played a DIFFERENT opponent on the same exact date
+        if by_date_team.get((gdate, team_id)):
+            return ResolvedShadowGame(
+                raw_game_id=gid,
+                resolved_game_id=None,
+                canonical_matchup_key=matchup_key,
+                canonical_cluster_id=matchup_key,
+                resolution_status="team_mismatch_rejected",
+                is_synthetic=True,
+                is_finalized=False,
+            )
+        return ResolvedShadowGame(
+            raw_game_id=gid,
+            resolved_game_id=None,
+            canonical_matchup_key=matchup_key,
+            canonical_cluster_id=matchup_key,
+            resolution_status="synthetic_pending",
+            is_synthetic=True,
+            is_finalized=False,
+        )
+
+    if gdate and team_id is not None:
+        team_matches = by_date_team.get((gdate, team_id), [])
+        if len(team_matches) == 1:
+            rec = team_matches[0]
+            return ResolvedShadowGame(
+                raw_game_id=gid,
+                resolved_game_id=rec.game_id,
+                canonical_matchup_key=matchup_key,
+                canonical_cluster_id=rec.game_id,
+                resolution_status="synthetic_resolved_by_team" if rec.finalized else "synthetic_unfinalized",
+                is_synthetic=True,
+                is_finalized=rec.finalized,
+            )
+        if len(team_matches) > 1:
+            return ResolvedShadowGame(
+                raw_game_id=gid,
+                resolved_game_id=None,
+                canonical_matchup_key=matchup_key,
+                canonical_cluster_id=matchup_key,
+                resolution_status="ambiguous_game_resolution",
+                is_synthetic=True,
+                is_finalized=False,
+            )
+        return ResolvedShadowGame(
+            raw_game_id=gid,
+            resolved_game_id=None,
+            canonical_matchup_key=matchup_key,
+            canonical_cluster_id=matchup_key,
+            resolution_status="synthetic_pending",
+            is_synthetic=True,
+            is_finalized=False,
+        )
+
+    return ResolvedShadowGame(
+        raw_game_id=gid,
+        resolved_game_id=None,
+        canonical_matchup_key=matchup_key,
+        canonical_cluster_id=matchup_key,
+        resolution_status="ambiguous_game_resolution",
+        is_synthetic=True,
+        is_finalized=False,
+    )
 
 
 def apply_per_stat_selection(
@@ -424,9 +773,10 @@ def read_shadow_comparisons(
     game_date: str | None = None,
     model_id: str | None = None,
     stat: str | None = None,
+    prospective_only: bool = False,
     limit: int = 200,
 ) -> dict[str, Any]:
-    """Read deduplicated persisted experimental shadow predictions (with actuals when available)."""
+    """Read canonically deduplicated persisted experimental shadow predictions (with actuals when finalized)."""
     table_check = con.execute(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'prediction_snapshots'"
     ).fetchone()
@@ -449,114 +799,118 @@ def read_shadow_comparisons(
     if stat:
         where.append("s.stat = ?")
         params.append(stat.lower())
-    params.append(int(limit))
 
-    rows = con.execute(
+    raw_rows = con.execute(
         f"""
-        WITH ranked AS (
-            SELECT
-                r.run_id::VARCHAR AS run_id,
-                r.game_id,
-                r.game_date::VARCHAR AS game_date,
-                s.nba_player_id,
-                s.player_name,
-                s.team_abbreviation,
-                s.opponent_abbreviation,
-                s.stat,
-                s.projected_value,
-                s.projected_minutes,
-                s.model_version,
-                s.feature_version,
-                s.prediction_cutoff,
-                s.injury_capture_id::VARCHAR AS injury_capture_id,
-                s.injury_provenance_status,
-                s.intermediate_json,
-                s.snapshot_ordinal,
-                ROW_NUMBER() OVER (
-                    PARTITION BY r.game_id, s.nba_player_id, s.stat, s.model_version
-                    ORDER BY s.prediction_cutoff DESC, a.available_at DESC NULLS LAST, r.run_id ASC
-                ) AS rn
-            FROM prediction_snapshots s
-            JOIN prediction_runs r ON r.run_id = s.run_id
-            LEFT JOIN prediction_run_availability a ON a.run_id = r.run_id
-            WHERE {' AND '.join(where)}
-        )
         SELECT
-            rk.run_id,
-            rk.game_id,
-            rk.game_date,
-            rk.nba_player_id,
-            rk.player_name,
-            rk.team_abbreviation,
-            rk.opponent_abbreviation,
-            rk.stat,
-            rk.projected_value,
-            rk.projected_minutes,
-            rk.model_version,
-            rk.feature_version,
-            rk.prediction_cutoff,
-            rk.injury_capture_id,
-            rk.injury_provenance_status,
-            rk.intermediate_json,
-            l.min AS actual_min,
-            l.pts AS actual_pts,
-            l.reb AS actual_reb,
-            l.ast AS actual_ast,
-            l.stl AS actual_stl,
-            l.blk AS actual_blk,
-            l.tov AS actual_tov,
-            l.pf AS actual_pf,
-            l.fga AS actual_fga,
-            l.ftm AS actual_ftm
-        FROM ranked rk
-        LEFT JOIN player_game_logs l
-          ON l.game_id = rk.game_id AND l.player_id = rk.nba_player_id
-        WHERE rk.rn = 1
-        ORDER BY rk.game_date DESC, rk.game_id, rk.nba_player_id, rk.snapshot_ordinal
-        LIMIT ?
+            r.run_id::VARCHAR AS run_id,
+            r.game_id,
+            r.game_date::VARCHAR AS game_date,
+            r.team_id,
+            r.opponent_team_id,
+            s.nba_player_id,
+            s.player_name,
+            s.team_abbreviation,
+            s.opponent_abbreviation,
+            s.stat,
+            s.projected_value,
+            s.projected_minutes,
+            s.model_version,
+            s.feature_version,
+            s.prediction_cutoff,
+            s.generated_at,
+            a.available_at,
+            s.injury_capture_id::VARCHAR AS injury_capture_id,
+            s.injury_provenance_status,
+            s.intermediate_json,
+            s.snapshot_ordinal
+        FROM prediction_snapshots s
+        JOIN prediction_runs r ON r.run_id = s.run_id
+        LEFT JOIN prediction_run_availability a ON a.run_id = r.run_id
+        WHERE {' AND '.join(where)}
         """,
         params,
     ).fetchall()
 
-    out_rows: list[dict[str, Any]] = []
-    for rec in rows:
-        meta = json.loads(rec[15]) if rec[15] else {}
-        stat_key = str(rec[7])
-        actual_map = {
-            "min": rec[16], "pts": rec[17], "reb": rec[18], "ast": rec[19],
-            "stl": rec[20], "blk": rec[21], "tov": rec[22], "pf": rec[23],
-            "fga": rec[24], "ftm": rec[25],
-        }
-        if all(actual_map[p] is not None for p in ("pts", "reb", "ast")):
-            actual_map["pra"] = actual_map["pts"] + actual_map["reb"] + actual_map["ast"]
-            actual_map["pr"] = actual_map["pts"] + actual_map["reb"]
-            actual_map["pa"] = actual_map["pts"] + actual_map["ast"]
-            actual_map["ra"] = actual_map["reb"] + actual_map["ast"]
+    game_index = _build_official_game_index(con)
+    player_logs: dict[tuple[str, int], dict[str, float | None]] = game_index["player_logs"]
+
+    dedup: dict[tuple[str, int, str, str], tuple[tuple[datetime, datetime, int, str], dict[str, Any]]] = {}
+    for rec in raw_rows:
+        run_id = str(rec[0])
+        raw_gid = str(rec[1] or "")
+        gdate = str(rec[2])[:10] if rec[2] is not None else ""
+        tid = int(rec[3]) if rec[3] is not None else None
+        opp_tid = int(rec[4]) if rec[4] is not None else None
+        pid = int(rec[5])
+        stat_key = str(rec[9])
+        model_ver = str(rec[12])
+        cutoff_dt = _to_utc(rec[14]) or datetime.min.replace(tzinfo=UTC)
+        gen_dt = _to_utc(rec[15])
+        avail_dt = _to_utc(rec[16]) or datetime.min.replace(tzinfo=UTC)
+        meta = json.loads(rec[19]) if rec[19] else {}
+        tipoff_dt = _to_utc(meta.get("tipoff_utc"))
+
+        strictly_prospective = (
+            bool(meta.get("prospective_eligible", False))
+            and not bool(meta.get("retrospective", False))
+            and tipoff_dt is not None
+            and rec[14] is not None
+            and gen_dt is not None
+            and rec[16] is not None
+            and cutoff_dt < tipoff_dt
+            and gen_dt < tipoff_dt
+            and avail_dt < tipoff_dt
+        )
+        if prospective_only and not strictly_prospective:
+            continue
+
+        resolved = _resolve_shadow_game(
+            raw_game_id=raw_gid,
+            game_date=gdate,
+            team_id=tid,
+            opponent_team_id=opp_tid,
+            index=game_index,
+        )
+        dedup_key = (resolved.canonical_matchup_key, pid, stat_key, model_ver)
+        rank_key = (cutoff_dt, avail_dt, 0 if resolved.is_synthetic else 1, run_id)
+
+        actual_map = (
+            player_logs.get((resolved.resolved_game_id, pid), {})
+            if (resolved.resolved_game_id and resolved.is_finalized)
+            else {}
+        )
         actual_val = actual_map.get(stat_key)
+        actual_min = actual_map.get("min")
         active_val = meta.get("active_value")
-        cand_val = float(rec[8])
-        out_rows.append({
-            "run_id": rec[0],
-            "game_id": rec[1],
-            "game_date": rec[2],
-            "player_id": int(rec[3]),
-            "player_name": rec[4],
-            "team_abbreviation": rec[5],
-            "opponent_abbreviation": rec[6],
+        cand_val = float(rec[10])
+
+        item = {
+            "run_id": run_id,
+            "game_id": resolved.resolved_game_id or raw_gid,
+            "raw_game_id": raw_gid,
+            "game_resolution_status": resolved.resolution_status,
+            "game_date": gdate,
+            "player_id": pid,
+            "player_name": rec[6],
+            "team_abbreviation": rec[7],
+            "opponent_abbreviation": rec[8],
             "stat": stat_key,
             "candidate_value": cand_val,
-            "candidate_minutes": float(rec[9]),
+            "candidate_minutes": float(rec[11]),
             "active_value": float(active_val) if active_val is not None else None,
             "delta_candidate_minus_active": (
                 round(cand_val - float(active_val), 2) if active_val is not None else None
             ),
-            "model_id": rec[10],
-            "feature_contract": rec[11],
-            "prediction_cutoff": rec[12].isoformat() if hasattr(rec[12], "isoformat") else str(rec[12]),
-            "prospective_eligible": bool(meta.get("prospective_eligible", False)),
-            "injury_capture_id": rec[13],
+            "model_id": model_ver,
+            "active_model_id": meta.get("active_model_id"),
+            "feature_contract": rec[13],
+            "prediction_cutoff": rec[14].isoformat() if hasattr(rec[14], "isoformat") else str(rec[14]),
+            "tipoff_utc": meta.get("tipoff_utc"),
+            "prospective_eligible": strictly_prospective,
+            "injury_capture_id": rec[17],
             "injury_capture_verified": bool(meta.get("injury_capture_verified", False)),
-            "injury_provenance_status": rec[14],
+            "injury_provenance_status": rec[18],
             "method": meta.get("method"),
             "is_median_not_mean": bool(meta.get("is_median_not_mean", False)),
             "rotation_policy": meta.get("rotation_policy", "raw"),
@@ -565,15 +919,27 @@ def read_shadow_comparisons(
             "availability": meta.get("availability"),
             "role": meta.get("role"),
             "actual_value": float(actual_val) if actual_val is not None else None,
-            "actual_minutes": float(rec[16]) if rec[16] is not None else None,
-        })
+            "actual_minutes": float(actual_min) if actual_min is not None else None,
+            "_sort_ordinal": int(rec[20] or 0),
+        }
+        prev = dedup.get(dedup_key)
+        if prev is None or rank_key > prev[0]:
+            dedup[dedup_key] = (rank_key, item)
+
+    ordered = sorted(
+        (v[1] for v in dedup.values()),
+        key=lambda x: (x["game_date"], x["game_id"], -x["player_id"], -x["_sort_ordinal"]),
+        reverse=True,
+    )[: int(limit)]
+    for item in ordered:
+        item.pop("_sort_ordinal", None)
 
     return {
         "experimental": True,
         "not_included_in_official_picks": True,
         "dedup_rule": DEDUP_RULE,
-        "count": len(out_rows),
-        "rows": out_rows,
+        "count": len(ordered),
+        "rows": ordered,
     }
 
 
@@ -633,6 +999,7 @@ def grade_prospective_shadow(
             r.run_id::VARCHAR,
             r.game_date::VARCHAR,
             r.team_id,
+            r.opponent_team_id,
             s.game_id,
             s.nba_player_id,
             s.stat,
@@ -642,48 +1009,37 @@ def grade_prospective_shadow(
             a.available_at,
             s.injury_capture_id::VARCHAR,
             s.injury_provenance_status,
-            s.intermediate_json,
-            l.min AS actual_min,
-            l.pts AS actual_pts,
-            l.reb AS actual_reb,
-            l.ast AS actual_ast,
-            l.stl AS actual_stl,
-            l.blk AS actual_blk,
-            l.tov AS actual_tov,
-            l.pf AS actual_pf,
-            l.fga AS actual_fga,
-            l.ftm AS actual_ftm
+            s.intermediate_json
         FROM prediction_snapshots s
         JOIN prediction_runs r ON r.run_id = s.run_id
         LEFT JOIN prediction_run_availability a ON a.run_id = r.run_id
-        LEFT JOIN player_game_logs l
-          ON l.game_id = s.game_id AND l.player_id = s.nba_player_id
         WHERE {' AND '.join(where)}
         """,
         params,
     ).fetchall()
 
-    # Check team boxscore completeness per (game_id, team_id)
-    team_totals_rows = con.execute(
-        """
-        SELECT game_id, team_id, SUM(min) AS team_min
-        FROM player_game_logs
-        WHERE season_type = 'Regular Season'
-        GROUP BY game_id, team_id
-        """
-    ).fetchall()
-    team_min_map = {(str(gid), int(tid)): float(tmin or 0.0) for gid, tid, tmin in team_totals_rows}
+    game_index = _build_official_game_index(con)
+    team_min_map: dict[tuple[str, int], float] = game_index["team_min_map"]
+    player_logs: dict[tuple[str, int], dict[str, float | None]] = game_index["player_logs"]
+    games_by_date: dict[str, set[str]] = game_index["games_by_date"]
 
-    # Filter strictly prospective rows & apply deterministic deduplication
+    # Filter strictly prospective rows & apply deterministic canonical deduplication
     excluded_non_prospective = 0
-    dedup_candidates: dict[tuple[str, int, str], tuple[tuple[datetime, datetime, str], tuple[Any, ...]]] = {}
+    dedup_candidates: dict[
+        tuple[str, int, str],
+        tuple[tuple[datetime, datetime, int, str], tuple[Any, ...], dict[str, Any], ResolvedShadowGame],
+    ] = {}
     for rec in raw_rows:
         run_id = str(rec[0])
-        gid, pid, stat = str(rec[3]), int(rec[4]), str(rec[5])
-        cutoff_dt = _to_utc(rec[7])
-        gen_dt = _to_utc(rec[8])
-        avail_dt = _to_utc(rec[9])
-        meta = json.loads(rec[12]) if rec[12] else {}
+        gdate = str(rec[1])[:10] if rec[1] is not None else ""
+        tid = int(rec[2]) if rec[2] is not None else None
+        opp_tid = int(rec[3]) if rec[3] is not None else None
+        raw_gid = str(rec[4] or "")
+        pid, stat = int(rec[5]), str(rec[6])
+        cutoff_dt = _to_utc(rec[8])
+        gen_dt = _to_utc(rec[9])
+        avail_dt = _to_utc(rec[10])
+        meta = json.loads(rec[13]) if rec[13] else {}
         tipoff_dt = _to_utc(meta.get("tipoff_utc"))
 
         is_prospective = (
@@ -701,18 +1057,26 @@ def grade_prospective_shadow(
             excluded_non_prospective += 1
             continue
 
-        # Deterministic selection: latest valid pregame cutoff before tipoff
-        key = (gid, pid, stat)
-        rank_key = (cutoff_dt, avail_dt, run_id)
+        resolved = _resolve_shadow_game(
+            raw_game_id=raw_gid,
+            game_date=gdate,
+            team_id=tid,
+            opponent_team_id=opp_tid,
+            index=game_index,
+        )
+        # Canonical deduplication key unifies synthetic espn_* and official NBA IDs for the same matchup
+        key = (resolved.canonical_matchup_key, pid, stat)
+        rank_key = (cutoff_dt, avail_dt, 0 if resolved.is_synthetic else 1, run_id)
         prev = dedup_candidates.get(key)
         if prev is None or rank_key > prev[0]:
-            dedup_candidates[key] = (rank_key, rec)
+            dedup_candidates[key] = (rank_key, rec, meta, resolved)
 
-    eligible_rows = [item[1] for item in dedup_candidates.values()]
+    eligible_entries = list(dedup_candidates.values())
 
     strata_counts = {
         "pending_game": 0,
         "incomplete_boxscore": 0,
+        "resolution_rejected": 0,
         "played": 0,
         "confirmed_dnp": 0,
         "unknown_absence": 0,
@@ -725,21 +1089,40 @@ def grade_prospective_shadow(
         "with_verified_injury_capture": 0,
         "with_wowy_signal": 0,
     }
+    resolution_counts: dict[str, int] = {}
     seen_pg: set[tuple[str, int]] = set()
     covered_dates: set[str] = set()
+    captured_matchups_by_date: dict[str, set[str]] = {}
+    resolved_games_by_date: dict[str, set[str]] = {}
     by_stat_records: dict[str, list[dict[str, Any]]] = {}
 
-    for rec in eligible_rows:
-        gdate = str(rec[1])
+    for _rank_key, rec, meta, resolved in eligible_entries:
+        gdate = str(rec[1])[:10] if rec[1] is not None else ""
         tid = int(rec[2]) if rec[2] is not None else -1
-        gid, pid, stat = str(rec[3]), int(rec[4]), str(rec[5])
-        pred_val = float(rec[6])
-        inj_status = str(rec[11] or "")
-        meta = json.loads(rec[12]) if rec[12] else {}
-        actual_min = rec[13]
-        team_tot_min = team_min_map.get((gid, tid))
+        pid, stat = int(rec[5]), str(rec[6])
+        pred_val = float(rec[7])
+        inj_status = str(rec[12] or "")
 
-        if team_tot_min is None:
+        is_rejected = resolved.resolution_status in {
+            "ambiguous_game_resolution",
+            "date_mismatch_rejected",
+            "team_mismatch_rejected",
+        }
+        actual_map = (
+            player_logs.get((resolved.resolved_game_id, pid), {})
+            if (resolved.resolved_game_id and resolved.is_finalized and not is_rejected)
+            else {}
+        )
+        actual_min = actual_map.get("min")
+        team_tot_min = (
+            team_min_map.get((resolved.resolved_game_id, tid))
+            if (resolved.resolved_game_id and not is_rejected)
+            else None
+        )
+
+        if is_rejected:
+            outcome_class = "resolution_rejected"
+        elif not resolved.is_finalized or team_tot_min is None:
             outcome_class = "pending_game"
         elif team_tot_min < 235.0:
             outcome_class = "incomplete_boxscore"
@@ -750,9 +1133,14 @@ def grade_prospective_shadow(
         else:
             outcome_class = "unknown_absence"
 
-        if (gid, pid) not in seen_pg:
-            seen_pg.add((gid, pid))
+        pg_key = (resolved.canonical_matchup_key, pid)
+        if pg_key not in seen_pg:
+            seen_pg.add(pg_key)
             covered_dates.add(gdate)
+            captured_matchups_by_date.setdefault(gdate, set()).add(resolved.canonical_matchup_key)
+            if resolved.resolved_game_id and resolved.is_finalized and not is_rejected:
+                resolved_games_by_date.setdefault(gdate, set()).add(resolved.resolved_game_id)
+            resolution_counts[resolved.resolution_status] = resolution_counts.get(resolved.resolution_status, 0) + 1
             strata_counts[outcome_class] += 1
             if meta.get("availability") == "confirmed_out":
                 strata_counts["confirmed_out"] += 1
@@ -768,22 +1156,13 @@ def grade_prospective_shadow(
         if outcome_class != "played":
             continue
 
-        actual_map = {
-            "min": rec[13], "pts": rec[14], "reb": rec[15], "ast": rec[16],
-            "stl": rec[17], "blk": rec[18], "tov": rec[19], "pf": rec[20],
-            "fga": rec[21], "ftm": rec[22],
-        }
-        if all(actual_map[p] is not None for p in ("pts", "reb", "ast")):
-            actual_map["pra"] = actual_map["pts"] + actual_map["reb"] + actual_map["ast"]
-            actual_map["pr"] = actual_map["pts"] + actual_map["reb"]
-            actual_map["pa"] = actual_map["pts"] + actual_map["ast"]
-            actual_map["ra"] = actual_map["reb"] + actual_map["ast"]
         act = actual_map.get(stat)
         if act is None:
             continue
 
         by_stat_records.setdefault(stat, []).append({
             "game_date": gdate,
+            "game_id": resolved.canonical_cluster_id,
             "actual": float(act),
             "candidate": pred_val,
             "active": float(meta["active_value"]) if meta.get("active_value") is not None else np.nan,
@@ -858,6 +1237,32 @@ def grade_prospective_shadow(
         cal_dates = [str(r[0]) for r in cal_rows]
     consecutive_dates = _longest_consecutive_nba_dates(covered_dates, cal_dates)
 
+    # Capture coverage vs scheduled/played official NBA games on finalized dates
+    coverage_by_date: list[dict[str, Any]] = []
+    total_finalized_games = 0
+    total_captured_finalized_games = 0
+    for d in sorted(covered_dates):
+        official_gids = games_by_date.get(d, set())
+        captured_cnt = len(captured_matchups_by_date.get(d, set()))
+        resolved_cnt = len(resolved_games_by_date.get(d, set()))
+        official_cnt = len(official_gids)
+        if official_cnt > 0:
+            total_finalized_games += official_cnt
+            total_captured_finalized_games += min(resolved_cnt, official_cnt)
+        coverage_by_date.append({
+            "game_date": d,
+            "official_games_in_db": official_cnt,
+            "captured_games": captured_cnt,
+            "resolved_games": resolved_cnt,
+            "missed_games": max(0, official_cnt - resolved_cnt) if official_cnt > 0 else 0,
+            "coverage_pct": (
+                round(min(resolved_cnt, official_cnt) / official_cnt * 100.0, 2)
+                if official_cnt > 0
+                else None
+            ),
+            "status": "finalized_date" if official_cnt > 0 else "pending_date",
+        })
+
     total_pg = len(seen_pg)
     evaluable_pg = strata_counts["played"] + strata_counts["confirmed_dnp"] + strata_counts["unknown_absence"]
     return {
@@ -874,10 +1279,25 @@ def grade_prospective_shadow(
         "counts": {
             "raw_snapshots": len(raw_rows),
             "excluded_non_prospective_snapshots": excluded_non_prospective,
-            "deduplicated_prospective_snapshots": len(eligible_rows),
+            "deduplicated_prospective_snapshots": len(eligible_entries),
             "captured_player_games": total_pg,
             "pending_settlement_player_games": strata_counts["pending_game"] + strata_counts["incomplete_boxscore"],
+            "resolution_rejected_player_games": strata_counts["resolution_rejected"],
             "evaluable_player_games": evaluable_pg,
+        },
+        "resolution_diagnostics": resolution_counts,
+        "capture_coverage": {
+            "finalized_dates_count": sum(1 for item in coverage_by_date if item["status"] == "finalized_date"),
+            "pending_dates_count": sum(1 for item in coverage_by_date if item["status"] == "pending_date"),
+            "official_games_on_finalized_dates": total_finalized_games,
+            "captured_games_on_finalized_dates": total_captured_finalized_games,
+            "missed_games_on_finalized_dates": max(0, total_finalized_games - total_captured_finalized_games),
+            "game_capture_coverage_pct": (
+                round(total_captured_finalized_games / total_finalized_games * 100.0, 2)
+                if total_finalized_games > 0
+                else None
+            ),
+            "by_date": coverage_by_date,
         },
         "progress": {
             "observed_distinct_dates": len(covered_dates),
@@ -1019,6 +1439,9 @@ def capture_slate_shadow_predictions(
                 "players_count": len(players),
             })
 
+    captured_game_ids = {t["game_id"] for t in team_results if t.get("persisted")}
+    eligible_game_ids = {t["game_id"] for t in team_results}
+    scheduled_count = len(games)
     return {
         "experimental": True,
         "not_included_in_official_picks": True,
@@ -1027,6 +1450,12 @@ def capture_slate_shadow_predictions(
         "game_date": game_date_str[:10],
         "captured_runs": captured_runs,
         "teams_processed": len(team_results),
+        "scheduled_games_in_slate": scheduled_count,
+        "eligible_games_in_slate": len(eligible_game_ids),
+        "captured_games_count": len(captured_game_ids),
+        "capture_coverage_pct": (
+            round(len(eligible_game_ids) / scheduled_count * 100.0, 2) if scheduled_count > 0 else 0.0
+        ),
         "skipped_games": skipped_games,
         "injury_capture_id": injury_capture_id,
         "injury_report_players": len(by_name),

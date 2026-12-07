@@ -136,6 +136,57 @@ def sync_finished_games_from_cdn(
                 elif p_gdate is not None and p_gdate <= today_nba:
                     has_synthetic_pending_on_missing_date = True
 
+        # Also include unresolved shadow_candidate prediction runs (official numeric IDs or synthetic espn_* IDs)
+        has_pred_runs = con.execute(
+            """
+            SELECT COUNT(*) FROM information_schema.tables
+            WHERE table_name = 'prediction_runs'
+            """
+        ).fetchone()
+        if has_pred_runs and int(has_pred_runs[0]) > 0:
+            shadow_rows = con.execute(
+                """
+                SELECT DISTINCT r.game_id, r.game_date, r.team_id, r.opponent_team_id
+                FROM prediction_runs r
+                WHERE r.source = 'shadow_candidate'
+                  AND r.game_date IS NOT NULL
+                  AND r.game_date <= ?
+                """,
+                [today_nba],
+            ).fetchall()
+            for sgid_raw, sgdate, stid, sopp_id in shadow_rows:
+                sg = str(sgid_raw or "").strip()
+                if sg and sg.isdigit():
+                    candidate_ids.add(sg)
+                else:
+                    # Synthetic (e.g. espn_*) or missing game_id: check whether the team's game on
+                    # that exact date is already finalized in `games`; if not, trigger CDN gap-fill.
+                    finalized_match = None
+                    if stid is not None and sopp_id is not None:
+                        finalized_match = con.execute(
+                            """
+                            SELECT 1 FROM games
+                            WHERE game_date = ?
+                              AND ((home_team_id = ? AND away_team_id = ?) OR (home_team_id = ? AND away_team_id = ?))
+                              AND home_pts IS NOT NULL AND away_pts IS NOT NULL AND (home_pts + away_pts) > 0
+                            LIMIT 1
+                            """,
+                            [sgdate, int(stid), int(sopp_id), int(sopp_id), int(stid)],
+                        ).fetchone()
+                    elif stid is not None:
+                        finalized_match = con.execute(
+                            """
+                            SELECT 1 FROM games
+                            WHERE game_date = ?
+                              AND (home_team_id = ? OR away_team_id = ?)
+                              AND home_pts IS NOT NULL AND away_pts IS NOT NULL AND (home_pts + away_pts) > 0
+                            LIMIT 1
+                            """,
+                            [sgdate, int(stid), int(stid)],
+                        ).fetchone()
+                    if finalized_match is None:
+                        has_synthetic_pending_on_missing_date = True
+
         # 2. Include finished games currently on the NBA live scoreboard
         live_final_ids = _discover_live_final_game_ids()
         for gid in live_final_ids:

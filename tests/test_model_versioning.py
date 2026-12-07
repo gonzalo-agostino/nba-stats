@@ -151,11 +151,11 @@ def test_shadow_mode_persists_in_pit_history_grades_strata_and_serves_readonly_a
     sim = WhatIfSimulator(settings=settings, features_config=features)
     cand_entry = load_registry().get_model("lgbm-v1-phase14-20261123")
 
-    cutoff = datetime(2025, 12, 5, 14, 0, tzinfo=UTC)
+    cutoff = datetime(2025, 12, 7, 14, 0, tzinfo=UTC)
     tipoff = cutoff + timedelta(hours=4)
     context = PregameContext(
         game_id="G0018",
-        boundary=HistoryBoundary.build("2025-12-05", cutoff),
+        boundary=HistoryBoundary.build("2025-12-07", cutoff),
         season="2025-26",
         team_id=1,
         opponent_id=2,
@@ -207,7 +207,7 @@ def test_shadow_mode_persists_in_pit_history_grades_strata_and_serves_readonly_a
         later_cutoff = cutoff + timedelta(hours=1)
         ctx_later = PregameContext(
             game_id="G0018",
-            boundary=HistoryBoundary.build("2025-12-05", later_cutoff),
+            boundary=HistoryBoundary.build("2025-12-07", later_cutoff),
             season="2025-26",
             team_id=1,
             opponent_id=2,
@@ -234,7 +234,7 @@ def test_shadow_mode_persists_in_pit_history_grades_strata_and_serves_readonly_a
         post_cutoff = tipoff + timedelta(hours=1)
         ctx_post = PregameContext(
             game_id="G0018",
-            boundary=HistoryBoundary.build("2025-12-05", post_cutoff),
+            boundary=HistoryBoundary.build("2025-12-07", post_cutoff),
             season="2025-26",
             team_id=1,
             opponent_id=2,
@@ -481,3 +481,269 @@ def test_shadow_capture_endpoint_downloads_loads_and_persists_without_modifying_
             "SELECT pick_id, status, projected_value, edge FROM tracked_picks"
         ).fetchall()
         assert picks == [("official-pick-1", "PENDING", 21.0, 1.5)]
+
+
+def test_shadow_canonical_resolution_dedup_fail_closed_and_coverage(tmp_path: Path) -> None:
+    """Verify ESPN->NBA canonical resolution, cross-ID deduplication, fail-closed guards, and coverage."""
+    from nba_stats.data.prediction_history import (
+        append_prediction_run,
+        deterministic_prediction_id,
+        publish_prediction_availability,
+    )
+    from nba_stats.data.schema import init_schema
+
+    db_path = tmp_path / "shadow_res.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        init_schema(con)
+        create_prediction_history(con)
+
+        # Two official finalized games on 2026-12-05 (teams 1 vs 2, and 3 vs 4 — game 2 is missed in shadow!)
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES
+              ('0022601201', '2026-27', 'Regular Season', DATE '2026-12-05', 1, 2, 110, 102),
+              ('0022601202', '2026-27', 'Regular Season', DATE '2026-12-05', 3, 4, 98, 95),
+              -- Rescheduled / mismatched date game
+              ('0022601299', '2026-27', 'Regular Season', DATE '2026-12-06', 1, 2, 115, 108)
+            """
+        )
+        # Complete boxscore (>= 235 min) for team 1 in 0022601201
+        con.execute(
+            """
+            INSERT INTO player_game_logs (
+                game_id, season, season_type, game_date, player_id, player_name, team_id, opp_team_id,
+                is_home, wl, min, pts, reb, ast, stl, blk, tov, pf, fga, ftm
+            ) VALUES
+              ('0022601201', '2026-27', 'Regular Season', DATE '2026-12-05', 101, 'Star Center', 1, 2, TRUE, 'W', 120.0, 24.0, 8.0, 6.0, 1.0, 1.0, 2.0, 2.0, 18.0, 4.0),
+              ('0022601201', '2026-27', 'Regular Season', DATE '2026-12-05', 102, 'Guard Sidekick', 1, 2, TRUE, 'W', 120.0, 14.0, 4.0, 3.0, 1.0, 0.0, 1.0, 2.0, 11.0, 2.0)
+            """
+        )
+
+        tipoff = datetime(2026, 12, 6, 0, 30, tzinfo=UTC)
+        early_cutoff = datetime(2026, 12, 5, 15, 0, tzinfo=UTC)
+        later_cutoff = datetime(2026, 12, 5, 22, 0, tzinfo=UTC)
+        model_id = "lgbm-v1-phase14-20261123"
+
+        def _insert_shadow_run(
+            run_id: str,
+            raw_game_id: str,
+            game_date_str: str,
+            team_id: int,
+            opp_id: int,
+            cutoff_dt: datetime,
+            cand_pts: float,
+            active_pts: float,
+        ) -> None:
+            meta = {
+                "experimental": True,
+                "not_included_in_official_picks": True,
+                "model_id": model_id,
+                "active_model_id": "legacy-prod-20261126",
+                "rotation_policy": "raw",
+                "prospective_eligible": True,
+                "retrospective": False,
+                "tipoff_utc": tipoff.isoformat(),
+                "active_value": active_pts,
+                "method": "lgbm_v1",
+            }
+            run_row = {
+                "run_id": run_id,
+                "storage_repo": None,
+                "source": "shadow_candidate",
+                "game_id": raw_game_id,
+                "game_date": game_date_str,
+                "team_id": team_id,
+                "opponent_team_id": opp_id,
+                "prediction_cutoff": cutoff_dt,
+                "generated_at": cutoff_dt,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "config_json": json.dumps(meta),
+                "injury_capture_id": None,
+                "injury_provenance_status": "missing_reference",
+                "injury_context_json": "{}",
+                "completeness": "partial",
+                "missing_reasons_json": "[]",
+            }
+            snap = {
+                "prediction_id": deterministic_prediction_id(run_id, 1),
+                "run_id": run_id,
+                "snapshot_ordinal": 1,
+                "storage_repo": None,
+                "game_id": raw_game_id,
+                "nba_player_id": 101,
+                "player_name": "Star Center",
+                "team_abbreviation": "AAA",
+                "opponent_abbreviation": "BBB",
+                "stat": "pts",
+                "projected_value": cand_pts,
+                "projected_minutes": 34.0,
+                "intermediate_json": json.dumps(meta),
+                "prediction_cutoff": cutoff_dt,
+                "generated_at": cutoff_dt,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "features_json": "{}",
+                "injury_capture_id": None,
+                "injury_observation_ordinal": None,
+                "injury_provenance_status": "missing_reference",
+                "completeness": "partial",
+                "missing_reasons_json": "[]",
+            }
+            assert append_prediction_run(con, run_row, [snap]) is True
+            publish_prediction_availability(con, cutoff_dt, run_ids=[run_id])
+
+        # 1. Early morning capture with synthetic espn_* ID (should resolve & later be superseded by official cutoff)
+        _insert_shadow_run(
+            "11111111-1111-4111-8111-111111111111",
+            "espn_401937103",
+            "2026-12-05",
+            1,
+            2,
+            early_cutoff,
+            cand_pts=21.0,
+            active_pts=19.0,
+        )
+        # Verify synthetic ESPN capture resolves on its own before official capture arrives
+        grade_espn_only = grade_prospective_shadow(con, model_id, bootstrap_replicas=50)
+        assert grade_espn_only["strata_counts"]["played"] == 1
+        assert grade_espn_only["resolution_diagnostics"]["synthetic_resolved_by_matchup"] == 1
+        assert grade_espn_only["capture_coverage"]["official_games_on_finalized_dates"] == 2
+        assert grade_espn_only["capture_coverage"]["captured_games_on_finalized_dates"] == 1
+        assert grade_espn_only["capture_coverage"]["missed_games_on_finalized_dates"] == 1
+        assert grade_espn_only["capture_coverage"]["game_capture_coverage_pct"] == 50.0
+
+        cmp_espn = read_shadow_comparisons(con, model_id=model_id, stat="pts")
+        assert cmp_espn["count"] == 1
+        assert cmp_espn["rows"][0]["game_id"] == "0022601201"
+        assert cmp_espn["rows"][0]["raw_game_id"] == "espn_401937103"
+        assert cmp_espn["rows"][0]["actual_value"] == 24.0
+
+        # 2. Later capture with official game_id for the EXACT SAME matchup -> must deduplicate to 1 row!
+        _insert_shadow_run(
+            "22222222-2222-4222-8222-222222222222",
+            "0022601201",
+            "2026-12-05",
+            1,
+            2,
+            later_cutoff,
+            cand_pts=23.5,
+            active_pts=20.0,
+        )
+        grade_dedup = grade_prospective_shadow(con, model_id, bootstrap_replicas=50)
+        assert grade_dedup["counts"]["captured_player_games"] == 1
+        assert grade_dedup["strata_counts"]["played"] == 1
+        assert grade_dedup["metrics_played"]["pts"]["methods"]["candidate"]["mae"] == pytest.approx(0.5, abs=1e-4)
+
+        # 3. Fail-closed checks: date mismatch (0022601299 played on 12-06, run says 12-05) & team mismatch
+        _insert_shadow_run(
+            "33333333-3333-4333-8333-333333333333",
+            "0022601299",
+            "2026-12-05",
+            5,
+            6,
+            later_cutoff,
+            cand_pts=18.0,
+            active_pts=18.0,
+        )
+        _insert_shadow_run(
+            "44444444-4444-4444-8444-444444444444",
+            "espn_mismatch",
+            "2026-12-05",
+            1,
+            99,
+            later_cutoff,
+            cand_pts=18.0,
+            active_pts=18.0,
+        )
+        grade_fail_closed = grade_prospective_shadow(con, model_id, bootstrap_replicas=50)
+        assert grade_fail_closed["strata_counts"]["played"] == 1
+        assert grade_fail_closed["strata_counts"]["resolution_rejected"] == 2
+        assert grade_fail_closed["resolution_diagnostics"]["date_mismatch_rejected"] == 1
+        assert grade_fail_closed["resolution_diagnostics"]["team_mismatch_rejected"] == 1
+        # Append-only history untouched: original espn_401937103 row still preserved verbatim
+        raw_espn_count = con.execute(
+            "SELECT COUNT(*) FROM prediction_runs WHERE game_id = 'espn_401937103'"
+        ).fetchone()[0]
+        assert raw_espn_count == 1
+    finally:
+        con.close()
+
+
+def test_props_snapshot_hook_uses_get_injuries_and_records_shadow_observability(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify /api/v1/props/snapshot calls InjuryService.get_injuries and exposes shadow capture telemetry."""
+    from nba_stats.api.injuries import InjuryService
+    from nba_stats.api.odds import OddsService
+    from nba_stats.api.security import create_access_token
+    from nba_stats.data.schema import init_schema
+
+    auth_secret = "snapshot-hook-observability-secret-123456"
+    settings = Settings(
+        project_root=tmp_path,
+        nba_stats_data_dir=tmp_path / "data",
+        nba_stats_artifacts_dir=tmp_path / "artifacts",
+        app_env="test",
+        auth_password="test-password",
+        auth_token_secret=auth_secret,
+        cron_api_token="test-cron-token-1234567890",
+        hf_dataset_repo="",
+        hf_token="",
+        storage_write_enabled=True,
+        storage_require_remote_durability=False,
+    )
+    settings.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(settings.duckdb_path)) as con:
+        init_schema(con)
+        create_prediction_history(con)
+
+    get_injuries_calls: list[bool] = []
+
+    def _fake_get_injuries(self: InjuryService, force_refresh: bool = False) -> dict[str, object]:
+        get_injuries_calls.append(force_refresh)
+        return {"by_name": {}, "by_team": {}, "history_provenance": {}}
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(InjuryService, "get_injuries", _fake_get_injuries)
+    monkeypatch.setattr(
+        OddsService,
+        "snapshot_and_track_picks",
+        lambda self, *_args, **_kwargs: {"game_date": "2026-12-07", "picks_registered": 0},
+    )
+    monkeypatch.setattr(
+        "nba_stats.api.app.WhatIfSimulator",
+        lambda *args, **kwargs: SimpleNamespace(),
+    )
+
+    app = create_app(settings=settings, enable_scheduler=False)
+    token, _, _ = create_access_token(auth_secret, ttl_minutes=60)
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as client:
+        resp = client.post("/api/v1/props/snapshot?game_date=2026-12-07", headers=headers)
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        # Must have invoked InjuryService.get_injuries (not missing get_today_injuries)
+        assert get_injuries_calls == [False]
+        # Candidate artifacts aren't staged in tmp_path, so error is captured with explicit observability
+        assert body["shadow_capture"]["ok"] is False
+        assert body["shadow_capture"]["reason"] == "shadow_capture_error"
+        assert body["shadow_capture"]["error_type"] == "FileNotFoundError"
+
+        usage = client.get("/api/v1/usage/status", headers=headers)
+        assert usage.status_code == 200
+        obs = usage.json()["shadow_capture"]
+        assert obs["total_attempts"] == 1
+        assert obs["total_failures"] == 1
+        assert obs["last_trigger"] == "props_snapshot"
+        assert obs["last_error_type"] == "FileNotFoundError"
+
+        grade = client.get("/api/v1/models/shadow/grade", headers=headers)
+        assert grade.status_code == 200
+        assert grade.json()["capture_observability"]["last_error_type"] == "FileNotFoundError"

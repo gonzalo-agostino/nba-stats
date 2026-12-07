@@ -207,6 +207,62 @@ def create_app(
         )
 
     _init_lock = threading.Lock()
+    _shadow_telemetry_lock = threading.Lock()
+    _shadow_capture_telemetry: dict[str, Any] = {
+        "total_attempts": 0,
+        "total_successes": 0,
+        "total_failures": 0,
+        "consecutive_failures": 0,
+        "last_attempt_at": None,
+        "last_trigger": None,
+        "last_status": None,
+        "last_game_date": None,
+        "last_captured_runs": 0,
+        "last_scheduled_games": 0,
+        "last_skipped_games": 0,
+        "last_error_type": None,
+        "last_error_message": None,
+    }
+
+    def _record_shadow_capture_event(
+        *,
+        trigger: str,
+        game_date_str: str,
+        status: str,
+        summary: dict[str, Any] | None = None,
+        error: Exception | None = None,
+    ) -> None:
+        from nba_stats.data.storage import sanitize_error_message
+
+        now_iso = datetime.now(UTC).isoformat()
+        with _shadow_telemetry_lock:
+            _shadow_capture_telemetry["total_attempts"] += 1
+            _shadow_capture_telemetry["last_attempt_at"] = now_iso
+            _shadow_capture_telemetry["last_trigger"] = trigger
+            _shadow_capture_telemetry["last_status"] = status
+            _shadow_capture_telemetry["last_game_date"] = game_date_str[:10]
+            if status == "error":
+                _shadow_capture_telemetry["total_failures"] += 1
+                _shadow_capture_telemetry["consecutive_failures"] += 1
+                _shadow_capture_telemetry["last_captured_runs"] = 0
+                _shadow_capture_telemetry["last_scheduled_games"] = 0
+                _shadow_capture_telemetry["last_skipped_games"] = 0
+                _shadow_capture_telemetry["last_error_type"] = type(error).__name__ if error else "RuntimeError"
+                _shadow_capture_telemetry["last_error_message"] = (
+                    sanitize_error_message(str(error)) if error else "Shadow capture failed"
+                )
+            else:
+                _shadow_capture_telemetry["total_successes"] += 1
+                _shadow_capture_telemetry["consecutive_failures"] = 0
+                _shadow_capture_telemetry["last_captured_runs"] = int((summary or {}).get("captured_runs", 0))
+                _shadow_capture_telemetry["last_scheduled_games"] = int((summary or {}).get("scheduled_games_in_slate", 0))
+                _shadow_capture_telemetry["last_skipped_games"] = len((summary or {}).get("skipped_games") or [])
+                _shadow_capture_telemetry["last_error_type"] = None
+                _shadow_capture_telemetry["last_error_message"] = None
+
+    def _get_shadow_capture_telemetry() -> dict[str, Any]:
+        with _shadow_telemetry_lock:
+            return dict(_shadow_capture_telemetry)
 
     def _get_simulator() -> WhatIfSimulator:
         if state["simulator"] is None:
@@ -322,7 +378,43 @@ def create_app(
             if row and row[0] is not None:
                 max_pending = str(row[0])[:10]
                 recent_cutoff = (today_et - timedelta(days=7)).isoformat()
-                return latest is None or max_pending >= latest or max_pending >= recent_cutoff
+                if latest is None or max_pending >= latest or max_pending >= recent_cutoff:
+                    return True
+            with _connect_db() as con:
+                has_pred_runs = con.execute(
+                    "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'prediction_runs'"
+                ).fetchone()
+                if has_pred_runs and int(has_pred_runs[0]) > 0:
+                    recent_cutoff_dt = today_et - timedelta(days=7)
+                    shadow_row = con.execute(
+                        """
+                        SELECT MAX(r.game_date)
+                        FROM prediction_runs r
+                        WHERE r.source = 'shadow_candidate'
+                          AND r.game_date BETWEEN ? AND ?
+                          AND NOT EXISTS (
+                              SELECT 1 FROM games g
+                              WHERE g.game_date = r.game_date
+                                AND g.home_pts IS NOT NULL
+                                AND g.away_pts IS NOT NULL
+                                AND (g.home_pts + g.away_pts) > 0
+                                AND (
+                                    g.game_id = r.game_id
+                                    OR (
+                                        r.team_id IS NOT NULL
+                                        AND r.opponent_team_id IS NOT NULL
+                                        AND (
+                                            (g.home_team_id = r.team_id AND g.away_team_id = r.opponent_team_id)
+                                            OR (g.home_team_id = r.opponent_team_id AND g.away_team_id = r.team_id)
+                                        )
+                                    )
+                                )
+                          )
+                        """,
+                        [recent_cutoff_dt, today_et],
+                    ).fetchone()
+                    if shadow_row and shadow_row[0] is not None:
+                        return True
         except duckdb.Error:
             return False
         return False
@@ -684,6 +776,7 @@ def create_app(
                 "synced_generation": storage_snap.get("synced_generation"),
                 "has_pending_changes": storage_snap.get("has_pending_changes"),
             },
+            "shadow_capture": _get_shadow_capture_telemetry(),
         }
 
     @app.post(
@@ -872,17 +965,39 @@ def create_app(
                 op_gen = hf_sync.mark_dirty("props_snapshot", critical=True)
 
             shadow_summary: dict[str, Any] | None = None
+            shadow_date_str = str(result.get("game_date") or game_date or _now_nba_et().date().isoformat())[:10]
             try:
                 shadow_summary = _run_shadow_capture_for_date(
-                    game_date_str=str(result.get("game_date") or game_date or _now_nba_et().date().isoformat()),
-                    injury_context=state["injury_service"].get_today_injuries(force_refresh=False),
+                    game_date_str=shadow_date_str,
+                    injury_context=state["injury_service"].get_injuries(force_refresh=False),
+                )
+                status_label = "skipped" if shadow_summary.get("skipped") else "ok"
+                _record_shadow_capture_event(
+                    trigger="props_snapshot",
+                    game_date_str=shadow_date_str,
+                    status=status_label,
+                    summary=shadow_summary,
                 )
                 if shadow_summary and shadow_summary.get("captured_runs", 0) > 0:
                     shadow_gen = hf_sync.mark_dirty("shadow_capture", critical=False)
                     op_gen = max(op_gen or 0, shadow_gen)
             except Exception as exc:
-                logger.warning("Non-blocking shadow capture skipped during snapshot: %s", exc)
-                shadow_summary = {"skipped": True, "reason": "shadow_unavailable"}
+                logger.exception(
+                    "Non-blocking shadow capture failed during props_snapshot for %s",
+                    shadow_date_str,
+                )
+                _record_shadow_capture_event(
+                    trigger="props_snapshot",
+                    game_date_str=shadow_date_str,
+                    status="error",
+                    error=exc,
+                )
+                shadow_summary = {
+                    "ok": False,
+                    "skipped": True,
+                    "reason": "shadow_capture_error",
+                    "error_type": type(exc).__name__,
+                }
 
             persistence = _confirm_durable_sync(
                 commit_message=f"API snapshot ({result.get('game_date')})",
@@ -2592,7 +2707,28 @@ def create_app(
         try:
             summary = _run_shadow_capture_for_date(game_date_str=ref_date, model_id=model_id)
         except FileNotFoundError as exc:
+            _record_shadow_capture_event(
+                trigger="manual_capture",
+                game_date_str=ref_date,
+                status="error",
+                error=exc,
+            )
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Manual shadow capture failed for %s", ref_date)
+            _record_shadow_capture_event(
+                trigger="manual_capture",
+                game_date_str=ref_date,
+                status="error",
+                error=exc,
+            )
+            raise
+        _record_shadow_capture_event(
+            trigger="manual_capture",
+            game_date_str=ref_date,
+            status="skipped" if summary.get("skipped") else "ok",
+            summary=summary,
+        )
         op_gen = None
         if summary.get("captured_runs", 0) > 0:
             op_gen = hf_sync.mark_dirty("shadow_capture", critical=False)
@@ -2611,6 +2747,7 @@ def create_app(
         game_date: str | None = None,
         model_id: str | None = None,
         stat: str | None = None,
+        prospective_only: bool = False,
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
         """Read-only experimental shadow predictions vs active model (never mixed with official picks)."""
@@ -2625,7 +2762,12 @@ def create_app(
             }
         with _connect_db() as con:
             return read_shadow_comparisons(
-                con, game_date=game_date, model_id=model_id, stat=stat, limit=limit
+                con,
+                game_date=game_date,
+                model_id=model_id,
+                stat=stat,
+                prospective_only=prospective_only,
+                limit=limit,
             )
 
     @app.get(
@@ -2644,15 +2786,21 @@ def create_app(
         registry = load_registry()
         target_id = model_id or (registry.shadow_model_ids[0] if registry.shadow_model_ids else registry.active_model_id)
         if not cfg.duckdb_path.exists():
-            return {"model_id": target_id, "counts": {"captured_player_games": 0}}
+            return {
+                "model_id": target_id,
+                "counts": {"captured_player_games": 0},
+                "capture_observability": _get_shadow_capture_telemetry(),
+            }
         with _connect_db() as con:
-            return grade_prospective_shadow(
+            payload = grade_prospective_shadow(
                 con,
                 target_id,
                 window_start_date=window_start_date,
                 window_end_date=window_end_date,
                 bootstrap_replicas=500,
             )
+            payload["capture_observability"] = _get_shadow_capture_telemetry()
+            return payload
 
     @app.post(
         "/api/v1/chat",
