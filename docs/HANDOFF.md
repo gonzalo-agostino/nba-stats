@@ -1,8 +1,29 @@
 # Handoff — Estado Actual del Proyecto
 
-> **Última actualización:** 2026-12-04 (UTC-3)
-> **Rama activa de trabajo:** `feat/ml-probability-calibration`, desde `main` @ `3d86973`
+> **Última actualización:** 2026-12-07 (UTC-3)
+> **Rama integrada:** `feat/shadow-evaluation-dashboard` → `main` (sobre `3d5c7f4`)
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
+
+## Dashboard de Evaluación Prospectiva Activo vs Sombra (`shadow-eval-v1`)
+
+**Implementado, validado offline y aprobado en CI (4/4 verde, run `47840097912`) en `feat/shadow-evaluation-dashboard`, integrado en `main` (2026-12-07 ART).** Sin modificar el modelo activo (`legacy-prod-20261126`), sin autopromoción, sin consumo de APIs pagas y sin alterar producción ni tablas append-only.
+
+- **Etapa 1 — Integridad de captura y resolución (`79ed081`):**
+  - Corregido el hook automático de `/api/v1/props/snapshot` en `src/nba_stats/api/app.py` (`InjuryService.get_injuries(force_refresh=False)` en lugar del inexistente `get_today_injuries`), con observabilidad estructurada expuesta en `/api/v1/usage/status` y `/api/v1/models/shadow/grade`.
+  - Implementada resolución canónica *fail-closed* de `game_id` sintéticos (`espn_*`) a IDs oficiales NBA por fecha y enfrentamiento exactos sin mutar historial append-only, más deduplicación por enfrentamiento canónico y auditoría de cobertura contra partidos oficiales (`capture_coverage`).
+  - Incorporado backfill de corridas sombra pendientes en `src/nba_stats/data/cdn_sync.py` (integrado con descubrimiento oficial `scheduleLeagueV2` de `origin/main`) y `_has_ungraded_recent_picks()`.
+- **Etapa 2 — Protocolo estadístico `shadow-eval-v1` (`3ae5ad7`):**
+  - Separación estricta de experimentos por `(active_model_id, candidate_model_id, rotation_policy, protocol_version)`.
+  - Bootstrap emparejado agrupado por partido (`game_id`, `2.000` réplicas, semilla `20261204`, IC 95 %), control de comparaciones múltiples **Holm-Bonferroni** sobre las 8 stats core, umbral práctico configurable del `2,0 %` MAE, agregación global exclusivamente mediante **mejora relativa ponderada (%)** sin mezclar escalas, conteo de victorias/derrotas/empates, serie temporal acumulada y bloque condicional de calibración Over/Under reutilizando `src/nba_stats/ml/calibration.py`.
+  - Diferenciación explícita entre seguimiento exploratorio diario y evaluación formal (`preliminary`: ≥10 part. / ≥100 obs.; `formal` por stat: ≥30 part. / ≥300 obs.; `global formal`: ≥14 jornadas consecutivas y ≥2.000 player-games evaluables).
+- **Etapa 3 — Dashboard en frontend (`3bd2832`):**
+  - Renovada la pestaña **Sombra** (`ShadowCompareView.tsx` + gráfico SVG nativo `ShadowCumulativeChart.tsx` + tipos `api.ts`) con estado de evaluación (4 estados), barras de progreso, conteos y cobertura, mejora relativa ponderada, detalle por estadística, evolución temporal, V/D/E, bloque Over/Under condicional e inspección individual.
+- **Evidencia comprobada sobre copia aislada de HF (`d1ef6a6d`, `40.120.320` B, SHA-256 `59d871ab...`, 25 tablas PASS):**
+  - `240` player-games prospectivos deduplicados (`80` pendientes del `2026-12-07` con `espn_*`, `160` resueltos en `8` partidos / `2` jornadas, `136` jugados emparejados), cobertura `8/9` (`88,89 %`), mejora relativa ponderada exploratoria `+2,80 %` (`IC 95 % [+1,01 %, +4,74 %]`), estado formal **`insufficient_sample`** (`2/14` jornadas, `160/2.000` player-games).
+  - Probabilidades Over/Under: `available = false` en los modelos puntuales actuales; requisitos para experimento independiente con `lgbm-v1-prob-phase17-20261123` documentados en el informe.
+  - **Incidencia independiente (`RISK-07`):** `6.260/6.260` filas de `injury_observations` tienen `team_abbreviation = NULL`, dejando `wowy_signal_coverage = 0,0 %`; registrada en `docs/AUDIT.md` para etapa posterior sin modificar el modelo activo.
+- **Informe técnico completo:** [docs/reports/2026-12-07-shadow-evaluation-dashboard.md](reports/2026-12-07-shadow-evaluation-dashboard.md).
+- **Pendiente operativo:** despliegue coordinado de backend Cloud Run pendiente de autorización explícita (el frontend PWA en Vercel despliega automáticamente al integrar en `main`).
 
 ## Cierre operativo de fases 0 y 1 — 2026-12-05 ART
 

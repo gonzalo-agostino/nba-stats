@@ -867,6 +867,10 @@ export interface PropsSnapshotResponse {
 export interface ShadowCaptureResponse {
   captured_runs?: number;
   teams_processed?: number;
+  scheduled_games_in_slate?: number;
+  eligible_games_in_slate?: number;
+  captured_games_count?: number;
+  capture_coverage_pct?: number;
   skipped_games?: { game_id: string; reason: string }[];
   reason?: string;
   persistence?: PersistenceConfirmation;
@@ -1486,6 +1490,8 @@ export function sendChatMessages(
 export interface ShadowComparisonRow {
   run_id: string;
   game_id: string;
+  raw_game_id?: string;
+  game_resolution_status?: string;
   game_date: string;
   player_id: number;
   player_name: string;
@@ -1497,8 +1503,10 @@ export interface ShadowComparisonRow {
   active_value: number | null;
   delta_candidate_minus_active: number | null;
   model_id: string;
+  active_model_id?: string | null;
   feature_contract: string;
   prediction_cutoff: string;
+  tipoff_utc?: string | null;
   prospective_eligible: boolean;
   injury_capture_verified: boolean;
   method: string | null;
@@ -1516,6 +1524,277 @@ export interface ShadowCompareResponse {
   rows: ShadowComparisonRow[];
 }
 
+export type ShadowEvaluationStatus =
+  | "insufficient_sample"
+  | "inconclusive"
+  | "candidate_superior"
+  | "candidate_inferior";
+
+export type ShadowEvaluationStage = "insufficient" | "preliminary" | "formal";
+
+export interface ShadowExperimentCohort {
+  active_model_id: string;
+  candidate_model_id: string;
+  rotation_policy: string;
+  protocol_version: string;
+  prospective_snapshots: number;
+  latest_cutoff: string;
+}
+
+export interface ShadowModelMetricBlock {
+  mae: number;
+  mae_ci95: [number, number] | null;
+  rmse: number;
+  bias: number;
+}
+
+export interface ShadowByStatItem {
+  stat: string;
+  is_core: boolean;
+  is_flagship: boolean;
+  policy_method: string;
+  n_played_total: number;
+  n_paired: number;
+  n_games: number;
+  n_dates: number;
+  active: ShadowModelMetricBlock | null;
+  candidate: ShadowModelMetricBlock | null;
+  comparison: {
+    delta_mae: number;
+    delta_mae_ci95: [number, number] | null;
+    improvement_mae_pct: number | null;
+    improvement_mae_pct_ci95: [number, number] | null;
+    delta_rmse: number;
+    delta_rmse_ci95: [number, number] | null;
+    improvement_rmse_pct: number | null;
+    delta_abs_bias: number;
+    ci_valid: boolean;
+    cluster_unit: string;
+  } | null;
+  head_to_head: {
+    candidate_wins: number;
+    active_wins: number;
+    ties: number;
+    candidate_win_rate_excl_ties_pct: number | null;
+    candidate_win_rate_all_pct: number;
+  } | null;
+  p_value_two_sided: number | null;
+  p_value_holm: number | null;
+  p_value_holm_all_stats?: number | null;
+  multiple_testing_family?: string;
+  evaluation_stage: ShadowEvaluationStage;
+  evaluation_status: ShadowEvaluationStatus;
+  status_reason: string;
+}
+
+export interface ShadowCumulativePoint {
+  game_date: string;
+  n_games_day: number;
+  n_rows_day: number;
+  n_games_cum: number;
+  n_rows_cum: number;
+  active_mae_cum: number;
+  candidate_mae_cum: number;
+  delta_mae_cum: number;
+  improvement_mae_pct_cum: number | null;
+  active_bias_cum: number;
+  candidate_bias_cum: number;
+  candidate_wins_cum: number;
+  active_wins_cum: number;
+  ties_cum: number;
+}
+
+export interface ShadowCoreEvolutionPoint {
+  game_date: string;
+  n_games_cum: number;
+  n_player_games_cum: number;
+  weighted_improvement_mae_pct_cum: number;
+  stats_included: string[];
+}
+
+export interface ShadowReliabilityBin {
+  bin: string;
+  n: number;
+  mean_pred: number | null;
+  empirical_rate: number | null;
+  gap: number | null;
+}
+
+export interface ShadowCalibrationBlock {
+  n: number;
+  n_dates?: number;
+  base_rate?: number;
+  mean_pred_prob?: number;
+  prob_bias?: number;
+  brier?: number;
+  brier_ci95?: [number, number] | null;
+  log_loss?: number;
+  log_loss_ci95?: [number, number] | null;
+  ece_10bin?: number;
+  calibration_slope?: number | null;
+  calibration_intercept?: number | null;
+  reliability_bins?: ShadowReliabilityBin[];
+}
+
+export interface ShadowOverUnderCalibration {
+  available: boolean;
+  reason?: string;
+  note?: string;
+  cluster_unit?: string;
+  n_paired?: number;
+  n_paired_total?: number;
+  n_paired_binary?: number;
+  n_games?: number;
+  candidate?: ShadowCalibrationBlock;
+  active?: ShadowCalibrationBlock;
+  delta_brier_candidate_minus_active?: number | null;
+  delta_brier_ci95?: [number, number] | null;
+  brier_improvement_pct?: number | null;
+  delta_log_loss_candidate_minus_active?: number | null;
+  delta_log_loss_ci95?: [number, number] | null;
+}
+
+export interface ShadowCaptureCoverageDate {
+  game_date: string;
+  official_games_in_db: number;
+  captured_games: number;
+  resolved_games: number;
+  missed_games: number;
+  coverage_pct: number | null;
+  status: "finalized_date" | "pending_date" | string;
+}
+
+export interface ShadowCaptureObservability {
+  total_attempts: number;
+  total_successes: number;
+  total_failures: number;
+  consecutive_failures: number;
+  last_attempt_at: string | null;
+  last_trigger: string | null;
+  last_status: string | null;
+  last_game_date: string | null;
+  last_captured_runs: number;
+  last_scheduled_games: number;
+  last_skipped_games: number;
+  last_error_type: string | null;
+  last_error_message: string | null;
+}
+
+export interface ShadowGradeResponse {
+  model_id: string;
+  protocol_version?: string;
+  auto_promotion_enabled?: boolean;
+  dedup_rule?: string;
+  experiment?: {
+    active_model_id: string;
+    candidate_model_id: string;
+    rotation_policy: string;
+    protocol_version: string;
+    excluded_other_experiments_snapshots: number;
+    available_experiments: ShadowExperimentCohort[];
+  };
+  protocol?: {
+    version: string;
+    bootstrap_cluster_unit: string;
+    bootstrap_replicas: number;
+    bootstrap_seed: number;
+    confidence_level: number;
+    min_practical_mae_improvement_pct: number;
+    multiple_comparison_method: string;
+    preliminary_stat_threshold: { min_games: number; min_paired_rows: number };
+    formal_stat_threshold: { min_games: number; min_paired_rows: number };
+    global_formal_threshold: {
+      min_consecutive_dates: number;
+      target_player_game_rows: number;
+      require_all_core_stats_formal: boolean;
+    };
+    core_stats: string[];
+    flagship_stats: string[];
+    core_stat_weights: Record<string, number>;
+    aggregation_rule: string;
+  };
+  evaluation?: {
+    formal_stage: ShadowEvaluationStage;
+    status: ShadowEvaluationStatus;
+    status_reason: string;
+    is_formal_ready: boolean;
+    exploratory_status: ShadowEvaluationStatus;
+    exploratory_reason: string;
+    weighted_core_relative: {
+      stats_included: string[];
+      weights_used: Record<string, number>;
+      n_games: number;
+      weighted_improvement_mae_pct: number | null;
+      weighted_improvement_mae_pct_ci95: [number, number] | null;
+      p_value_two_sided: number | null;
+    };
+    core_stats_superior: string[];
+    core_stats_inferior: string[];
+    flagship_stats_inferior: string[];
+    core_head_to_head: {
+      candidate_wins: number;
+      active_wins: number;
+      ties: number;
+      n_paired: number;
+      candidate_win_rate_excl_ties_pct: number | null;
+    };
+    all_stats_head_to_head: {
+      candidate_wins: number;
+      active_wins: number;
+      ties: number;
+      n_paired: number;
+      candidate_win_rate_excl_ties_pct: number | null;
+    };
+  };
+  counts?: {
+    raw_snapshots: number;
+    excluded_non_prospective_snapshots: number;
+    excluded_other_experiments_snapshots?: number;
+    deduplicated_prospective_snapshots: number;
+    captured_player_games: number;
+    pending_settlement_player_games: number;
+    resolution_rejected_player_games?: number;
+    evaluable_player_games: number;
+    played_player_games?: number;
+    distinct_games_eligible?: number;
+    predictions?: {
+      captured_prospective: number;
+      pending: number;
+      resolution_rejected: number;
+      resolved: number;
+      eligible_paired: number;
+    };
+  };
+  resolution_diagnostics?: Record<string, number>;
+  capture_coverage?: {
+    finalized_dates_count: number;
+    pending_dates_count: number;
+    official_games_on_finalized_dates: number;
+    captured_games_on_finalized_dates: number;
+    missed_games_on_finalized_dates: number;
+    game_capture_coverage_pct: number | null;
+    by_date: ShadowCaptureCoverageDate[];
+  };
+  progress?: {
+    observed_distinct_dates: number;
+    consecutive_nba_dates: number;
+    consecutive_dates_pct?: number;
+    evaluable_rows_pct?: number;
+    meets_minimum_consecutive_dates: boolean;
+    meets_target_rows: boolean;
+    verified_injury_capture_coverage: number;
+    wowy_signal_coverage: number;
+  };
+  strata_counts?: Record<string, number>;
+  by_stat?: Record<string, ShadowByStatItem>;
+  cumulative_evolution?: {
+    core_weighted_relative: ShadowCoreEvolutionPoint[];
+    by_stat: Record<string, ShadowCumulativePoint[]>;
+  };
+  over_under_calibration?: ShadowOverUnderCalibration;
+  capture_observability?: ShadowCaptureObservability;
+}
+
 export interface ModelRegistrySummary {
   schema_version: number;
   active_model_id: string;
@@ -1530,14 +1809,37 @@ export function fetchModelRegistry(): Promise<ModelRegistrySummary> {
 export function fetchShadowComparisons(params?: {
   gameDate?: string;
   stat?: string;
+  prospectiveOnly?: boolean;
   limit?: number;
 }): Promise<ShadowCompareResponse> {
   const qs = new URLSearchParams();
   if (params?.gameDate) qs.set("game_date", params.gameDate);
   if (params?.stat) qs.set("stat", params.stat);
+  if (params?.prospectiveOnly) qs.set("prospective_only", "true");
   if (params?.limit) qs.set("limit", String(params.limit));
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return requestJson<ShadowCompareResponse>(`/api/v1/models/shadow/compare${suffix}`);
+}
+
+export function fetchShadowGrade(params?: {
+  modelId?: string;
+  activeModelId?: string;
+  rotationPolicy?: string;
+  windowStartDate?: string;
+  windowEndDate?: string;
+  minPracticalImprovementPct?: number;
+}): Promise<ShadowGradeResponse> {
+  const qs = new URLSearchParams();
+  if (params?.modelId) qs.set("model_id", params.modelId);
+  if (params?.activeModelId) qs.set("active_model_id", params.activeModelId);
+  if (params?.rotationPolicy) qs.set("rotation_policy", params.rotationPolicy);
+  if (params?.windowStartDate) qs.set("window_start_date", params.windowStartDate);
+  if (params?.windowEndDate) qs.set("window_end_date", params.windowEndDate);
+  if (params?.minPracticalImprovementPct !== undefined) {
+    qs.set("min_practical_improvement_pct", String(params.minPracticalImprovementPct));
+  }
+  const suffix = qs.toString() ? `?${qs.toString()}` : "";
+  return requestJson<ShadowGradeResponse>(`/api/v1/models/shadow/grade${suffix}`);
 }
 
 export function triggerShadowCapture(gameDate?: string): Promise<ShadowCaptureResponse> {

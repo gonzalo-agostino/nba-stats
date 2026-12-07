@@ -394,3 +394,90 @@ def test_cdn_sync_sequential_fallback_ignores_nba_cup_id_jump(
     res = sync_finished_games_from_cdn(duckdb_path=db_path, season_override="2026-27")
     assert res["games_ingested"] == 1
     assert res["player_logs_ingested"] == 2
+
+
+def test_cdn_sync_backfills_pending_shadow_runs_without_tracked_picks(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Shadow captures with synthetic espn_* IDs must trigger CDN schedule discovery even with 0 tracked_picks."""
+    from datetime import UTC
+
+    from nba_stats.data.prediction_history import create_prediction_history
+
+    db_path = tmp_path / "shadow_cdn.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        init_schema(con)
+        create_prediction_history(con)
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES ('0022601206', '2026-27', 'Regular Season', DATE '2026-12-06', 1610612748, 1610612754, 110, 100)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO player_game_logs (game_id, season, season_type, game_date, player_id, player_name, team_id, is_home, min, pts)
+            VALUES ('0022601206', '2026-27', 'Regular Season', DATE '2026-12-06', 1628389, 'Bam Adebayo', 1610612748, TRUE, 32.0, 20.0)
+            """
+        )
+        now_utc = datetime(2026, 12, 7, 12, 0, tzinfo=UTC)
+        con.execute(
+            """
+            INSERT INTO prediction_runs (
+                run_id, source, game_id, game_date, team_id, opponent_team_id,
+                prediction_cutoff, generated_at, model_version, model_artifact_sha256,
+                feature_version, config_json, injury_provenance_status, completeness
+            ) VALUES (
+                'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'shadow_candidate', 'espn_401937103',
+                DATE '2026-12-07', 1610612748, 1610612754,
+                ?, ?, 'lgbm-v1-phase14-20261123', 'abc',
+                'nba-pregame-v1', '{}', 'missing_reference', 'partial'
+            )
+            """,
+            [now_utc, now_utc],
+        )
+    finally:
+        con.close()
+
+    fake_schedule = {
+        "leagueSchedule": {
+            "gameDates": [
+                {
+                    "gameDate": "12/07/2026 00:00:00",
+                    "games": [{"gameId": "0022601207"}],
+                }
+            ]
+        }
+    }
+    probed_ids: list[str] = []
+    cdn_payloads = {
+        "0022601207": _make_cdn_game(
+            game_id="0022601207",
+            game_et="2026-12-07T19:00:00-05:00",
+            home_id=1610612754,
+            home_abbr="IND",
+            home_score=112,
+            away_id=1610612748,
+            away_abbr="MIA",
+            away_score=109,
+            home_players=[_player(1630169, "Tyrese Haliburton", pts=22, reb=5, ast=11)],
+            away_players=[_player(1628389, "Bam Adebayo", pts=20, reb=10, ast=4)],
+        )
+    }
+    _clear_schedule_cache()
+    monkeypatch.setattr("nba_stats.data.cdn_sync.nba_today", lambda: date(2026, 12, 7))
+    monkeypatch.setattr("nba_stats.data.cdn_sync._discover_live_final_game_ids", list)
+    monkeypatch.setattr("nba_stats.data.cdn_sync._fetch_cdn_schedule_json", lambda: fake_schedule)
+
+    def _fake_fetch(gid: str) -> dict[str, Any] | None:
+        probed_ids.append(gid)
+        return cdn_payloads.get(gid)
+
+    monkeypatch.setattr("nba_stats.data.cdn_sync._fetch_single_cdn_boxscore", _fake_fetch)
+
+    res = sync_finished_games_from_cdn(duckdb_path=db_path, season_override="2026-27")
+    assert "0022601207" in probed_ids
+    assert res["games_ingested"] == 1
+    assert res["player_logs_ingested"] == 2
