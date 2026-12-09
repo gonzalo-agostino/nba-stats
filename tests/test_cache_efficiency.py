@@ -1793,3 +1793,130 @@ def test_field_by_field_equivalence_board_and_snapshot_fast_vs_full(
         rows_full = c2.execute("SELECT * FROM tracked_picks ORDER BY pick_id").fetchall()
     assert len(rows_fast) > 0
     assert rows_fast == rows_full
+
+
+def test_slate_and_simulator_reads_do_not_collide_with_open_rw_connection(tmp_path: Path) -> None:
+    """SlateService and WhatIfSimulator reads succeed while an RW DuckDB connection is open."""
+    from nba_stats.simulator.what_if import WhatIfSimulator
+
+    db_path = _init_temp_db(tmp_path)
+    today = nba_today()
+    yesterday = today - timedelta(days=1)
+    with duckdb.connect(str(db_path)) as con:
+        con.execute(
+            """
+            INSERT OR REPLACE INTO games (
+                game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ["0022509999", "2025-26", "Regular Season", yesterday, 1610612743, 1610612747, 118.0, 110.0],
+        )
+        con.execute(
+            """
+            INSERT OR REPLACE INTO team_game_logs (
+                game_id, team_id, season, season_type, game_date, matchup, is_home, opp_team_id, wl, min, pts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ["0022509999", 1610612743, "2025-26", "Regular Season", yesterday, "DEN vs. LAL", True, 1610612747, "W", 240.0, 118.0],
+        )
+
+    slate_svc = SlateService(duckdb_path=db_path)
+    sim = WhatIfSimulator.__new__(WhatIfSimulator)
+    sim.duckdb_path = db_path
+
+    # Hold an RW connection open in the same process (mirrors /api/v1/sync + startup warmup overlap).
+    with duckdb.connect(str(db_path)):
+        team_map = slate_svc._team_id_to_abbr()
+        assert team_map[1610612743] == "DEN"
+        games = slate_svc._fetch_duckdb_games_for_date(yesterday)
+        assert len(games) == 1
+        assert games[0]["game_id"] == "0022509999"
+        played_yday = slate_svc._teams_played_yesterday(today)
+        assert played_yday == {1610612743}
+        fp = sim._read_warehouse_fingerprint()
+        assert isinstance(fp, str) and len(fp) > 0
+
+
+def test_concurrent_warmup_reads_and_sync_writes_no_duckdb_config_mismatch(tmp_path: Path) -> None:
+    """Concurrent SlateService/simulator reads and sync/injury writes never raise mixed RO/RW DuckDB errors."""
+    from nba_stats.simulator.what_if import WhatIfSimulator
+
+    db_path = _init_temp_db(tmp_path)
+    today = nba_today()
+    yesterday = today - timedelta(days=1)
+    with duckdb.connect(str(db_path)) as con:
+        con.execute(
+            """
+            INSERT OR REPLACE INTO games (
+                game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ["0022508888", "2025-26", "Regular Season", yesterday, 1610612743, 1610612747, 112.0, 105.0],
+        )
+        con.execute(
+            """
+            INSERT OR REPLACE INTO team_game_logs (
+                game_id, team_id, season, season_type, game_date, matchup, is_home, opp_team_id, wl, min, pts
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            ["0022508888", 1610612743, "2025-26", "Regular Season", yesterday, "DEN vs. LAL", True, 1610612747, "W", 240.0, 112.0],
+        )
+
+    slate_svc = SlateService(duckdb_path=db_path)
+    sim = WhatIfSimulator.__new__(WhatIfSimulator)
+    sim.duckdb_path = db_path
+    inj_svc = InjuryService(duckdb_path=db_path)
+    odds_svc = OddsService(duckdb_path=db_path, api_key="")
+
+    espn_payload = {
+        "injuries": [
+            {
+                "displayName": "Denver Nuggets",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "shortComment": "Ankle",
+                        "athlete": {
+                            "id": "101",
+                            "displayName": "Jamal Murray",
+                            "position": {"abbreviation": "G"},
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+    start_barrier = threading.Barrier(2)
+
+    def _reader_loop() -> list[set[int]]:
+        start_barrier.wait(timeout=5.0)
+        b2b_sets: list[set[int]] = []
+        for _ in range(20):
+            with slate_svc._lock:
+                slate_svc._team_map_cache = None
+            assert slate_svc._team_id_to_abbr()[1610612743] == "DEN"
+            assert len(slate_svc._fetch_duckdb_games_for_date(yesterday)) == 1
+            b2b_sets.append(slate_svc._teams_played_yesterday(today))
+            assert sim._read_warehouse_fingerprint() is not None
+        return b2b_sets
+
+    def _writer_loop() -> None:
+        start_barrier.wait(timeout=5.0)
+        for _ in range(20):
+            with patch.object(inj_svc, "_fetch_raw_json", return_value=espn_payload):
+                inj_res = inj_svc.get_injuries(force_refresh=True)
+            assert inj_res.get("history_provenance", {}).get("persisted") is True
+            odds_svc.grade_pending_picks(actor_role="scheduler")
+            with duckdb.connect(str(db_path)) as rw_con:
+                assert rw_con.execute("SELECT 1").fetchone() == (1,)
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_read = pool.submit(_reader_loop)
+        f_write = pool.submit(_writer_loop)
+        b2b_results = f_read.result(timeout=30.0)
+        f_write.result(timeout=30.0)
+
+    assert all(b2b == {1610612743} for b2b in b2b_results)
+    with duckdb.connect(str(db_path)) as con:
+        captures = con.execute("SELECT COUNT(*) FROM injury_captures").fetchone()[0]
+    assert int(captures) == 20
