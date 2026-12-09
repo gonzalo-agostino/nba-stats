@@ -13,7 +13,20 @@ from typing import Any
 import duckdb
 import numpy as np
 
-from nba_stats.api.paper_trading import is_synthetic_game_id
+from nba_stats.api.odds import (
+    AUTO_TRACK_EXCLUDED_STATS,
+    DEFAULT_MIN_EDGE_BY_STAT,
+    MARKET_TO_STAT,
+    PREFERRED_BOOKMAKERS,
+)
+from nba_stats.api.paper_trading import (
+    EPSILON,
+    compute_pick_profit,
+    is_synthetic_game_id,
+    settle_pick_outcome,
+    summarize_performance,
+)
+from nba_stats.data.injury_history import normalize_name
 from nba_stats.data.prediction_history import (
     append_prediction_run,
     deterministic_prediction_id,
@@ -37,6 +50,7 @@ from nba_stats.simulator.what_if import WhatIfSimulator
 
 SHADOW_SOURCE = "shadow_candidate"
 EVALUATION_PROTOCOL_VERSION = "shadow-eval-v1"
+MARKET_PROTOCOL_VERSION = "shadow-market-v1"
 PROSPECTIVE_MIN_DATES = 14
 PROSPECTIVE_TARGET_ROWS = 2000
 PRELIMINARY_MIN_GAMES = 10
@@ -45,14 +59,33 @@ FORMAL_MIN_GAMES = 30
 FORMAL_MIN_PAIRED_ROWS = 300
 DEFAULT_PRACTICAL_IMPROVEMENT_PCT = 2.0
 DEDUP_RULE = "latest_valid_pregame_cutoff_before_tipoff"
+MARKET_LINE_SELECTION_POLICY = "latest_pre_decision_complete_pair_preferred_bookmaker_main_line"
+ROTATION_MIN_PROJECTED_MINUTES = 20.0
+VALID_COHORTS: tuple[str, ...] = ("market_lines", "rotation", "all")
+MARKET_EVAL_MIN_GAMES = 30
+MARKET_EVAL_MIN_DECIDED_PICKS = 100
 SHADOW_STATS: tuple[str, ...] = (
     "min", "pts", "reb", "ast", "pra", "pr", "pa", "ra", "stl", "blk", "tov", "pf", "fga", "ftm",
 )
 CORE_EVAL_STATS: tuple[str, ...] = (
     "min", "pts", "reb", "ast", "pra", "pr", "pa", "ra",
 )
+BETTABLE_CORE_STATS: tuple[str, ...] = (
+    "pts", "reb", "ast", "pra", "pr", "pa", "ra",
+)
+AUXILIARY_DRIVER_STATS: tuple[str, ...] = ("min",)
+AUXILIARY_SECONDARY_STATS: tuple[str, ...] = ("stl", "blk", "tov", "pf", "fga", "ftm")
 FLAGSHIP_EVAL_STATS: tuple[str, ...] = ("pts", "pra", "min")
+BETTABLE_FLAGSHIP_STATS: tuple[str, ...] = ("pts", "pra")
 CORE_STAT_WEIGHTS: dict[str, float] = {stat: 1.0 / len(CORE_EVAL_STATS) for stat in CORE_EVAL_STATS}
+BETTABLE_STAT_WEIGHTS: dict[str, float] = {
+    stat: 1.0 / len(BETTABLE_CORE_STATS) for stat in BETTABLE_CORE_STATS
+}
+_BOOKMAKER_PRIORITY: dict[str, int] = {bm: idx for idx, bm in enumerate(PREFERRED_BOOKMAKERS)}
+_BETTABLE_STAT_SET = frozenset(BETTABLE_CORE_STATS)
+_DISAGREEMENT_FILTER_TYPES = frozenset(
+    {"opposite_sides_picks", "only_candidate_picks", "only_active_picks", "opposite_sides_no_pick"}
+)
 _TIE_TOL = 1e-9
 _SHADOW_RUN_NAMESPACE = uuid.UUID("c7f92b41-4e8a-4d15-9c31-8b2a6e1f0d44")
 
@@ -783,6 +816,1185 @@ def run_shadow_comparison(
     }
 
 
+def _is_strictly_prospective(
+    meta: Mapping[str, Any],
+    cutoff_raw: Any,
+    gen_raw: Any,
+    avail_raw: Any,
+) -> bool:
+    """Return True iff snapshot satisfies strict pre-tipoff prospective eligibility."""
+    cutoff_dt = _to_utc(cutoff_raw)
+    gen_dt = _to_utc(gen_raw)
+    avail_dt = _to_utc(avail_raw)
+    tipoff_dt = _to_utc(meta.get("tipoff_utc"))
+    return bool(
+        bool(meta.get("prospective_eligible", False))
+        and not bool(meta.get("retrospective", False))
+        and tipoff_dt is not None
+        and cutoff_dt is not None
+        and gen_dt is not None
+        and avail_dt is not None
+        and cutoff_dt < tipoff_dt
+        and gen_dt < tipoff_dt
+        and avail_dt < tipoff_dt
+    )
+
+
+def _normalize_team_key(value: str | None) -> str:
+    return " ".join(str(value or "").strip().lower().split())
+
+
+def _register_event_candidate(
+    event_candidates: dict[str, dict[str, Any]],
+    *,
+    event_id: str,
+    game_date: str,
+    team_ids: frozenset[int] | None,
+    team_names: frozenset[str] | None,
+) -> None:
+    if not event_id or not game_date:
+        return
+    bucket = event_candidates.setdefault(
+        event_id,
+        {"dates": set(), "team_id_pairs": set(), "team_name_pairs": set()},
+    )
+    bucket["dates"].add(game_date[:10])
+    if team_ids is not None and len(team_ids) == 2:
+        bucket["team_id_pairs"].add(team_ids)
+    elif team_names is not None and len(team_names) == 2:
+        bucket["team_name_pairs"].add(team_names)
+
+
+def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+    """Build read-only causal lookup over odds_observations, availability, and verified events."""
+    tables = {
+        str(r[0])
+        for r in con.execute(
+            "SELECT table_name FROM information_schema.tables WHERE table_schema = 'main'"
+        ).fetchall()
+    }
+    empty_index: dict[str, Any] = {
+        "available": False,
+        "has_teams_table": False,
+        "event_meta": {},
+        "events_by_date_teams": {},
+        "events_by_date_names": {},
+        "all_event_ids": set(),
+        "player_norm_by_id": {},
+        "obs_by_event_stat_pid": {},
+        "obs_by_event_stat_norm": {},
+    }
+    if "odds_observations" not in tables:
+        return empty_index
+
+    team_lookup: dict[str, int] = {}
+    has_teams_table = False
+    if "teams" in tables:
+        team_rows = con.execute("SELECT team_id, abbreviation, full_name FROM teams").fetchall()
+        has_teams_table = len(team_rows) > 0
+        for tid, abbr, full_name in team_rows:
+            tid_i = int(tid)
+            if abbr:
+                team_lookup[_normalize_team_key(abbr)] = tid_i
+            if full_name:
+                full_k = _normalize_team_key(full_name)
+                team_lookup[full_k] = tid_i
+                if full_k == "los angeles clippers":
+                    team_lookup["la clippers"] = tid_i
+                elif full_k == "la clippers":
+                    team_lookup["los angeles clippers"] = tid_i
+                elif full_k == "los angeles lakers":
+                    team_lookup["la lakers"] = tid_i
+
+    def _resolve_tid_pair(home_raw: str | None, away_raw: str | None) -> tuple[frozenset[int] | None, frozenset[str] | None]:
+        hk, ak = _normalize_team_key(home_raw), _normalize_team_key(away_raw)
+        h_id = team_lookup.get(hk)
+        a_id = team_lookup.get(ak)
+        t_ids = frozenset({h_id, a_id}) if (h_id is not None and a_id is not None and h_id != a_id) else None
+        t_names = frozenset({hk, ak}) if (hk and ak and hk != ak) else None
+        return t_ids, t_names
+
+    event_candidates: dict[str, dict[str, Any]] = {}
+    if "prop_lines" in tables:
+        for ev_id, gdate_raw, h_raw, a_raw in con.execute(
+            "SELECT DISTINCT event_id, game_date::VARCHAR, home_team, away_team FROM prop_lines"
+        ).fetchall():
+            t_ids, t_names = _resolve_tid_pair(h_raw, a_raw)
+            _register_event_candidate(
+                event_candidates,
+                event_id=str(ev_id or "").strip(),
+                game_date=str(gdate_raw or "")[:10],
+                team_ids=t_ids,
+                team_names=t_names,
+            )
+    if "game_odds" in tables:
+        for ev_id, gdate_raw, h_raw, a_raw in con.execute(
+            "SELECT DISTINCT event_id, game_date::VARCHAR, home_team, away_team FROM game_odds"
+        ).fetchall():
+            t_ids, t_names = _resolve_tid_pair(h_raw, a_raw)
+            _register_event_candidate(
+                event_candidates,
+                event_id=str(ev_id or "").strip(),
+                game_date=str(gdate_raw or "")[:10],
+                team_ids=t_ids,
+                team_names=t_names,
+            )
+    if "games" in tables:
+        for gid_raw, gdate_raw, h_tid, a_tid in con.execute(
+            "SELECT game_id, game_date::VARCHAR, home_team_id, away_team_id FROM games"
+        ).fetchall():
+            gid = str(gid_raw or "").strip()
+            if not gid or is_synthetic_game_id(gid):
+                continue
+            t_ids = (
+                frozenset({int(h_tid), int(a_tid)})
+                if (h_tid is not None and a_tid is not None and int(h_tid) != int(a_tid))
+                else None
+            )
+            _register_event_candidate(
+                event_candidates,
+                event_id=gid,
+                game_date=str(gdate_raw or "")[:10],
+                team_ids=t_ids,
+                team_names=None,
+            )
+
+    event_meta: dict[str, dict[str, Any]] = {}
+    events_by_date_teams: dict[tuple[str, frozenset[int]], set[str]] = {}
+    events_by_date_names: dict[tuple[str, frozenset[str]], set[str]] = {}
+    for ev_id, cands in event_candidates.items():
+        dates = cands["dates"]
+        tid_pairs = cands["team_id_pairs"]
+        name_pairs = cands["team_name_pairs"]
+        ambiguous = len(dates) != 1 or len(tid_pairs) > 1 or (len(tid_pairs) == 0 and len(name_pairs) > 1)
+        gdate = next(iter(dates)) if len(dates) == 1 else None
+        t_ids = next(iter(tid_pairs)) if len(tid_pairs) == 1 else None
+        t_names = next(iter(name_pairs)) if len(name_pairs) == 1 else None
+        event_meta[ev_id] = {
+            "status": "ambiguous" if ambiguous else "resolved",
+            "game_date": gdate,
+            "team_ids": t_ids,
+            "team_names": t_names,
+        }
+        if not ambiguous and gdate is not None:
+            if t_ids is not None:
+                events_by_date_teams.setdefault((gdate, t_ids), set()).add(ev_id)
+            if t_names is not None:
+                events_by_date_names.setdefault((gdate, t_names), set()).add(ev_id)
+
+    player_norm_by_id: dict[int, str] = {}
+    if "players" in tables:
+        for pid, full_name in con.execute("SELECT player_id, full_name FROM players").fetchall():
+            if pid is not None and full_name:
+                player_norm_by_id[int(pid)] = normalize_name(str(full_name))
+
+    has_avail = "odds_capture_availability" in tables
+    avail_join = "LEFT JOIN odds_capture_availability AS a ON a.capture_id = o.capture_id" if has_avail else ""
+    avail_col = "a.available_at" if has_avail else "NULL AS available_at"
+    obs_rows = con.execute(
+        f"""
+        SELECT
+            o.capture_id::VARCHAR,
+            o.selection_ordinal,
+            o.event_id,
+            o.bookmaker,
+            o.market,
+            o.player_name_norm,
+            o.nba_player_id,
+            o.identity_status,
+            o.side,
+            o.line,
+            o.decimal_price,
+            o.observed_at,
+            {avail_col}
+        FROM odds_observations AS o
+        {avail_join}
+        WHERE o.provider = 'the_odds_api'
+        """
+    ).fetchall()
+
+    obs_by_event_stat_pid: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
+    obs_by_event_stat_norm: dict[tuple[str, str, str], list[dict[str, Any]]] = {}
+    all_event_ids: set[str] = set()
+
+    for rec in obs_rows:
+        stat = MARKET_TO_STAT.get(str(rec[4] or ""))
+        if not stat:
+            continue
+        ev_id = str(rec[2] or "").strip()
+        if not ev_id:
+            continue
+        all_event_ids.add(ev_id)
+        p_norm = str(rec[5] or "").strip() or None
+        nba_pid = int(rec[6]) if rec[6] is not None else None
+        parsed = {
+            "capture_id": str(rec[0]),
+            "selection_ordinal": int(rec[1]),
+            "event_id": ev_id,
+            "bookmaker": str(rec[3] or "").strip().lower(),
+            "stat": stat,
+            "player_name_norm": p_norm,
+            "nba_player_id": nba_pid,
+            "identity_status": str(rec[7] or ""),
+            "side": str(rec[8] or "").strip().upper(),
+            "line": float(rec[9]) if rec[9] is not None else None,
+            "decimal_price": float(rec[10]) if rec[10] is not None else None,
+            "observed_at": _to_utc(rec[11]),
+            "available_at": _to_utc(rec[12]),
+        }
+        if nba_pid is not None:
+            obs_by_event_stat_pid.setdefault((ev_id, stat, nba_pid), []).append(parsed)
+        if p_norm is not None:
+            obs_by_event_stat_norm.setdefault((ev_id, stat, p_norm), []).append(parsed)
+
+    return {
+        "available": True,
+        "has_teams_table": has_teams_table,
+        "event_meta": event_meta,
+        "events_by_date_teams": events_by_date_teams,
+        "events_by_date_names": events_by_date_names,
+        "all_event_ids": all_event_ids,
+        "player_norm_by_id": player_norm_by_id,
+        "obs_by_event_stat_pid": obs_by_event_stat_pid,
+        "obs_by_event_stat_norm": obs_by_event_stat_norm,
+    }
+
+
+def _match_causal_market_quote(
+    *,
+    market_index: Mapping[str, Any],
+    gdate: str,
+    raw_gid: str,
+    resolved_gid: str | None,
+    team_id: int | None,
+    opp_team_id: int | None,
+    team_abbr: str | None,
+    opp_abbr: str | None,
+    player_id: int,
+    player_name: str | None,
+    stat: str,
+    decision_cutoff: datetime | None,
+    tipoff_dt: datetime | None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Deterministically select at most one verified pre-decision complete market quote pair."""
+    if not market_index.get("available"):
+        return None, "no_market_line_for_stat"
+
+    event_meta: dict[str, dict[str, Any]] = market_index["event_meta"]
+    events_by_date_teams: dict[tuple[str, frozenset[int]], set[str]] = market_index["events_by_date_teams"]
+    events_by_date_names: dict[tuple[str, frozenset[str]], set[str]] = market_index["events_by_date_names"]
+    all_event_ids: set[str] = market_index["all_event_ids"]
+
+    cand_events: set[str] = set()
+    if team_id is not None and opp_team_id is not None:
+        cand_events.update(events_by_date_teams.get((gdate, frozenset({team_id, opp_team_id})), set()))
+    if raw_gid and raw_gid in all_event_ids:
+        cand_events.add(raw_gid)
+    if resolved_gid and resolved_gid in all_event_ids:
+        cand_events.add(resolved_gid)
+    if not market_index.get("has_teams_table") and team_abbr and opp_abbr:
+        name_pair = frozenset({_normalize_team_key(team_abbr), _normalize_team_key(opp_abbr)})
+        cand_events.update(events_by_date_names.get((gdate, name_pair), set()))
+
+    if not cand_events:
+        # Check if an event for this date/team was registered as ambiguous in event_meta
+        for ev_id, meta in event_meta.items():
+            if meta["status"] == "ambiguous" and (ev_id == raw_gid or ev_id == resolved_gid):
+                return None, "ambiguous_player_or_event_identity"
+        return None, "no_market_line_for_stat"
+
+    saw_identity_conflict = False
+    saw_incomplete = False
+    saw_after_cutoff = False
+    saw_missing_avail = False
+    valid_events: list[str] = []
+
+    expected_tids = (
+        frozenset({team_id, opp_team_id})
+        if (team_id is not None and opp_team_id is not None)
+        else None
+    )
+    for ev_id in sorted(cand_events):
+        meta = event_meta.get(ev_id)
+        if meta is None or meta["status"] == "ambiguous":
+            saw_identity_conflict = True
+            continue
+        if meta["game_date"] != gdate:
+            saw_identity_conflict = True
+            continue
+        if expected_tids is not None and meta["team_ids"] is not None and meta["team_ids"] != expected_tids:
+            saw_identity_conflict = True
+            continue
+        valid_events.append(ev_id)
+
+    p_norm = market_index["player_norm_by_id"].get(player_id) or (
+        normalize_name(player_name) if player_name else None
+    )
+    obs_by_pid: dict[tuple[str, str, int], list[dict[str, Any]]] = market_index["obs_by_event_stat_pid"]
+    obs_by_norm: dict[tuple[str, str, str], list[dict[str, Any]]] = market_index["obs_by_event_stat_norm"]
+
+    complete_candidates: list[tuple[tuple[Any, ...], dict[str, Any]]] = []
+    for ev_id in valid_events:
+        norm_rows = obs_by_norm.get((ev_id, stat, p_norm), []) if p_norm else []
+        pid_rows = obs_by_pid.get((ev_id, stat, player_id), [])
+
+        # Fail closed on ambiguous player identity in visible/pre-decision quotes
+        if norm_rows:
+            pre_norm_rows = [
+                r
+                for r in norm_rows
+                if r["available_at"] is not None
+                and r["observed_at"] is not None
+                and r["available_at"] >= r["observed_at"]
+                and decision_cutoff is not None
+                and tipoff_dt is not None
+                and r["available_at"] <= decision_cutoff
+                and r["available_at"] < tipoff_dt
+            ]
+            distinct_pids = {r["nba_player_id"] for r in pre_norm_rows if r["nba_player_id"] is not None}
+            has_ambig = any(r["identity_status"] == "ambiguous_name" for r in pre_norm_rows)
+            if has_ambig or len(distinct_pids) > 1:
+                saw_identity_conflict = True
+                continue
+            if not pid_rows and any(r["nba_player_id"] is None for r in norm_rows):
+                saw_identity_conflict = True
+                continue
+
+        if not pid_rows:
+            continue
+
+        by_cap_bm_line: dict[tuple[str, str, float], dict[str, dict[str, Any]]] = {}
+        for r in pid_rows:
+            if r["identity_status"] == "ambiguous_name":
+                saw_identity_conflict = True
+                continue
+            obs_at = r["observed_at"]
+            avail_at = r["available_at"]
+            if avail_at is None or obs_at is None or avail_at < obs_at:
+                saw_missing_avail = True
+                continue
+            if decision_cutoff is None or tipoff_dt is None or avail_at > decision_cutoff or avail_at >= tipoff_dt:
+                saw_after_cutoff = True
+                continue
+            line_v = r["line"]
+            price_v = r["decimal_price"]
+            side = r["side"]
+            if (
+                line_v is None
+                or price_v is None
+                or not np.isfinite(line_v)
+                or not np.isfinite(price_v)
+                or price_v <= 1.0
+                or side not in {"OVER", "UNDER"}
+            ):
+                saw_incomplete = True
+                continue
+            key = (r["capture_id"], r["bookmaker"], round(float(line_v), 4))
+            sides_map = by_cap_bm_line.setdefault(key, {})
+            prev_side = sides_map.get(side)
+            if prev_side is None or r["selection_ordinal"] < prev_side["selection_ordinal"]:
+                sides_map[side] = r
+
+        for (cap_id, bm, line_v), sides_map in by_cap_bm_line.items():
+            over_obs = sides_map.get("OVER")
+            under_obs = sides_map.get("UNDER")
+            if over_obs is None or under_obs is None:
+                saw_incomplete = True
+                continue
+            avail_at = over_obs["available_at"]
+            obs_at = over_obs["observed_at"]
+            over_odds = float(over_obs["decimal_price"])
+            under_odds = float(under_obs["decimal_price"])
+            sort_key = (
+                -avail_at.timestamp(),
+                -obs_at.timestamp(),
+                _BOOKMAKER_PRIORITY.get(bm, 999),
+                bm,
+                round(abs(over_odds - under_odds), 6),
+                line_v,
+                cap_id,
+                int(over_obs["selection_ordinal"]),
+                int(under_obs["selection_ordinal"]),
+            )
+            complete_candidates.append(
+                (
+                    sort_key,
+                    {
+                        "event_id": ev_id,
+                        "bookmaker": bm,
+                        "line": float(line_v),
+                        "over_odds": round(over_odds, 4),
+                        "under_odds": round(under_odds, 4),
+                        "capture_id": cap_id,
+                        "over_selection_ordinal": int(over_obs["selection_ordinal"]),
+                        "under_selection_ordinal": int(under_obs["selection_ordinal"]),
+                        "observed_at": obs_at.isoformat(),
+                        "available_at": avail_at.isoformat(),
+                        "decision_cutoff": decision_cutoff.isoformat() if decision_cutoff else None,
+                    },
+                )
+            )
+
+    if complete_candidates:
+        _, best_quote = min(complete_candidates, key=lambda kv: kv[0])
+        return best_quote, "matched"
+
+    if saw_identity_conflict:
+        return None, "ambiguous_player_or_event_identity"
+    if saw_incomplete:
+        return None, "single_sided_or_incomplete_odds"
+    if saw_after_cutoff:
+        return None, "odds_available_after_decision_cutoff"
+    if saw_missing_avail:
+        return None, "odds_missing_availability_marker"
+    return None, "no_market_line_for_stat"
+
+
+def _evaluate_market_side_and_pick(
+    proj_val: float,
+    line_val: float,
+    over_odds: float,
+    under_odds: float,
+    stat: str,
+) -> dict[str, Any]:
+    """Evaluate OVER/UNDER direction and immutable production edge pick rule."""
+    if proj_val > line_val + _TIE_TOL:
+        side: str | None = "OVER"
+    elif proj_val < line_val - _TIE_TOL:
+        side = "UNDER"
+    else:
+        side = None
+    edge = round(float(proj_val) - float(line_val), 2)
+    threshold = DEFAULT_MIN_EDGE_BY_STAT.get(stat)
+    fires_pick = bool(
+        stat not in AUTO_TRACK_EXCLUDED_STATS
+        and threshold is not None
+        and abs(edge) >= threshold
+        and side is not None
+    )
+    pick_odds = (over_odds if side == "OVER" else under_odds) if fires_pick else None
+    return {
+        "side": side,
+        "edge": edge,
+        "threshold": threshold,
+        "fires_pick": fires_pick,
+        "pick_odds": pick_odds,
+    }
+
+
+def _classify_market_disagreement(
+    act_res: Mapping[str, Any] | None,
+    cand_res: Mapping[str, Any],
+) -> str | None:
+    if act_res is None:
+        return None
+    act_fires = bool(act_res["fires_pick"])
+    cand_fires = bool(cand_res["fires_pick"])
+    act_side = act_res["side"]
+    cand_side = cand_res["side"]
+    if act_fires and cand_fires:
+        if act_side != cand_side:
+            return "opposite_sides_picks"
+        return "both_same_side_picks"
+    if cand_fires and not act_fires:
+        return "only_candidate_picks"
+    if act_fires and not cand_fires:
+        return "only_active_picks"
+    if act_side is not None and cand_side is not None and act_side != cand_side:
+        return "opposite_sides_no_pick"
+    return "agree_no_pick"
+
+
+def _summarize_pick_records_with_sides(records: list[dict[str, Any]]) -> dict[str, Any]:
+    base = summarize_performance(records, default_stake=1.0)
+    over_recs = [r for r in records if r.get("side") == "OVER"]
+    under_recs = [r for r in records if r.get("side") == "UNDER"]
+    over_sum = summarize_performance(over_recs, default_stake=1.0)
+    under_sum = summarize_performance(under_recs, default_stake=1.0)
+    total = int(base["total"])
+    over_n = len(over_recs)
+    under_n = len(under_recs)
+    return {
+        "picks": total,
+        "wins": int(base["wins"]),
+        "losses": int(base["losses"]),
+        "pushes": int(base["pushes"]),
+        "voids": int(base["voids"]),
+        "decided": int(base["wins"]) + int(base["losses"]),
+        "stake_win_loss": float(base["stake_win_loss"]),
+        "win_rate_pct": base["win_rate_pct"],
+        "win_rate_pct_ci95": None,
+        "roi_pct": base["roi_pct"],
+        "roi_pct_ci95": None,
+        "yield_pct": base["yield_pct"],
+        "net_units": float(base["net_units"]),
+        "net_units_ci95": None,
+        "over_picks": over_n,
+        "under_picks": under_n,
+        "over_pct_of_picks": round(over_n / total * 100.0, 1) if total > 0 else None,
+        "over_record": f"{over_sum['wins']}-{over_sum['losses']}",
+        "under_record": f"{under_sum['wins']}-{under_sum['losses']}",
+    }
+
+
+def _bootstrap_pick_arrays(
+    records: list[dict[str, Any]],
+    game_to_idx: Mapping[str, int],
+    n_games: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, set[str]]:
+    wins = np.zeros(n_games, dtype="float64")
+    decided = np.zeros(n_games, dtype="float64")
+    profit = np.zeros(n_games, dtype="float64")
+    stake_wl = np.zeros(n_games, dtype="float64")
+    games_seen: set[str] = set()
+    for r in records:
+        gid = str(r["game_id"])
+        idx = game_to_idx[gid]
+        games_seen.add(gid)
+        st = str(r["status"]).upper()
+        stake = float(r.get("stake_units") or 1.0)
+        if st == "WIN":
+            wins[idx] += 1.0
+            decided[idx] += 1.0
+            stake_wl[idx] += stake
+            profit[idx] += float(r.get("profit_units") or 0.0)
+        elif st == "LOSS":
+            decided[idx] += 1.0
+            stake_wl[idx] += stake
+            profit[idx] += float(r.get("profit_units") or 0.0)
+    return wins, decided, profit, stake_wl, games_seen
+
+
+def _quantile_ci(arr: np.ndarray, mask: np.ndarray, digits: int = 2) -> list[float] | None:
+    valid = arr[mask]
+    if len(valid) < 20:
+        return None
+    return [
+        round(float(np.quantile(valid, 0.025)), digits),
+        round(float(np.quantile(valid, 0.975)), digits),
+    ]
+
+
+def _bootstrap_market_h2h_pair(
+    act_records: list[dict[str, Any]],
+    cand_records: list[dict[str, Any]],
+    universe_games: list[str],
+    *,
+    n_resamples: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Paired game-clustered bootstrap for Active vs Candidate market pick performance."""
+    act_summary = _summarize_pick_records_with_sides(act_records)
+    cand_summary = _summarize_pick_records_with_sides(cand_records)
+    delta_wr = (
+        round(cand_summary["win_rate_pct"] - act_summary["win_rate_pct"], 2)
+        if (cand_summary["win_rate_pct"] is not None and act_summary["win_rate_pct"] is not None)
+        else None
+    )
+    delta_roi = (
+        round(cand_summary["roi_pct"] - act_summary["roi_pct"], 2)
+        if (cand_summary["roi_pct"] is not None and act_summary["roi_pct"] is not None)
+        else None
+    )
+    delta_units = round(cand_summary["net_units"] - act_summary["net_units"], 2)
+
+    all_games = sorted({*universe_games, *(str(r["game_id"]) for r in act_records), *(str(r["game_id"]) for r in cand_records)})
+    n_games = len(all_games)
+    act_games = {str(r["game_id"]) for r in act_records if r["status"] in {"WIN", "LOSS"}}
+    cand_games = {str(r["game_id"]) for r in cand_records if r["status"] in {"WIN", "LOSS"}}
+    union_decided_games = act_games | cand_games
+
+    if n_games >= 2:
+        game_to_idx = {g: i for i, g in enumerate(all_games)}
+        rng = np.random.default_rng(seed)
+        draws = rng.integers(0, n_games, size=(n_resamples, n_games))
+        w_mat = np.zeros((n_resamples, n_games), dtype="float64")
+        rows_idx = np.repeat(np.arange(n_resamples), n_games)
+        np.add.at(w_mat, (rows_idx, draws.ravel()), 1.0)
+
+        a_w, a_d, a_p, a_s, _ = _bootstrap_pick_arrays(act_records, game_to_idx, n_games)
+        c_w, c_d, c_p, c_s, _ = _bootstrap_pick_arrays(cand_records, game_to_idx, n_games)
+
+        a_d_b = w_mat @ a_d
+        c_d_b = w_mat @ c_d
+        a_s_b = w_mat @ a_s
+        c_s_b = w_mat @ c_s
+        a_p_b = w_mat @ a_p
+        c_p_b = w_mat @ c_p
+
+        a_ok = a_d_b > 0
+        c_ok = c_d_b > 0
+        both_ok = a_ok & c_ok
+
+        a_wr_b = np.divide(w_mat @ a_w, a_d_b, out=np.zeros_like(a_d_b), where=a_ok) * 100.0
+        c_wr_b = np.divide(w_mat @ c_w, c_d_b, out=np.zeros_like(c_d_b), where=c_ok) * 100.0
+        a_roi_b = np.divide(a_p_b, a_s_b, out=np.zeros_like(a_s_b), where=(a_s_b > 0)) * 100.0
+        c_roi_b = np.divide(c_p_b, c_s_b, out=np.zeros_like(c_s_b), where=(c_s_b > 0)) * 100.0
+
+        if len(act_games) >= 2:
+            act_summary["win_rate_pct_ci95"] = _quantile_ci(a_wr_b, a_ok, 2)
+            act_summary["roi_pct_ci95"] = _quantile_ci(a_roi_b, a_s_b > 0, 2)
+            act_summary["net_units_ci95"] = _quantile_ci(a_p_b, np.ones(n_resamples, dtype=bool), 2)
+        if len(cand_games) >= 2:
+            cand_summary["win_rate_pct_ci95"] = _quantile_ci(c_wr_b, c_ok, 2)
+            cand_summary["roi_pct_ci95"] = _quantile_ci(c_roi_b, c_s_b > 0, 2)
+            cand_summary["net_units_ci95"] = _quantile_ci(c_p_b, np.ones(n_resamples, dtype=bool), 2)
+
+        delta_wr_ci = _quantile_ci(c_wr_b - a_wr_b, both_ok, 2) if len(union_decided_games) >= 2 else None
+        delta_roi_ci = (
+            _quantile_ci(c_roi_b - a_roi_b, (a_s_b > 0) & (c_s_b > 0), 2)
+            if len(union_decided_games) >= 2
+            else None
+        )
+        delta_units_ci = (
+            _quantile_ci(c_p_b - a_p_b, np.ones(n_resamples, dtype=bool), 2)
+            if len(union_decided_games) >= 2
+            else None
+        )
+    else:
+        delta_wr_ci = None
+        delta_roi_ci = None
+        delta_units_ci = None
+
+    return {
+        "active": act_summary,
+        "candidate": cand_summary,
+        "comparison": {
+            "n_games": len({str(r["game_id"]) for r in act_records} | {str(r["game_id"]) for r in cand_records}),
+            "delta_win_rate_pct": delta_wr,
+            "delta_win_rate_pct_ci95": delta_wr_ci,
+            "delta_roi_pct": delta_roi,
+            "delta_roi_pct_ci95": delta_roi_ci,
+            "delta_net_units": delta_units,
+            "delta_net_units_ci95": delta_units_ci,
+        },
+    }
+
+
+def _bootstrap_directional_rows(
+    dir_rows: list[dict[str, Any]],
+    *,
+    n_resamples: int,
+    seed: int,
+) -> dict[str, Any]:
+    """Paired game-clustered bootstrap for directional accuracy over matched market lines."""
+    n_total = len(dir_rows)
+    non_push = [r for r in dir_rows if not r["is_push"]]
+    pushes = n_total - len(non_push)
+    n_non_push = len(non_push)
+    games = sorted({str(r["game_id"]) for r in non_push})
+    n_games = len(games)
+
+    act_correct = sum(1 for r in non_push if r["active_correct"])
+    cand_correct = sum(1 for r in non_push if r["candidate_correct"])
+    act_acc = round(act_correct / n_non_push * 100.0, 2) if n_non_push > 0 else None
+    cand_acc = round(cand_correct / n_non_push * 100.0, 2) if n_non_push > 0 else None
+    delta_acc = round(cand_acc - act_acc, 2) if (cand_acc is not None and act_acc is not None) else None
+
+    act_ci: list[float] | None = None
+    cand_ci: list[float] | None = None
+    delta_ci: list[float] | None = None
+    if n_games >= 2:
+        g_idx = {g: i for i, g in enumerate(games)}
+        inv = np.array([g_idx[str(r["game_id"])] for r in non_push], dtype=np.int64)
+        counts = np.bincount(inv, minlength=n_games).astype("float64")
+        a_hits = np.bincount(
+            inv, weights=np.array([1.0 if r["active_correct"] else 0.0 for r in non_push]), minlength=n_games
+        )
+        c_hits = np.bincount(
+            inv, weights=np.array([1.0 if r["candidate_correct"] else 0.0 for r in non_push]), minlength=n_games
+        )
+        rng = np.random.default_rng(seed)
+        draws = rng.integers(0, n_games, size=(n_resamples, n_games))
+        w_mat = np.zeros((n_resamples, n_games), dtype="float64")
+        np.add.at(w_mat, (np.repeat(np.arange(n_resamples), n_games), draws.ravel()), 1.0)
+        denom = w_mat @ counts
+        ok = denom > 0
+        a_b = np.divide(w_mat @ a_hits, denom, out=np.zeros_like(denom), where=ok) * 100.0
+        c_b = np.divide(w_mat @ c_hits, denom, out=np.zeros_like(denom), where=ok) * 100.0
+        act_ci = _quantile_ci(a_b, ok, 2)
+        cand_ci = _quantile_ci(c_b, ok, 2)
+        delta_ci = _quantile_ci(c_b - a_b, ok, 2)
+
+    return {
+        "n_total_with_line": n_total,
+        "n_non_push": n_non_push,
+        "pushes": pushes,
+        "n_games": n_games,
+        "active_correct": act_correct,
+        "active_acc_pct": act_acc,
+        "active_acc_pct_ci95": act_ci,
+        "candidate_correct": cand_correct,
+        "candidate_acc_pct": cand_acc,
+        "candidate_acc_pct_ci95": cand_ci,
+        "delta_acc_pct": delta_acc,
+        "delta_acc_pct_ci95": delta_ci,
+    }
+
+
+def _build_cumulative_weighted_series(
+    cumulative_by_stat: Mapping[str, list[dict[str, Any]]],
+    stats_tuple: tuple[str, ...],
+    weights_map: Mapping[str, float],
+) -> list[dict[str, Any]]:
+    dates = sorted({
+        pt["game_date"]
+        for s in stats_tuple
+        for pt in cumulative_by_stat.get(s, [])
+    })
+    cum_lookup = {
+        s: {pt["game_date"]: pt for pt in cumulative_by_stat.get(s, [])}
+        for s in stats_tuple
+    }
+    series: list[dict[str, Any]] = []
+    last_seen: dict[str, dict[str, Any]] = {}
+    for day_str in dates:
+        for s in stats_tuple:
+            if day_str in cum_lookup[s]:
+                last_seen[s] = cum_lookup[s][day_str]
+        avail = [
+            s
+            for s in stats_tuple
+            if s in last_seen and last_seen[s].get("improvement_mae_pct_cum") is not None
+        ]
+        if not avail:
+            continue
+        w_sum = sum(weights_map[s] for s in avail)
+        w_impr = sum((weights_map[s] / w_sum) * float(last_seen[s]["improvement_mae_pct_cum"]) for s in avail)
+        series.append({
+            "game_date": day_str,
+            "n_games_cum": max(int(last_seen[s]["n_games_cum"]) for s in avail),
+            "n_player_games_cum": max(int(last_seen[s]["n_rows_cum"]) for s in avail),
+            "weighted_improvement_mae_pct_cum": round(w_impr, 2),
+            "stats_included": avail,
+        })
+    return series
+
+
+def _evaluate_weighted_group_status(
+    *,
+    stats_tuple: tuple[str, ...],
+    flagship_stats: tuple[str, ...],
+    by_stat: Mapping[str, Mapping[str, Any]],
+    weighted_relative: Mapping[str, Any],
+    consecutive_dates: int,
+    evaluable_pg: int,
+    min_practical_improvement_pct: float,
+    stage_key: str = "evaluation_stage",
+    status_key: str = "evaluation_status",
+) -> dict[str, Any]:
+    """Classify formal and exploratory evaluation status for a stat group without auto-promotion."""
+    present = [s for s in stats_tuple if s in by_stat]
+    missing = [s for s in stats_tuple if s not in by_stat]
+    all_formal = (
+        len(present) == len(stats_tuple)
+        and all(by_stat[s][stage_key] == "formal" for s in stats_tuple)
+    )
+    all_prelim = (
+        len(present) == len(stats_tuple)
+        and all(by_stat[s][stage_key] in {"preliminary", "formal"} for s in stats_tuple)
+    )
+    meets_formal = (
+        consecutive_dates >= PROSPECTIVE_MIN_DATES
+        and evaluable_pg >= PROSPECTIVE_TARGET_ROWS
+        and all_formal
+    )
+
+    w_impr = weighted_relative.get("weighted_improvement_mae_pct")
+    w_ci = weighted_relative.get("weighted_improvement_mae_pct_ci95")
+    inferior_stats = [s for s in present if by_stat[s][status_key] == "candidate_inferior"]
+    flagship_inferior = [
+        s for s in flagship_stats if s in by_stat and by_stat[s][status_key] == "candidate_inferior"
+    ]
+    superior_stats = [s for s in present if by_stat[s][status_key] == "candidate_superior"]
+
+    if meets_formal:
+        stage = "formal"
+        if flagship_inferior or (
+            w_ci is not None and w_ci[1] < 0.0 and w_impr is not None and w_impr <= -min_practical_improvement_pct
+        ):
+            status = "candidate_inferior"
+            reason = (
+                "flagship_stat_formal_regression"
+                if flagship_inferior
+                else "weighted_core_ci_below_zero_and_exceeds_practical_threshold"
+            )
+        elif (
+            w_ci is not None
+            and w_ci[0] > 0.0
+            and w_impr is not None
+            and w_impr >= min_practical_improvement_pct
+            and not inferior_stats
+        ):
+            status = "candidate_superior"
+            reason = "weighted_core_ci_above_zero_meets_practical_threshold_no_core_regression"
+        else:
+            status = "inconclusive"
+            if w_ci is not None and w_ci[0] > 0.0 and w_impr is not None and w_impr < min_practical_improvement_pct:
+                reason = "statistically_positive_but_below_practical_threshold"
+            elif inferior_stats:
+                reason = "mixed_results_with_core_stat_regression"
+            else:
+                reason = "weighted_core_ci_crosses_zero"
+        exploratory_status = status
+        exploratory_reason = reason
+    else:
+        stage = "preliminary" if all_prelim else "insufficient"
+        status = "insufficient_sample"
+        missing_parts: list[str] = []
+        if consecutive_dates < PROSPECTIVE_MIN_DATES:
+            missing_parts.append(f"consecutive_dates:{consecutive_dates}/{PROSPECTIVE_MIN_DATES}")
+        if evaluable_pg < PROSPECTIVE_TARGET_ROWS:
+            missing_parts.append(f"evaluable_player_games:{evaluable_pg}/{PROSPECTIVE_TARGET_ROWS}")
+        if not all_formal:
+            missing_parts.append("core_stats_below_formal_threshold")
+        reason = "formal_protocol_not_met:" + ",".join(missing_parts)
+
+        if not all_prelim or w_ci is None or w_impr is None:
+            exploratory_status = "insufficient_sample"
+            exploratory_reason = "below_preliminary_core_threshold"
+        elif w_ci[1] < 0.0 and w_impr <= -min_practical_improvement_pct:
+            exploratory_status = "candidate_inferior"
+            exploratory_reason = "exploratory_preliminary_regression_signal"
+        elif w_ci[0] > 0.0 and w_impr >= min_practical_improvement_pct and not inferior_stats:
+            exploratory_status = "candidate_superior"
+            exploratory_reason = "exploratory_preliminary_improvement_signal"
+        else:
+            exploratory_status = "inconclusive"
+            exploratory_reason = (
+                "exploratory_below_practical_threshold"
+                if (w_ci[0] > 0.0 and w_impr < min_practical_improvement_pct)
+                else "exploratory_ci_crosses_zero"
+            )
+
+    return {
+        "formal_stage": stage,
+        "status": status,
+        "status_reason": reason,
+        "is_formal_ready": meets_formal,
+        "exploratory_status": exploratory_status,
+        "exploratory_reason": exploratory_reason,
+        "superior_stats": superior_stats,
+        "inferior_stats": inferior_stats,
+        "flagship_inferior": flagship_inferior,
+        "stats_present": present,
+        "stats_missing": missing,
+    }
+
+
+def _compute_market_evaluation(
+    *,
+    played_bettable_entries: list[dict[str, Any]],
+    dnp_bettable_entries: list[dict[str, Any]],
+    exclusion_counts: Mapping[str, int],
+    total_played_games: int,
+    cohort_scope: str = "all_bettable",
+    bootstrap_replicas: int,
+    bootstrap_seed: int,
+) -> dict[str, Any]:
+    """Compute causal market directional accuracy, Paper Trading H2H, disagreements, and coverage."""
+    matched_played = [e for e in played_bettable_entries if e.get("market_quote") is not None]
+    matched_dnp = [e for e in dnp_bettable_entries if e.get("market_quote") is not None]
+
+    total_bettable_played = len(played_bettable_entries)
+    matched_count = len(matched_played)
+    matched_games_set = {str(e["game_id"]) for e in matched_played}
+    matched_pg_set = {(str(e["matchup_key"]), int(e["player_id"])) for e in matched_played}
+
+    by_bookmaker: dict[str, int] = {}
+    dir_rows: list[dict[str, Any]] = []
+    opp_dir_rows: list[dict[str, Any]] = []
+    act_picks: list[dict[str, Any]] = []
+    cand_picks: list[dict[str, Any]] = []
+
+    opp_picks_act: list[dict[str, Any]] = []
+    opp_picks_cand: list[dict[str, Any]] = []
+    only_cand_picks: list[dict[str, Any]] = []
+    only_act_picks: list[dict[str, Any]] = []
+    both_same_picks: list[dict[str, Any]] = []
+
+    by_stat_played: dict[str, list[dict[str, Any]]] = {s: [] for s in BETTABLE_CORE_STATS}
+    by_stat_matched: dict[str, list[dict[str, Any]]] = {s: [] for s in BETTABLE_CORE_STATS}
+    by_stat_dir: dict[str, list[dict[str, Any]]] = {s: [] for s in BETTABLE_CORE_STATS}
+    by_stat_act_picks: dict[str, list[dict[str, Any]]] = {s: [] for s in BETTABLE_CORE_STATS}
+    by_stat_cand_picks: dict[str, list[dict[str, Any]]] = {s: [] for s in BETTABLE_CORE_STATS}
+
+    for e in played_bettable_entries:
+        st = e["stat"]
+        if st in by_stat_played:
+            by_stat_played[st].append(e)
+
+    def _build_pick_rec(entry: Mapping[str, Any], eval_res: Mapping[str, Any], quote: Mapping[str, Any], is_dnp_void: bool) -> dict[str, Any]:
+        side = str(eval_res["side"])
+        odds = float(eval_res["pick_odds"])
+        if is_dnp_void:
+            status = "VOID"
+            profit = 0.0
+        else:
+            status = settle_pick_outcome(side, float(quote["line"]), float(entry["actual"]))
+            profit = float(compute_pick_profit(status, odds, stake=1.0) or 0.0)
+        return {
+            "game_date": entry["game_date"],
+            "game_id": str(entry["game_id"]),
+            "player_id": int(entry["player_id"]),
+            "stat": entry["stat"],
+            "side": side,
+            "line": float(quote["line"]),
+            "odds_decimal": odds,
+            "stake_units": 1.0,
+            "status": status,
+            "profit_units": profit,
+        }
+
+    for e in matched_played:
+        quote = e["market_quote"]
+        bm = str(quote["bookmaker"])
+        by_bookmaker[bm] = by_bookmaker.get(bm, 0) + 1
+
+        st = e["stat"]
+        line_v = float(quote["line"])
+        over_o = float(quote["over_odds"])
+        under_o = float(quote["under_odds"])
+        actual_v = float(e["actual"])
+        act_v = float(e["active"])
+        cand_v = float(e["candidate"])
+
+        by_stat_matched[st].append(e)
+
+        act_eval = _evaluate_market_side_and_pick(act_v, line_v, over_o, under_o, st)
+        cand_eval = _evaluate_market_side_and_pick(cand_v, line_v, over_o, under_o, st)
+
+        is_push = abs(actual_v - line_v) < EPSILON
+        act_ok = bool(act_eval["side"] is not None and settle_pick_outcome(act_eval["side"], line_v, actual_v) == "WIN")
+        cand_ok = bool(cand_eval["side"] is not None and settle_pick_outcome(cand_eval["side"], line_v, actual_v) == "WIN")
+        d_rec = {
+            "game_id": str(e["game_id"]),
+            "is_push": is_push,
+            "active_correct": act_ok,
+            "candidate_correct": cand_ok,
+        }
+        dir_rows.append(d_rec)
+        by_stat_dir[st].append(d_rec)
+        if act_eval["side"] is not None and cand_eval["side"] is not None and act_eval["side"] != cand_eval["side"]:
+            opp_dir_rows.append(d_rec)
+
+        a_rec = _build_pick_rec(e, act_eval, quote, False) if act_eval["fires_pick"] else None
+        c_rec = _build_pick_rec(e, cand_eval, quote, False) if cand_eval["fires_pick"] else None
+        if a_rec is not None:
+            act_picks.append(a_rec)
+            by_stat_act_picks[st].append(a_rec)
+        if c_rec is not None:
+            cand_picks.append(c_rec)
+            by_stat_cand_picks[st].append(c_rec)
+
+        if a_rec is not None and c_rec is not None:
+            if a_rec["side"] != c_rec["side"]:
+                opp_picks_act.append(a_rec)
+                opp_picks_cand.append(c_rec)
+            else:
+                both_same_picks.append(c_rec)
+        elif c_rec is not None and a_rec is None:
+            only_cand_picks.append(c_rec)
+        elif a_rec is not None and c_rec is None:
+            only_act_picks.append(a_rec)
+
+    dnp_void_count = 0
+    for e in matched_dnp:
+        quote = e["market_quote"]
+        st = e["stat"]
+        line_v = float(quote["line"])
+        over_o = float(quote["over_odds"])
+        under_o = float(quote["under_odds"])
+        act_eval = _evaluate_market_side_and_pick(float(e["active"]), line_v, over_o, under_o, st)
+        cand_eval = _evaluate_market_side_and_pick(float(e["candidate"]), line_v, over_o, under_o, st)
+        a_rec = _build_pick_rec(e, act_eval, quote, True) if act_eval["fires_pick"] else None
+        c_rec = _build_pick_rec(e, cand_eval, quote, True) if cand_eval["fires_pick"] else None
+        if a_rec is not None or c_rec is not None:
+            dnp_void_count += 1
+        if a_rec is not None:
+            act_picks.append(a_rec)
+            by_stat_act_picks[st].append(a_rec)
+        if c_rec is not None:
+            cand_picks.append(c_rec)
+            by_stat_cand_picks[st].append(c_rec)
+        if a_rec is not None and c_rec is not None:
+            if a_rec["side"] != c_rec["side"]:
+                opp_picks_act.append(a_rec)
+                opp_picks_cand.append(c_rec)
+            else:
+                both_same_picks.append(c_rec)
+        elif c_rec is not None:
+            only_cand_picks.append(c_rec)
+        elif a_rec is not None:
+            only_act_picks.append(a_rec)
+
+    universe_games = sorted(
+        matched_games_set
+        | {str(r["game_id"]) for r in act_picks}
+        | {str(r["game_id"]) for r in cand_picks}
+    )
+
+    dir_summary = _bootstrap_directional_rows(dir_rows, n_resamples=bootstrap_replicas, seed=bootstrap_seed)
+    h2h_summary = _bootstrap_market_h2h_pair(
+        act_picks, cand_picks, universe_games, n_resamples=bootstrap_replicas, seed=bootstrap_seed
+    )
+
+    opp_all_dir = _bootstrap_directional_rows(opp_dir_rows, n_resamples=bootstrap_replicas, seed=bootstrap_seed)
+    opp_picks_h2h = _bootstrap_market_h2h_pair(
+        opp_picks_act,
+        opp_picks_cand,
+        sorted({str(r["game_id"]) for r in opp_picks_act} | {str(r["game_id"]) for r in opp_picks_cand}),
+        n_resamples=bootstrap_replicas,
+        seed=bootstrap_seed,
+    )
+    only_cand_h2h = _bootstrap_market_h2h_pair(
+        [],
+        only_cand_picks,
+        sorted({str(r["game_id"]) for r in only_cand_picks}),
+        n_resamples=bootstrap_replicas,
+        seed=bootstrap_seed,
+    )
+    only_act_h2h = _bootstrap_market_h2h_pair(
+        only_act_picks,
+        [],
+        sorted({str(r["game_id"]) for r in only_act_picks}),
+        n_resamples=bootstrap_replicas,
+        seed=bootstrap_seed,
+    )
+    both_same_summary = _summarize_pick_records_with_sides(both_same_picks)
+
+    by_stat_out: list[dict[str, Any]] = []
+    for st in BETTABLE_CORE_STATS:
+        played_st = by_stat_played[st]
+        matched_st = by_stat_matched[st]
+        n_tot_st = len(played_st)
+        n_line_st = len(matched_st)
+        cov_st = round(n_line_st / n_tot_st * 100.0, 2) if n_tot_st > 0 else 0.0
+        mae_act_st = mae_cand_st = impr_st = bias_act_st = bias_cand_st = None
+        delta_mae_ci_st = None
+        if n_line_st > 0:
+            y_s = np.array([float(r["actual"]) for r in matched_st], dtype="float64")
+            e_a = np.array([float(r["active"]) for r in matched_st], dtype="float64") - y_s
+            e_c = np.array([float(r["candidate"]) for r in matched_st], dtype="float64") - y_s
+            g_s = np.array([str(r["game_id"]) for r in matched_st])
+            mae_a_f = float(np.mean(np.abs(e_a)))
+            mae_c_f = float(np.mean(np.abs(e_c)))
+            mae_act_st = round(mae_a_f, 4)
+            mae_cand_st = round(mae_c_f, 4)
+            impr_st = round((mae_a_f - mae_c_f) / mae_a_f * 100.0, 2) if mae_a_f > 1e-12 else None
+            bias_act_st = round(float(np.mean(e_a)), 4)
+            bias_cand_st = round(float(np.mean(e_c)), 4)
+            boot_st = _game_cluster_bootstrap_h2h(
+                g_s, e_c, e_a, n_resamples=bootstrap_replicas, seed=bootstrap_seed
+            )
+            delta_mae_ci_st = boot_st["delta_mae_ci95"]
+
+        dir_st = _bootstrap_directional_rows(by_stat_dir[st], n_resamples=bootstrap_replicas, seed=bootstrap_seed)
+        picks_st = _bootstrap_market_h2h_pair(
+            by_stat_act_picks[st],
+            by_stat_cand_picks[st],
+            sorted({str(r["game_id"]) for r in matched_st}),
+            n_resamples=bootstrap_replicas,
+            seed=bootstrap_seed,
+        )
+        by_stat_out.append({
+            "stat": st,
+            "n_played_total": n_tot_st,
+            "n_with_line": n_line_st,
+            "line_coverage_pct": cov_st,
+            "n_games_with_line": len({str(r["game_id"]) for r in matched_st}),
+            "mae_active": mae_act_st,
+            "mae_candidate": mae_cand_st,
+            "improvement_mae_pct": impr_st,
+            "delta_mae_ci95": delta_mae_ci_st,
+            "bias_active": bias_act_st,
+            "bias_candidate": bias_cand_st,
+            "directional_active_pct": dir_st["active_acc_pct"],
+            "directional_candidate_pct": dir_st["candidate_acc_pct"],
+            "delta_directional_pct": dir_st["delta_acc_pct"],
+            "delta_directional_pct_ci95": dir_st["delta_acc_pct_ci95"],
+            "active_picks": picks_st["active"],
+            "candidate_picks": picks_st["candidate"],
+        })
+
+    min_decided = min(h2h_summary["active"]["decided"], h2h_summary["candidate"]["decided"])
+    is_exploratory = len(universe_games) < MARKET_EVAL_MIN_GAMES or min_decided < MARKET_EVAL_MIN_DECIDED_PICKS
+
+    return {
+        "protocol": {
+            "version": MARKET_PROTOCOL_VERSION,
+            "cohort_scope": cohort_scope,
+            "causality_rule": "observed_at <= available_at <= prediction_cutoff < tipoff_utc",
+            "decision_cutoff_field": "prediction_cutoff",
+            "line_selection_policy": MARKET_LINE_SELECTION_POLICY,
+            "bookmaker_priority": list(PREFERRED_BOOKMAKERS),
+            "bettable_stats": list(BETTABLE_CORE_STATS),
+            "edge_thresholds_used": {s: DEFAULT_MIN_EDGE_BY_STAT[s] for s in BETTABLE_CORE_STATS if s in DEFAULT_MIN_EDGE_BY_STAT},
+            "edge_thresholds_source": "production_default_immutable",
+            "auto_track_excluded_stats": sorted(AUTO_TRACK_EXCLUDED_STATS),
+            "no_synthetic_fallback_odds": True,
+            "is_exploratory": is_exploratory,
+            "exploratory_min_games": MARKET_EVAL_MIN_GAMES,
+            "exploratory_min_decided_picks": MARKET_EVAL_MIN_DECIDED_PICKS,
+            "auto_promotion_enabled": False,
+        },
+        "coverage": {
+            "total_bettable_played_rows": total_bettable_played,
+            "matched_verified_rows": matched_count,
+            "coverage_pct": round(matched_count / total_bettable_played * 100.0, 2) if total_bettable_played > 0 else 0.0,
+            "matched_games": len(matched_games_set),
+            "total_games": total_played_games,
+            "matched_player_games": len(matched_pg_set),
+            "dnp_matched_void_picks": dnp_void_count,
+            "by_bookmaker": by_bookmaker,
+            "exclusions": {
+                "odds_available_after_decision_cutoff": int(exclusion_counts.get("odds_available_after_decision_cutoff", 0)),
+                "odds_missing_availability_marker": int(exclusion_counts.get("odds_missing_availability_marker", 0)),
+                "single_sided_or_incomplete_odds": int(exclusion_counts.get("single_sided_or_incomplete_odds", 0)),
+                "ambiguous_player_or_event_identity": int(exclusion_counts.get("ambiguous_player_or_event_identity", 0)),
+                "no_market_line_for_stat": int(exclusion_counts.get("no_market_line_for_stat", 0)),
+            },
+        },
+        "directional_accuracy": dir_summary,
+        "paper_trading_h2h": h2h_summary,
+        "disagreements": {
+            "opposite_sides_all_lines": {
+                "n": opp_all_dir["n_total_with_line"],
+                "n_non_push": opp_all_dir["n_non_push"],
+                "pushes": opp_all_dir["pushes"],
+                "n_games": opp_all_dir["n_games"],
+                "active_correct": opp_all_dir["active_correct"],
+                "active_acc_pct": opp_all_dir["active_acc_pct"],
+                "candidate_correct": opp_all_dir["candidate_correct"],
+                "candidate_acc_pct": opp_all_dir["candidate_acc_pct"],
+                "delta_acc_pct": opp_all_dir["delta_acc_pct"],
+                "delta_acc_pct_ci95": opp_all_dir["delta_acc_pct_ci95"],
+            },
+            "opposite_sides_picks": {
+                "n": len(opp_picks_cand),
+                "n_games": opp_picks_h2h["comparison"]["n_games"],
+                **opp_picks_h2h,
+            },
+            "only_candidate_picks": {
+                "n": len(only_cand_picks),
+                "n_games": len({str(r["game_id"]) for r in only_cand_picks}),
+                "candidate": only_cand_h2h["candidate"],
+            },
+            "only_active_picks": {
+                "n": len(only_act_picks),
+                "n_games": len({str(r["game_id"]) for r in only_act_picks}),
+                "active": only_act_h2h["active"],
+            },
+            "both_same_side_picks": {
+                "n": len(both_same_picks),
+                "n_games": len({str(r["game_id"]) for r in both_same_picks}),
+                "summary": both_same_summary,
+            },
+        },
+        "by_stat": by_stat_out,
+    }
+
+
 def read_shadow_comparisons(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -790,9 +2002,11 @@ def read_shadow_comparisons(
     model_id: str | None = None,
     stat: str | None = None,
     prospective_only: bool = False,
+    only_with_line: bool = False,
+    disagreements_only: bool = False,
     limit: int = 200,
 ) -> dict[str, Any]:
-    """Read canonically deduplicated persisted experimental shadow predictions (with actuals when finalized)."""
+    """Read canonically deduplicated persisted experimental shadow predictions (with actuals & causal market lines)."""
     table_check = con.execute(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'prediction_snapshots'"
     ).fetchone()
@@ -800,9 +2014,42 @@ def read_shadow_comparisons(
         return {
             "experimental": True,
             "not_included_in_official_picks": True,
+            "available_dates": [],
             "count": 0,
             "rows": [],
         }
+
+    avail_where = ["r.source = ?"]
+    avail_params: list[Any] = [SHADOW_SOURCE]
+    if model_id:
+        avail_where.append("s.model_version = ?")
+        avail_params.append(model_id)
+    date_rows = con.execute(
+        f"""
+        SELECT DISTINCT
+            r.game_date::VARCHAR AS game_date,
+            s.prediction_cutoff,
+            s.generated_at,
+            a.available_at,
+            s.intermediate_json
+        FROM prediction_snapshots s
+        JOIN prediction_runs r ON r.run_id = s.run_id
+        LEFT JOIN prediction_run_availability a ON a.run_id = r.run_id
+        WHERE {' AND '.join(avail_where)}
+        """,
+        avail_params,
+    ).fetchall()
+    avail_dates_set: set[str] = set()
+    for d_raw, c_raw, g_raw, a_raw, meta_raw in date_rows:
+        g_s = str(d_raw or "")[:10]
+        if not g_s:
+            continue
+        if prospective_only:
+            meta_d = json.loads(meta_raw) if meta_raw else {}
+            if not _is_strictly_prospective(meta_d, c_raw, g_raw, a_raw):
+                continue
+        avail_dates_set.add(g_s)
+    available_dates = sorted(avail_dates_set, reverse=True)
 
     where = ["r.source = ?"]
     params: list[Any] = [SHADOW_SOURCE]
@@ -849,6 +2096,7 @@ def read_shadow_comparisons(
     ).fetchall()
 
     game_index = _build_official_game_index(con)
+    market_index = _build_causal_market_index(con)
     player_logs: dict[tuple[str, int], dict[str, float | None]] = game_index["player_logs"]
 
     dedup: dict[tuple[str, int, str, str], tuple[tuple[datetime, datetime, int, str], dict[str, Any]]] = {}
@@ -862,22 +2110,11 @@ def read_shadow_comparisons(
         stat_key = str(rec[9])
         model_ver = str(rec[12])
         cutoff_dt = _to_utc(rec[14]) or datetime.min.replace(tzinfo=UTC)
-        gen_dt = _to_utc(rec[15])
         avail_dt = _to_utc(rec[16]) or datetime.min.replace(tzinfo=UTC)
         meta = json.loads(rec[19]) if rec[19] else {}
         tipoff_dt = _to_utc(meta.get("tipoff_utc"))
 
-        strictly_prospective = (
-            bool(meta.get("prospective_eligible", False))
-            and not bool(meta.get("retrospective", False))
-            and tipoff_dt is not None
-            and rec[14] is not None
-            and gen_dt is not None
-            and rec[16] is not None
-            and cutoff_dt < tipoff_dt
-            and gen_dt < tipoff_dt
-            and avail_dt < tipoff_dt
-        )
+        strictly_prospective = _is_strictly_prospective(meta, rec[14], rec[15], rec[16])
         if prospective_only and not strictly_prospective:
             continue
 
@@ -900,6 +2137,60 @@ def read_shadow_comparisons(
         actual_min = actual_map.get("min")
         active_val = meta.get("active_value")
         cand_val = float(rec[10])
+        act_float = float(active_val) if active_val is not None else None
+
+        quote, _m_reason = _match_causal_market_quote(
+            market_index=market_index,
+            gdate=gdate,
+            raw_gid=raw_gid,
+            resolved_gid=resolved.resolved_game_id,
+            team_id=tid,
+            opp_team_id=opp_tid,
+            team_abbr=rec[7],
+            opp_abbr=rec[8],
+            player_id=pid,
+            player_name=rec[6],
+            stat=stat_key,
+            decision_cutoff=_to_utc(rec[14]),
+            tipoff_dt=tipoff_dt,
+        )
+        mkt_line = quote["line"] if quote is not None else None
+        mkt_bm = quote["bookmaker"] if quote is not None else None
+        mkt_over = quote["over_odds"] if quote is not None else None
+        mkt_under = quote["under_odds"] if quote is not None else None
+
+        cand_side = cand_edge = cand_fires = None
+        act_side = act_edge = act_fires = None
+        disagree_type = None
+        ou_winner = None
+        if quote is not None:
+            c_eval = _evaluate_market_side_and_pick(
+                cand_val, mkt_line, mkt_over, mkt_under, stat_key
+            )
+            cand_side = c_eval["side"]
+            cand_edge = c_eval["edge"]
+            cand_fires = c_eval["fires_pick"]
+            a_eval = (
+                _evaluate_market_side_and_pick(
+                    act_float, mkt_line, mkt_over, mkt_under, stat_key
+                )
+                if act_float is not None
+                else None
+            )
+            if a_eval is not None:
+                act_side = a_eval["side"]
+                act_edge = a_eval["edge"]
+                act_fires = a_eval["fires_pick"]
+                disagree_type = _classify_market_disagreement(a_eval, c_eval)
+            if actual_val is not None:
+                if actual_min is not None and float(actual_min) <= 0.0:
+                    ou_winner = "VOID"
+                else:
+                    act_f = float(actual_val)
+                    if abs(act_f - mkt_line) < EPSILON:
+                        ou_winner = "PUSH"
+                    else:
+                        ou_winner = "OVER" if act_f > mkt_line else "UNDER"
 
         item = {
             "run_id": run_id,
@@ -914,9 +2205,9 @@ def read_shadow_comparisons(
             "stat": stat_key,
             "candidate_value": cand_val,
             "candidate_minutes": float(rec[11]),
-            "active_value": float(active_val) if active_val is not None else None,
+            "active_value": act_float,
             "delta_candidate_minus_active": (
-                round(cand_val - float(active_val), 2) if active_val is not None else None
+                round(cand_val - act_float, 2) if act_float is not None else None
             ),
             "model_id": model_ver,
             "active_model_id": meta.get("active_model_id"),
@@ -936,14 +2227,32 @@ def read_shadow_comparisons(
             "role": meta.get("role"),
             "actual_value": float(actual_val) if actual_val is not None else None,
             "actual_minutes": float(actual_min) if actual_min is not None else None,
+            "market_line": mkt_line,
+            "market_bookmaker": mkt_bm,
+            "market_over_odds": mkt_over,
+            "market_under_odds": mkt_under,
+            "active_side": act_side,
+            "candidate_side": cand_side,
+            "active_edge": act_edge,
+            "candidate_edge": cand_edge,
+            "active_fires_pick": act_fires,
+            "candidate_fires_pick": cand_fires,
+            "disagreement_type": disagree_type,
+            "market_ou_winner": ou_winner,
             "_sort_ordinal": int(rec[20] or 0),
         }
         prev = dedup.get(dedup_key)
         if prev is None or rank_key > prev[0]:
             dedup[dedup_key] = (rank_key, item)
 
+    rows_list = [v[1] for v in dedup.values()]
+    if only_with_line:
+        rows_list = [r for r in rows_list if r["market_line"] is not None]
+    if disagreements_only:
+        rows_list = [r for r in rows_list if r["disagreement_type"] in _DISAGREEMENT_FILTER_TYPES]
+
     ordered = sorted(
-        (v[1] for v in dedup.values()),
+        rows_list,
         key=lambda x: (x["game_date"], x["game_id"], -x["player_id"], -x["_sort_ordinal"]),
         reverse=True,
     )[: int(limit)]
@@ -954,6 +2263,7 @@ def read_shadow_comparisons(
         "experimental": True,
         "not_included_in_official_picks": True,
         "dedup_rule": DEDUP_RULE,
+        "available_dates": available_dates,
         "count": len(ordered),
         "rows": ordered,
     }
@@ -1105,16 +2415,17 @@ def _joint_core_relative_bootstrap(
     core_arrays: Mapping[str, tuple[np.ndarray, np.ndarray, np.ndarray]],
     base_weights: Mapping[str, float],
     *,
+    target_stats: tuple[str, ...] = CORE_EVAL_STATS,
     n_resamples: int = BOOTSTRAP_REPLICAS,
     seed: int = BOOTSTRAP_SEED,
 ) -> dict[str, Any]:
-    """Joint game-clustered bootstrap of weighted relative MAE improvement (%) across core stats.
+    """Joint game-clustered bootstrap of weighted relative MAE improvement (%) across target stats.
 
     Never mixes raw errors of different scales: each statistic contributes its dimensionless
     relative MAE improvement `(active_mae - candidate_mae) / active_mae * 100` weighted by
     explicit pre-specified weights, preserving cross-stat covariance within each NBA game.
     """
-    present = [s for s in CORE_EVAL_STATS if s in core_arrays and len(core_arrays[s][0]) > 0]
+    present = [s for s in target_stats if s in core_arrays and len(core_arrays[s][0]) > 0]
     if not present:
         return {
             "stats_included": [],
@@ -1373,6 +2684,7 @@ def grade_prospective_shadow(
     *,
     active_model_id: str | None = None,
     rotation_policy: str | None = None,
+    cohort: str = "all",
     window_start_date: str | None = None,
     window_end_date: str | None = None,
     bootstrap_replicas: int = BOOTSTRAP_REPLICAS,
@@ -1380,6 +2692,9 @@ def grade_prospective_shadow(
     min_practical_improvement_pct: float = DEFAULT_PRACTICAL_IMPROVEMENT_PCT,
 ) -> dict[str, Any]:
     """Grade strictly prospective, canonically deduplicated shadow predictions under shadow-eval-v1."""
+    if cohort not in VALID_COHORTS:
+        raise ValueError(f"Cohorte inválida: {cohort}. Opciones: {', '.join(VALID_COHORTS)}")
+
     where = ["r.source = ?", "s.model_version = ?"]
     params: list[Any] = [SHADOW_SOURCE, model_id]
     if window_start_date:
@@ -1405,7 +2720,10 @@ def grade_prospective_shadow(
             a.available_at,
             s.injury_capture_id::VARCHAR,
             s.injury_provenance_status,
-            s.intermediate_json
+            s.intermediate_json,
+            s.team_abbreviation,
+            s.opponent_abbreviation,
+            s.player_name
         FROM prediction_snapshots s
         JOIN prediction_runs r ON r.run_id = s.run_id
         LEFT JOIN prediction_run_availability a ON a.run_id = r.run_id
@@ -1415,6 +2733,7 @@ def grade_prospective_shadow(
     ).fetchall()
 
     game_index = _build_official_game_index(con)
+    market_index = _build_causal_market_index(con)
     team_min_map: dict[tuple[str, int], float] = game_index["team_min_map"]
     player_logs: dict[tuple[str, int], dict[str, float | None]] = game_index["player_logs"]
     games_by_date: dict[str, set[str]] = game_index["games_by_date"]
@@ -1426,25 +2745,13 @@ def grade_prospective_shadow(
 
     for rec in raw_rows:
         cutoff_dt = _to_utc(rec[8])
-        gen_dt = _to_utc(rec[9])
         avail_dt = _to_utc(rec[10])
         meta = json.loads(rec[13]) if rec[13] else {}
-        tipoff_dt = _to_utc(meta.get("tipoff_utc"))
 
-        is_prospective = (
-            bool(meta.get("prospective_eligible", False))
-            and not bool(meta.get("retrospective", False))
-            and tipoff_dt is not None
-            and cutoff_dt is not None
-            and gen_dt is not None
-            and avail_dt is not None
-            and gen_dt < tipoff_dt
-            and cutoff_dt < tipoff_dt
-            and avail_dt < tipoff_dt
-        )
-        if not is_prospective:
+        if not _is_strictly_prospective(meta, rec[8], rec[9], rec[10]):
             excluded_non_prospective += 1
             continue
+        assert cutoff_dt is not None and avail_dt is not None
 
         row_active_id = str(meta.get("active_model_id") or "unknown")
         row_rot_policy = str(meta.get("rotation_policy") or "raw")
@@ -1560,8 +2867,18 @@ def grade_prospective_shadow(
     covered_dates: set[str] = set()
     captured_matchups_by_date: dict[str, set[str]] = {}
     resolved_games_by_date: dict[str, set[str]] = {}
-    by_stat_records: dict[str, list[dict[str, Any]]] = {}
-    ou_records: list[dict[str, Any]] = []
+    played_entries: list[dict[str, Any]] = []
+    played_bettable_entries: list[dict[str, Any]] = []
+    dnp_bettable_entries: list[dict[str, Any]] = []
+    dnp_pg_dates: set[tuple[tuple[str, int], str]] = set()
+    sym_proj_min_by_pg: dict[tuple[str, int], float] = {}
+    exclusion_counts: dict[str, int] = {
+        "odds_available_after_decision_cutoff": 0,
+        "odds_missing_availability_marker": 0,
+        "single_sided_or_incomplete_odds": 0,
+        "ambiguous_player_or_event_identity": 0,
+        "no_market_line_for_stat": 0,
+    }
     pred_counts = {
         "captured_prospective": len(eligible_entries),
         "pending": 0,
@@ -1573,9 +2890,16 @@ def grade_prospective_shadow(
     for _rank_key, rec, meta, resolved in eligible_entries:
         gdate = str(rec[1])[:10] if rec[1] is not None else ""
         tid = int(rec[2]) if rec[2] is not None else -1
+        opp_tid = int(rec[3]) if rec[3] is not None else None
+        raw_gid = str(rec[4] or "")
         pid, stat = int(rec[5]), str(rec[6])
         pred_val = float(rec[7])
+        decision_cutoff = _to_utc(rec[8])
+        tipoff_dt = _to_utc(meta.get("tipoff_utc"))
         inj_status = str(rec[12] or "")
+        team_abbr = str(rec[14]) if rec[14] is not None else None
+        opp_abbr = str(rec[15]) if rec[15] is not None else None
+        player_name = str(rec[16]) if rec[16] is not None else None
 
         is_rejected = resolved.resolution_status in {
             "ambiguous_game_resolution",
@@ -1633,6 +2957,44 @@ def grade_prospective_shadow(
             if meta.get("has_wowy_signal"):
                 strata_counts["with_wowy_signal"] += 1
 
+        act_val_raw = meta.get("active_value")
+        act_pred_f = float(act_val_raw) if act_val_raw is not None else np.nan
+        both_pred_finite = np.isfinite(pred_val) and np.isfinite(act_pred_f)
+        if both_pred_finite and stat == "min":
+            sym_proj_min_by_pg[pg_key] = (act_pred_f + pred_val) / 2.0
+
+        if outcome_class in {"confirmed_dnp", "unknown_absence"}:
+            dnp_pg_dates.add((pg_key, gdate))
+            if stat in _BETTABLE_STAT_SET and both_pred_finite:
+                quote, _ = _match_causal_market_quote(
+                    market_index=market_index,
+                    gdate=gdate,
+                    raw_gid=raw_gid,
+                    resolved_gid=resolved.resolved_game_id,
+                    team_id=tid if tid >= 0 else None,
+                    opp_team_id=opp_tid,
+                    team_abbr=team_abbr,
+                    opp_abbr=opp_abbr,
+                    player_id=pid,
+                    player_name=player_name,
+                    stat=stat,
+                    decision_cutoff=decision_cutoff,
+                    tipoff_dt=tipoff_dt,
+                )
+                if quote is not None:
+                    dnp_bettable_entries.append({
+                        "game_date": gdate,
+                        "game_id": resolved.canonical_cluster_id,
+                        "matchup_key": resolved.canonical_matchup_key,
+                        "pg_key": pg_key,
+                        "player_id": pid,
+                        "stat": stat,
+                        "candidate": pred_val,
+                        "active": act_pred_f,
+                        "market_quote": quote,
+                    })
+            continue
+
         if outcome_class != "played":
             continue
 
@@ -1640,15 +3002,35 @@ def grade_prospective_shadow(
         if act is None:
             continue
 
-        act_val_raw = meta.get("active_value")
-        act_pred_f = float(act_val_raw) if act_val_raw is not None else np.nan
-        if np.isfinite(pred_val) and np.isfinite(act_pred_f) and np.isfinite(float(act)):
+        if both_pred_finite and np.isfinite(float(act)):
             pred_counts["eligible_paired"] += 1
 
-        by_stat_records.setdefault(stat, []).append({
+        quote: dict[str, Any] | None = None
+        quote_reason = "no_market_line_for_stat"
+        if both_pred_finite and np.isfinite(float(act)) and stat in MARKET_TO_STAT.values():
+            quote, quote_reason = _match_causal_market_quote(
+                market_index=market_index,
+                gdate=gdate,
+                raw_gid=raw_gid,
+                resolved_gid=resolved.resolved_game_id,
+                team_id=tid if tid >= 0 else None,
+                opp_team_id=opp_tid,
+                team_abbr=team_abbr,
+                opp_abbr=opp_abbr,
+                player_id=pid,
+                player_name=player_name,
+                stat=stat,
+                decision_cutoff=decision_cutoff,
+                tipoff_dt=tipoff_dt,
+            )
+
+        entry_rec = {
             "game_date": gdate,
             "game_id": resolved.canonical_cluster_id,
+            "matchup_key": resolved.canonical_matchup_key,
+            "pg_key": pg_key,
             "player_id": pid,
+            "stat": stat,
             "actual": float(act),
             "candidate": pred_val,
             "active": act_pred_f,
@@ -1657,19 +3039,74 @@ def grade_prospective_shadow(
                 float(meta["baseline_median_l10"]) if meta.get("baseline_median_l10") is not None else np.nan
             ),
             "method": meta.get("method"),
-        })
+            "paired_h2h": bool(both_pred_finite and np.isfinite(float(act))),
+            "market_quote": quote,
+            "quote_reason": quote_reason,
+            "meta": meta,
+        }
+        played_entries.append(entry_rec)
+        if stat in _BETTABLE_STAT_SET and entry_rec["paired_h2h"]:
+            played_bettable_entries.append(entry_rec)
+            if quote is None:
+                exclusion_counts[quote_reason] = exclusion_counts.get(quote_reason, 0) + 1
 
-        # Optional prospective Over/Under probability comparison (only when BOTH models emitted verified pregame probs)
+    # Compute symmetric cohort counts across all 3 universe filters (zero silent fallback)
+    cohort_summary_counts: dict[str, dict[str, int]] = {}
+    for cname in VALID_COHORTS:
+        c_bettable = 0
+        c_all = 0
+        c_pgs: set[tuple[str, int]] = set()
+        c_games: set[str] = set()
+        for e in played_entries:
+            if not e["paired_h2h"]:
+                continue
+            if cname == "market_lines" and e["market_quote"] is None:
+                continue
+            if cname == "rotation" and sym_proj_min_by_pg.get(e["pg_key"], -1.0) < ROTATION_MIN_PROJECTED_MINUTES:
+                continue
+            c_all += 1
+            if e["stat"] in _BETTABLE_STAT_SET:
+                c_bettable += 1
+            c_pgs.add(e["pg_key"])
+            c_games.add(str(e["game_id"]))
+        cohort_summary_counts[cname] = {
+            "bettable_paired_rows": c_bettable,
+            "all_paired_rows": c_all,
+            "player_games": len(c_pgs),
+            "games": len(c_games),
+        }
+
+    # Apply requested cohort filter strictly (NEVER fall back silently to another cohort!)
+    by_stat_records: dict[str, list[dict[str, Any]]] = {}
+    ou_records: list[dict[str, Any]] = []
+    for e in played_entries:
+        if cohort == "market_lines" and e["market_quote"] is None:
+            continue
+        if cohort == "rotation" and sym_proj_min_by_pg.get(e["pg_key"], -1.0) < ROTATION_MIN_PROJECTED_MINUTES:
+            continue
+        stat = e["stat"]
+        by_stat_records.setdefault(stat, []).append({
+            "game_date": e["game_date"],
+            "game_id": e["game_id"],
+            "player_id": e["player_id"],
+            "actual": e["actual"],
+            "candidate": e["candidate"],
+            "active": e["active"],
+            "ewma": e["ewma"],
+            "median_l10": e["median_l10"],
+            "method": e["method"],
+        })
+        meta = e["meta"]
         cand_p_over = meta.get("candidate_p_over") if meta.get("candidate_p_over") is not None else meta.get("p_over")
         act_p_over = meta.get("active_p_over")
         mkt_line = meta.get("market_line") if meta.get("market_line") is not None else meta.get("line")
         if cand_p_over is not None and act_p_over is not None and mkt_line is not None:
             try:
                 ou_records.append({
-                    "game_date": gdate,
-                    "game_id": resolved.canonical_cluster_id,
+                    "game_date": e["game_date"],
+                    "game_id": e["game_id"],
                     "stat": stat,
-                    "actual": float(act),
+                    "actual": float(e["actual"]),
                     "line": float(mkt_line),
                     "candidate_p_over": float(cand_p_over),
                     "active_p_over": float(act_p_over),
@@ -1685,8 +3122,10 @@ def grade_prospective_shadow(
     metrics_played: dict[str, Any] = {}
     by_stat_raw: dict[str, dict[str, Any]] = {}
     core_boot_arrays: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
+    bettable_boot_arrays: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
     cumulative_by_stat: dict[str, list[dict[str, Any]]] = {}
     core_h2h_totals = {"candidate_wins": 0, "active_wins": 0, "ties": 0, "n_paired": 0}
+    bettable_h2h_totals = {"candidate_wins": 0, "active_wins": 0, "ties": 0, "n_paired": 0}
     all_h2h_totals = {"candidate_wins": 0, "active_wins": 0, "ties": 0, "n_paired": 0}
 
     for stat, recs in sorted(by_stat_records.items()):
@@ -1782,6 +3221,8 @@ def grade_prospective_shadow(
 
         if stat in CORE_EVAL_STATS:
             core_boot_arrays[stat] = (g_sub, abs_cand, abs_act)
+        if stat in BETTABLE_CORE_STATS:
+            bettable_boot_arrays[stat] = (g_sub, abs_cand, abs_act)
 
         cand_mae = float(np.mean(abs_cand))
         act_mae = float(np.mean(abs_act))
@@ -1810,6 +3251,11 @@ def grade_prospective_shadow(
             core_h2h_totals["active_wins"] += act_wins
             core_h2h_totals["ties"] += ties
             core_h2h_totals["n_paired"] += n_paired_h2h
+        if stat in BETTABLE_CORE_STATS:
+            bettable_h2h_totals["candidate_wins"] += cand_wins
+            bettable_h2h_totals["active_wins"] += act_wins
+            bettable_h2h_totals["ties"] += ties
+            bettable_h2h_totals["n_paired"] += n_paired_h2h
 
         boot_h2h = _game_cluster_bootstrap_h2h(
             g_sub,
@@ -1915,13 +3361,19 @@ def grade_prospective_shadow(
             "p_value_holm": None,
         }
 
-    # Step 4: Multiple-comparison control (Holm-Bonferroni) across core family & secondary stats
+    # Step 4: Multiple-comparison control (Holm-Bonferroni) across core (8), bettable (7), & all stats
     core_pvals = {
         s: by_stat_raw[s]["p_value_two_sided"]
         for s in CORE_EVAL_STATS
         if s in by_stat_raw and by_stat_raw[s]["n_paired"] > 0
     }
     core_p_holm = _holm_bonferroni(core_pvals)
+    bettable_pvals = {
+        s: by_stat_raw[s]["p_value_two_sided"]
+        for s in BETTABLE_CORE_STATS
+        if s in by_stat_raw and by_stat_raw[s]["n_paired"] > 0
+    }
+    bettable_p_holm = _holm_bonferroni(bettable_pvals)
     all_pvals = {
         s: blk["p_value_two_sided"]
         for s, blk in by_stat_raw.items()
@@ -1932,8 +3384,16 @@ def grade_prospective_shadow(
     by_stat: dict[str, Any] = {}
     for stat, blk in sorted(by_stat_raw.items()):
         p_holm = core_p_holm.get(stat) if stat in CORE_EVAL_STATS else all_p_holm.get(stat)
+        p_holm_bet = bettable_p_holm.get(stat) if stat in BETTABLE_CORE_STATS else None
         blk["p_value_holm"] = p_holm
+        blk["p_value_holm_bettable"] = p_holm_bet
         blk["p_value_holm_all_stats"] = all_p_holm.get(stat)
+        blk["is_bettable"] = stat in BETTABLE_CORE_STATS
+        blk["stat_group"] = (
+            "bettable_core"
+            if stat in BETTABLE_CORE_STATS
+            else ("auxiliary_driver" if stat in AUXILIARY_DRIVER_STATS else "auxiliary_secondary")
+        )
         blk["multiple_testing_family"] = "core_8_stats" if stat in CORE_EVAL_STATS else "all_evaluated_stats"
         comp = blk.get("comparison")
         stage, status, reason = _classify_stat_evaluation(
@@ -1947,49 +3407,46 @@ def grade_prospective_shadow(
         blk["evaluation_stage"] = stage
         blk["evaluation_status"] = status
         blk["status_reason"] = reason
+        if stat in BETTABLE_CORE_STATS:
+            b_stage, b_status, b_reason = _classify_stat_evaluation(
+                n_games=int(blk["n_games"]),
+                n_paired=int(blk["n_paired"]),
+                improvement_mae_pct=comp["improvement_mae_pct"] if comp else None,
+                delta_mae_ci95=comp["delta_mae_ci95"] if comp else None,
+                p_holm=p_holm_bet,
+                min_practical_improvement_pct=float(min_practical_improvement_pct),
+            )
+            blk["bettable_evaluation_stage"] = b_stage
+            blk["bettable_evaluation_status"] = b_status
+            blk["bettable_status_reason"] = b_reason
+        else:
+            blk["bettable_evaluation_stage"] = None
+            blk["bettable_evaluation_status"] = None
+            blk["bettable_status_reason"] = None
         by_stat[stat] = blk
 
-    # Step 5: Joint weighted relative improvement across core stats (never mixing raw error scales!)
+    # Step 5: Joint weighted relative improvement across core (8) and bettable (7) stats
     core_weighted = _joint_core_relative_bootstrap(
         core_boot_arrays,
         CORE_STAT_WEIGHTS,
+        target_stats=CORE_EVAL_STATS,
+        n_resamples=bootstrap_replicas,
+        seed=bootstrap_seed,
+    )
+    bettable_weighted = _joint_core_relative_bootstrap(
+        bettable_boot_arrays,
+        BETTABLE_STAT_WEIGHTS,
+        target_stats=BETTABLE_CORE_STATS,
         n_resamples=bootstrap_replicas,
         seed=bootstrap_seed,
     )
 
-    # Cumulative weighted core relative improvement by date
-    core_dates = sorted({
-        pt["game_date"]
-        for s in CORE_EVAL_STATS
-        for pt in cumulative_by_stat.get(s, [])
-    })
-    cum_lookup = {
-        s: {pt["game_date"]: pt for pt in cumulative_by_stat.get(s, [])}
-        for s in CORE_EVAL_STATS
-    }
-    core_weighted_evolution: list[dict[str, Any]] = []
-    last_seen: dict[str, dict[str, Any]] = {}
-    for day_str in core_dates:
-        for s in CORE_EVAL_STATS:
-            if day_str in cum_lookup[s]:
-                last_seen[s] = cum_lookup[s][day_str]
-        avail = [
-            s for s in CORE_EVAL_STATS
-            if s in last_seen and last_seen[s].get("improvement_mae_pct_cum") is not None
-        ]
-        if not avail:
-            continue
-        w_sum = sum(CORE_STAT_WEIGHTS[s] for s in avail)
-        w_impr = sum((CORE_STAT_WEIGHTS[s] / w_sum) * float(last_seen[s]["improvement_mae_pct_cum"]) for s in avail)
-        max_games = max(int(last_seen[s]["n_games_cum"]) for s in avail)
-        max_rows = max(int(last_seen[s]["n_rows_cum"]) for s in avail)
-        core_weighted_evolution.append({
-            "game_date": day_str,
-            "n_games_cum": max_games,
-            "n_player_games_cum": max_rows,
-            "weighted_improvement_mae_pct_cum": round(w_impr, 2),
-            "stats_included": avail,
-        })
+    core_weighted_evolution = _build_cumulative_weighted_series(
+        cumulative_by_stat, CORE_EVAL_STATS, CORE_STAT_WEIGHTS
+    )
+    bettable_weighted_evolution = _build_cumulative_weighted_series(
+        cumulative_by_stat, BETTABLE_CORE_STATS, BETTABLE_STAT_WEIGHTS
+    )
 
     # Step 6: Consecutive NBA calendar dates & capture coverage
     cal_dates: list[str] = []
@@ -2036,95 +3493,57 @@ def grade_prospective_shadow(
     total_pg = len(seen_pg)
     evaluable_pg = strata_counts["played"] + strata_counts["confirmed_dnp"] + strata_counts["unknown_absence"]
 
-    # Step 7: Global formal vs exploratory evaluation status (pre-specified criteria, zero auto-promotion)
-    core_present = [s for s in CORE_EVAL_STATS if s in by_stat]
-    all_core_formal = (
-        len(core_present) == len(CORE_EVAL_STATS)
-        and all(by_stat[s]["evaluation_stage"] == "formal" for s in CORE_EVAL_STATS)
-    )
-    all_core_prelim = (
-        len(core_present) == len(CORE_EVAL_STATS)
-        and all(by_stat[s]["evaluation_stage"] in {"preliminary", "formal"} for s in CORE_EVAL_STATS)
-    )
-    meets_global_formal = (
-        consecutive_dates >= PROSPECTIVE_MIN_DATES
-        and evaluable_pg >= PROSPECTIVE_TARGET_ROWS
-        and all_core_formal
-    )
-
-    w_impr = core_weighted.get("weighted_improvement_mae_pct")
-    w_ci = core_weighted.get("weighted_improvement_mae_pct_ci95")
-    core_inferior_stats = [
-        s for s in core_present if by_stat[s]["evaluation_status"] == "candidate_inferior"
-    ]
-    flagship_inferior_stats = [
-        s for s in FLAGSHIP_EVAL_STATS if s in by_stat and by_stat[s]["evaluation_status"] == "candidate_inferior"
-    ]
-    core_superior_stats = [
-        s for s in core_present if by_stat[s]["evaluation_status"] == "candidate_superior"
-    ]
-
-    if meets_global_formal:
-        global_stage = "formal"
-        if flagship_inferior_stats or (
-            w_ci is not None and w_ci[1] < 0.0 and w_impr is not None and w_impr <= -min_practical_improvement_pct
-        ):
-            global_status = "candidate_inferior"
-            global_reason = (
-                "flagship_stat_formal_regression"
-                if flagship_inferior_stats
-                else "weighted_core_ci_below_zero_and_exceeds_practical_threshold"
-            )
-        elif (
-            w_ci is not None
-            and w_ci[0] > 0.0
-            and w_impr is not None
-            and w_impr >= min_practical_improvement_pct
-            and not core_inferior_stats
-        ):
-            global_status = "candidate_superior"
-            global_reason = "weighted_core_ci_above_zero_meets_practical_threshold_no_core_regression"
-        else:
-            global_status = "inconclusive"
-            if w_ci is not None and w_ci[0] > 0.0 and w_impr is not None and w_impr < min_practical_improvement_pct:
-                global_reason = "statistically_positive_but_below_practical_threshold"
-            elif core_inferior_stats:
-                global_reason = "mixed_results_with_core_stat_regression"
-            else:
-                global_reason = "weighted_core_ci_crosses_zero"
-        exploratory_status = global_status
-        exploratory_reason = global_reason
+    if cohort == "all":
+        cohort_evaluable_pg = evaluable_pg
+        cohort_consecutive_dates = consecutive_dates
     else:
-        global_stage = "preliminary" if all_core_prelim else "insufficient"
-        global_status = "insufficient_sample"
-        missing_parts: list[str] = []
-        if consecutive_dates < PROSPECTIVE_MIN_DATES:
-            missing_parts.append(f"consecutive_dates:{consecutive_dates}/{PROSPECTIVE_MIN_DATES}")
-        if evaluable_pg < PROSPECTIVE_TARGET_ROWS:
-            missing_parts.append(f"evaluable_player_games:{evaluable_pg}/{PROSPECTIVE_TARGET_ROWS}")
-        if not all_core_formal:
-            missing_parts.append("core_stats_below_formal_threshold")
-        global_reason = "formal_protocol_not_met:" + ",".join(missing_parts)
+        cohort_pg_set: set[tuple[str, int]] = set()
+        cohort_dates: set[str] = set()
+        for e in played_entries:
+            if not e["paired_h2h"]:
+                continue
+            if cohort == "market_lines" and e["market_quote"] is None:
+                continue
+            if cohort == "rotation" and sym_proj_min_by_pg.get(e["pg_key"], -1.0) < ROTATION_MIN_PROJECTED_MINUTES:
+                continue
+            cohort_pg_set.add(e["pg_key"])
+            cohort_dates.add(e["game_date"])
+        if cohort == "market_lines":
+            for dnp_e in dnp_bettable_entries:
+                cohort_pg_set.add(dnp_e["pg_key"])
+                cohort_dates.add(dnp_e["game_date"])
+        elif cohort == "rotation":
+            for dnp_pg_key, dnp_date in dnp_pg_dates:
+                if sym_proj_min_by_pg.get(dnp_pg_key, -1.0) >= ROTATION_MIN_PROJECTED_MINUTES:
+                    cohort_pg_set.add(dnp_pg_key)
+                    cohort_dates.add(dnp_date)
+        cohort_evaluable_pg = len(cohort_pg_set)
+        cohort_consecutive_dates = _longest_consecutive_nba_dates(cohort_dates, cal_dates)
 
-        # Separate non-binding daily exploratory readout (explicitly labeled exploratory)
-        if not all_core_prelim or w_ci is None or w_impr is None:
-            exploratory_status = "insufficient_sample"
-            exploratory_reason = "below_preliminary_core_threshold"
-        elif w_ci[1] < 0.0 and w_impr <= -min_practical_improvement_pct:
-            exploratory_status = "candidate_inferior"
-            exploratory_reason = "exploratory_preliminary_regression_signal"
-        elif w_ci[0] > 0.0 and w_impr >= min_practical_improvement_pct and not core_inferior_stats:
-            exploratory_status = "candidate_superior"
-            exploratory_reason = "exploratory_preliminary_improvement_signal"
-        else:
-            exploratory_status = "inconclusive"
-            exploratory_reason = (
-                "exploratory_below_practical_threshold"
-                if (w_ci[0] > 0.0 and w_impr < min_practical_improvement_pct)
-                else "exploratory_ci_crosses_zero"
-            )
+    # Step 7: Global formal vs exploratory evaluation status (pre-specified criteria, zero auto-promotion)
+    core_eval_res = _evaluate_weighted_group_status(
+        stats_tuple=CORE_EVAL_STATS,
+        flagship_stats=FLAGSHIP_EVAL_STATS,
+        by_stat=by_stat,
+        weighted_relative=core_weighted,
+        consecutive_dates=cohort_consecutive_dates,
+        evaluable_pg=cohort_evaluable_pg,
+        min_practical_improvement_pct=float(min_practical_improvement_pct),
+    )
+    bettable_eval_res = _evaluate_weighted_group_status(
+        stats_tuple=BETTABLE_CORE_STATS,
+        flagship_stats=BETTABLE_FLAGSHIP_STATS,
+        by_stat=by_stat,
+        weighted_relative=bettable_weighted,
+        consecutive_dates=cohort_consecutive_dates,
+        evaluable_pg=cohort_evaluable_pg,
+        min_practical_improvement_pct=float(min_practical_improvement_pct),
+        stage_key="bettable_evaluation_stage",
+        status_key="bettable_evaluation_status",
+    )
 
     core_decided = core_h2h_totals["candidate_wins"] + core_h2h_totals["active_wins"]
+    bettable_decided = bettable_h2h_totals["candidate_wins"] + bettable_h2h_totals["active_wins"]
     all_decided = all_h2h_totals["candidate_wins"] + all_h2h_totals["active_wins"]
 
     over_under_cal = _evaluate_over_under_calibration_from_records(
@@ -2132,12 +3551,64 @@ def grade_prospective_shadow(
         bootstrap_replicas=bootstrap_replicas,
         bootstrap_seed=bootstrap_seed,
     )
+    if cohort == "rotation":
+        mkt_played = [
+            e
+            for e in played_bettable_entries
+            if sym_proj_min_by_pg.get(e["pg_key"], -1.0) >= ROTATION_MIN_PROJECTED_MINUTES
+        ]
+        mkt_dnp = [
+            e
+            for e in dnp_bettable_entries
+            if sym_proj_min_by_pg.get(e["pg_key"], -1.0) >= ROTATION_MIN_PROJECTED_MINUTES
+        ]
+        mkt_exclusions = {k: 0 for k in exclusion_counts}
+        for e in mkt_played:
+            if e["market_quote"] is None:
+                reason_k = str(e.get("quote_reason") or "no_market_line_for_stat")
+                mkt_exclusions[reason_k] = mkt_exclusions.get(reason_k, 0) + 1
+        mkt_total_games = len(
+            {
+                str(e["game_id"])
+                for e in played_entries
+                if e["paired_h2h"] and sym_proj_min_by_pg.get(e["pg_key"], -1.0) >= ROTATION_MIN_PROJECTED_MINUTES
+            }
+        )
+        mkt_scope = "rotation"
+    else:
+        mkt_played = played_bettable_entries
+        mkt_dnp = dnp_bettable_entries
+        mkt_exclusions = exclusion_counts
+        mkt_total_games = len({str(e["game_id"]) for e in played_entries if e["paired_h2h"]})
+        mkt_scope = "all_bettable"
+
+    market_evaluation = _compute_market_evaluation(
+        played_bettable_entries=mkt_played,
+        dnp_bettable_entries=mkt_dnp,
+        exclusion_counts=mkt_exclusions,
+        total_played_games=mkt_total_games,
+        cohort_scope=mkt_scope,
+        bootstrap_replicas=bootstrap_replicas,
+        bootstrap_seed=bootstrap_seed,
+    )
+    minutes_diag = by_stat.get("min")
 
     return {
         "model_id": model_id,
         "protocol_version": EVALUATION_PROTOCOL_VERSION,
+        "market_protocol_version": MARKET_PROTOCOL_VERSION,
         "auto_promotion_enabled": False,
         "dedup_rule": DEDUP_RULE,
+        "cohort_info": {
+            "cohort_requested": cohort,
+            "cohort_applied": cohort,
+            "silent_fallback_occurred": False,
+            "rotation_min_projected_minutes": ROTATION_MIN_PROJECTED_MINUTES,
+            "counts": cohort_summary_counts.get(cohort, {}),
+            "cohort_evaluable_player_games": cohort_evaluable_pg,
+            "cohort_consecutive_nba_dates": cohort_consecutive_dates,
+        },
+        "cohort_summary_counts": cohort_summary_counts,
         "experiment": {
             "active_model_id": selected_active_id,
             "candidate_model_id": model_id,
@@ -2152,6 +3623,7 @@ def grade_prospective_shadow(
         },
         "protocol": {
             "version": EVALUATION_PROTOCOL_VERSION,
+            "market_protocol_version": MARKET_PROTOCOL_VERSION,
             "bootstrap_cluster_unit": "game_id",
             "bootstrap_replicas": int(bootstrap_replicas),
             "bootstrap_seed": int(bootstrap_seed),
@@ -2174,6 +3646,17 @@ def grade_prospective_shadow(
             "core_stats": list(CORE_EVAL_STATS),
             "flagship_stats": list(FLAGSHIP_EVAL_STATS),
             "core_stat_weights": dict(CORE_STAT_WEIGHTS),
+            "bettable_core_stats": list(BETTABLE_CORE_STATS),
+            "bettable_flagship_stats": list(BETTABLE_FLAGSHIP_STATS),
+            "bettable_stat_weights": dict(BETTABLE_STAT_WEIGHTS),
+            "auxiliary_driver_stats": list(AUXILIARY_DRIVER_STATS),
+            "auxiliary_secondary_stats": list(AUXILIARY_SECONDARY_STATS),
+            "rotation_min_projected_minutes": ROTATION_MIN_PROJECTED_MINUTES,
+            "capture_dedup_policy": DEDUP_RULE,
+            "market_line_selection_policy": MARKET_LINE_SELECTION_POLICY,
+            "edge_thresholds_used": {s: DEFAULT_MIN_EDGE_BY_STAT[s] for s in BETTABLE_CORE_STATS if s in DEFAULT_MIN_EDGE_BY_STAT},
+            "edge_thresholds_source": "production_default_immutable",
+            "auto_track_excluded_stats": sorted(AUTO_TRACK_EXCLUDED_STATS),
             "aggregation_rule": "weighted_relative_mae_improvement_pct_never_mix_raw_units",
         },
         "protocol_target": {
@@ -2181,16 +3664,16 @@ def grade_prospective_shadow(
             "target_player_game_rows": PROSPECTIVE_TARGET_ROWS,
         },
         "evaluation": {
-            "formal_stage": global_stage,
-            "status": global_status,
-            "status_reason": global_reason,
-            "is_formal_ready": meets_global_formal,
-            "exploratory_status": exploratory_status,
-            "exploratory_reason": exploratory_reason,
+            "formal_stage": core_eval_res["formal_stage"],
+            "status": core_eval_res["status"],
+            "status_reason": core_eval_res["status_reason"],
+            "is_formal_ready": core_eval_res["is_formal_ready"],
+            "exploratory_status": core_eval_res["exploratory_status"],
+            "exploratory_reason": core_eval_res["exploratory_reason"],
             "weighted_core_relative": core_weighted,
-            "core_stats_superior": core_superior_stats,
-            "core_stats_inferior": core_inferior_stats,
-            "flagship_stats_inferior": flagship_inferior_stats,
+            "core_stats_superior": core_eval_res["superior_stats"],
+            "core_stats_inferior": core_eval_res["inferior_stats"],
+            "flagship_stats_inferior": core_eval_res["flagship_inferior"],
             "core_head_to_head": {
                 **core_h2h_totals,
                 "candidate_win_rate_excl_ties_pct": (
@@ -2199,6 +3682,29 @@ def grade_prospective_shadow(
                     else None
                 ),
             },
+            "weighted_bettable_relative": bettable_weighted,
+            "bettable_head_to_head": {
+                **bettable_h2h_totals,
+                "candidate_win_rate_excl_ties_pct": (
+                    round(bettable_h2h_totals["candidate_wins"] / bettable_decided * 100.0, 2)
+                    if bettable_decided > 0
+                    else None
+                ),
+            },
+            "bettable_evaluation": {
+                "formal_stage": bettable_eval_res["formal_stage"],
+                "status": bettable_eval_res["status"],
+                "status_reason": bettable_eval_res["status_reason"],
+                "is_formal_ready": bettable_eval_res["is_formal_ready"],
+                "exploratory_status": bettable_eval_res["exploratory_status"],
+                "exploratory_reason": bettable_eval_res["exploratory_reason"],
+                "bettable_stats_superior": bettable_eval_res["superior_stats"],
+                "bettable_stats_inferior": bettable_eval_res["inferior_stats"],
+                "bettable_flagship_inferior": bettable_eval_res["flagship_inferior"],
+                "stats_present": bettable_eval_res["stats_present"],
+                "stats_missing": bettable_eval_res["stats_missing"],
+            },
+            "minutes_diagnostic": minutes_diag,
             "all_stats_head_to_head": {
                 **all_h2h_totals,
                 "candidate_win_rate_excl_ties_pct": (
@@ -2253,8 +3759,10 @@ def grade_prospective_shadow(
         "by_stat": by_stat,
         "cumulative_evolution": {
             "core_weighted_relative": core_weighted_evolution,
+            "bettable_weighted_relative": bettable_weighted_evolution,
             "by_stat": cumulative_by_stat,
         },
+        "market_evaluation": market_evaluation,
         "over_under_calibration": over_under_cal,
         "metrics_played": metrics_played,
     }

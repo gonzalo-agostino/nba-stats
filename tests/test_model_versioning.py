@@ -1086,3 +1086,783 @@ def test_shadow_statistical_protocol_states_bootstrap_holm_and_experiment_separa
         assert ou["delta_brier_candidate_minus_active"] < 0
     finally:
         con.close()
+
+
+def test_shadow_phase_a_cohorts_bettable_separation_and_no_silent_fallback(tmp_path: Path) -> None:
+    """Verify bettable-vs-auxiliary separation, symmetric >=20m rotation cohort, and zero silent fallback."""
+    from nba_stats.data.prediction_history import (
+        append_prediction_run,
+        deterministic_prediction_id,
+        publish_prediction_availability,
+    )
+    from nba_stats.data.schema import init_schema
+    from nba_stats.ml.shadow import BETTABLE_CORE_STATS, ROTATION_MIN_PROJECTED_MINUTES
+
+    db_path = tmp_path / "phase_a_cohorts.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        init_schema(con)
+        create_prediction_history(con)
+
+        con.execute(
+            """
+            INSERT INTO teams VALUES
+                (1, 'DEN', 'Denver Nuggets', 'Nuggets', 'Denver', 'CO', 1976),
+                (2, 'LAL', 'Los Angeles Lakers', 'Lakers', 'Los Angeles', 'CA', 1948),
+                (3, 'BOS', 'Boston Celtics', 'Celtics', 'Boston', 'MA', 1946),
+                (4, 'MIA', 'Miami Heat', 'Heat', 'Miami', 'FL', 1988)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO players (player_id, full_name, position, pos_group, team_id, is_active) VALUES
+                (101, 'Starter Wing', 'F', 'F', 1, TRUE),
+                (102, 'Threshold Guard', 'G', 'G', 1, TRUE),
+                (103, 'Deep Bench', 'G', 'G', 1, TRUE),
+                (104, 'Boxscore Filler', 'C', 'C', 1, TRUE)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES
+                ('0022602001', '2026-27', 'Regular Season', DATE '2026-12-05', 1, 2, 112, 104),
+                ('0022602002', '2026-27', 'Regular Season', DATE '2026-12-06', 1, 3, 108, 101),
+                ('0022602003', '2026-27', 'Regular Season', DATE '2026-12-07', 1, 4, 115, 109)
+            """
+        )
+
+        # Complete team boxscores (>= 235 min) across 3 dates
+        for gid, gdate, opp in [
+            ("0022602001", "2026-12-05", 2),
+            ("0022602002", "2026-12-06", 3),
+            ("0022602003", "2026-12-07", 4),
+        ]:
+            con.execute(
+                """
+                INSERT INTO player_game_logs (
+                    game_id, season, season_type, game_date, player_id, player_name, team_id, opp_team_id,
+                    is_home, wl, min, pts, reb, ast, stl, blk, tov, pf, fga, ftm
+                ) VALUES
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 101, 'Starter Wing', 1, ?, TRUE, 'W', 33.0, 20.0, 6.0, 4.0, 1.0, 1.0, 2.0, 2.0, 15.0, 3.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 102, 'Threshold Guard', 1, ?, TRUE, 'W', 21.0, 14.0, 4.0, 5.0, 1.0, 0.0, 1.0, 2.0, 11.0, 2.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 103, 'Deep Bench', 1, ?, TRUE, 'W', 12.0, 8.0, 2.0, 2.0, 0.0, 0.0, 1.0, 1.0, 6.0, 1.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 104, 'Boxscore Filler', 1, ?, TRUE, 'W', 176.0, 60.0, 28.0, 14.0, 5.0, 3.0, 8.0, 12.0, 45.0, 10.0)
+                """,
+                [gid, gdate, opp] * 4,
+            )
+
+        model_id = "lgbm-v1-phase14-20261123"
+        stats_list = [
+            "pts", "reb", "ast", "pra", "pr", "pa", "ra",
+            "min", "stl", "blk", "tov", "pf", "fga", "ftm",
+        ]
+        # Starter avg=(29+33)/2=31 >= 20, Threshold avg=(19+21)/2=20 >= 20, Bench avg=(14+16)/2=15 < 20
+        player_specs = [
+            (101, "Starter Wing", 29.0, 33.0, {"min": 33.0, "pts": 20.0, "reb": 6.0, "ast": 4.0, "stl": 1.0, "blk": 1.0, "tov": 2.0, "pf": 2.0, "fga": 15.0, "ftm": 3.0}),
+            (102, "Threshold Guard", 19.0, 21.0, {"min": 21.0, "pts": 14.0, "reb": 4.0, "ast": 5.0, "stl": 1.0, "blk": 0.0, "tov": 1.0, "pf": 2.0, "fga": 11.0, "ftm": 2.0}),
+            (103, "Deep Bench", 14.0, 16.0, {"min": 12.0, "pts": 8.0, "reb": 2.0, "ast": 2.0, "stl": 0.0, "blk": 0.0, "tov": 1.0, "pf": 1.0, "fga": 6.0, "ftm": 1.0}),
+        ]
+
+        games_meta = [
+            ("11111111-1111-4111-8111-111111111101", "0022602001", "2026-12-05", 2, "LAL"),
+            ("11111111-1111-4111-8111-111111111102", "0022602002", "2026-12-06", 3, "BOS"),
+            ("11111111-1111-4111-8111-111111111103", "0022602003", "2026-12-07", 4, "MIA"),
+        ]
+        for g_idx, (run_id, gid, gdate, opp_id, opp_abbr) in enumerate(games_meta):
+            base_day = datetime(2026, 12, 5 + g_idx, tzinfo=UTC)
+            cutoff_dt = base_day + timedelta(hours=20)
+            tipoff_dt = base_day + timedelta(hours=23)
+            run_row = {
+                "run_id": run_id,
+                "storage_repo": None,
+                "source": "shadow_candidate",
+                "game_id": gid,
+                "game_date": gdate,
+                "team_id": 1,
+                "opponent_team_id": opp_id,
+                "prediction_cutoff": cutoff_dt,
+                "generated_at": cutoff_dt,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "config_json": json.dumps({
+                    "experimental": True,
+                    "not_included_in_official_picks": True,
+                    "model_id": model_id,
+                    "active_model_id": "legacy-prod-20261126",
+                    "rotation_policy": "raw",
+                    "prospective_eligible": True,
+                    "retrospective": False,
+                    "tipoff_utc": tipoff_dt.isoformat(),
+                }),
+                "injury_capture_id": None,
+                "injury_provenance_status": "missing_reference",
+                "injury_context_json": "{}",
+                "completeness": "complete",
+                "missing_reasons_json": "[]",
+            }
+            snaps = []
+            ordinal = 0
+            for pid, pname, act_min, cand_min, actuals in player_specs:
+                actuals_full = {
+                    **actuals,
+                    "pra": actuals["pts"] + actuals["reb"] + actuals["ast"],
+                    "pr": actuals["pts"] + actuals["reb"],
+                    "pa": actuals["pts"] + actuals["ast"],
+                    "ra": actuals["reb"] + actuals["ast"],
+                }
+                for st in stats_list:
+                    ordinal += 1
+                    act_y = actuals_full[st]
+                    if st == "min":
+                        act_pred, cand_pred = act_min, cand_min
+                    elif st in {"stl", "blk"}:
+                        # Candidate crushes non-bettable defensive props; Active is far off
+                        act_pred = act_y + 4.0
+                        cand_pred = act_y + 0.1
+                    elif pid == 103:
+                        # On deep bench (<20m), Candidate crushes Active -> inflates "all" vs "rotation"
+                        act_pred = act_y + 10.0
+                        cand_pred = act_y + 0.1
+                    else:
+                        # On rotation players' bettable props, Active is closer than Candidate!
+                        act_pred = act_y - 0.5
+                        cand_pred = act_y + 2.0 + 0.1 * g_idx
+                    meta = {
+                        "experimental": True,
+                        "not_included_in_official_picks": True,
+                        "model_id": model_id,
+                        "active_model_id": "legacy-prod-20261126",
+                        "rotation_policy": "raw",
+                        "prospective_eligible": True,
+                        "retrospective": False,
+                        "tipoff_utc": tipoff_dt.isoformat(),
+                        "active_value": act_pred,
+                        "baseline_ewma": act_y + 1.0,
+                        "baseline_median_l10": act_y + 1.0,
+                        "method": "lgbm_v1",
+                    }
+                    snaps.append({
+                        "prediction_id": deterministic_prediction_id(run_id, ordinal),
+                        "run_id": run_id,
+                        "snapshot_ordinal": ordinal,
+                        "storage_repo": None,
+                        "game_id": gid,
+                        "nba_player_id": pid,
+                        "player_name": pname,
+                        "team_abbreviation": "DEN",
+                        "opponent_abbreviation": opp_abbr,
+                        "stat": st,
+                        "projected_value": cand_pred,
+                        "projected_minutes": cand_min,
+                        "intermediate_json": json.dumps(meta),
+                        "prediction_cutoff": cutoff_dt,
+                        "generated_at": cutoff_dt,
+                        "model_version": model_id,
+                        "model_artifact_sha256": "abc",
+                        "feature_version": "nba-pregame-v1",
+                        "features_json": "{}",
+                        "injury_capture_id": None,
+                        "injury_observation_ordinal": None,
+                        "injury_provenance_status": "missing_reference",
+                        "completeness": "complete",
+                        "missing_reasons_json": "[]",
+                    })
+            assert append_prediction_run(con, run_row, snaps) is True
+            publish_prediction_availability(con, cutoff_dt, run_ids=[run_id])
+
+        g_all = grade_prospective_shadow(con, model_id, cohort="all", bootstrap_replicas=120, bootstrap_seed=42)
+        g_rot = grade_prospective_shadow(con, model_id, cohort="rotation", bootstrap_replicas=120, bootstrap_seed=42)
+        g_mkt = grade_prospective_shadow(con, model_id, cohort="market_lines", bootstrap_replicas=120, bootstrap_seed=42)
+
+        assert g_all["counts"]["played_player_games"] == 9
+        assert g_all["cohort_info"]["counts"]["player_games"] == 9
+
+        # Symmetric >= 20.0 projected minutes filter: includes 101 (avg 32) and 102 (avg 20), excludes 103 (avg 15)
+        assert g_rot["cohort_info"]["cohort_requested"] == "rotation"
+        assert g_rot["cohort_info"]["cohort_applied"] == "rotation"
+        assert g_rot["cohort_info"]["silent_fallback_occurred"] is False
+        assert g_rot["cohort_info"]["rotation_min_projected_minutes"] == ROTATION_MIN_PROJECTED_MINUTES == 20.0
+        assert g_rot["cohort_info"]["counts"]["player_games"] == 6
+        assert g_rot["cohort_info"]["cohort_evaluable_player_games"] == 6
+        assert g_rot["cohort_info"]["cohort_consecutive_nba_dates"] == 3
+        assert g_rot["by_stat"]["pts"]["n_paired"] == 6
+
+        # Primary 7-prop bettable summary excludes MIN, STL, BLK completely
+        bet_rel = g_rot["evaluation"]["weighted_bettable_relative"]
+        assert set(bet_rel["stats_included"]) == set(BETTABLE_CORE_STATS)
+        assert "min" not in bet_rel["stats_included"]
+        assert "stl" not in bet_rel["stats_included"]
+        assert "blk" not in bet_rel["stats_included"]
+        assert bet_rel["weighted_improvement_mae_pct"] < 0.0
+        assert len(g_rot["cumulative_evolution"]["bettable_weighted_relative"]) == 3
+
+        # Auxiliary stats live in by_stat / minutes_diagnostic without polluting bettable Holm family
+        assert g_rot["by_stat"]["stl"]["is_bettable"] is False
+        assert g_rot["by_stat"]["stl"]["p_value_holm_bettable"] is None
+        assert g_rot["by_stat"]["stl"]["bettable_evaluation_status"] is None
+        assert g_rot["by_stat"]["stl"]["comparison"]["improvement_mae_pct"] > 50.0
+        assert g_rot["by_stat"]["blk"]["is_bettable"] is False
+        assert g_rot["by_stat"]["min"]["is_bettable"] is False
+        assert g_rot["evaluation"]["minutes_diagnostic"] is not None
+        assert g_rot["evaluation"]["minutes_diagnostic"]["comparison"]["improvement_mae_pct"] > 50.0
+
+        # Zero silent fallback when market_lines cohort has 0 matched lines
+        assert g_mkt["cohort_info"]["cohort_requested"] == "market_lines"
+        assert g_mkt["cohort_info"]["cohort_applied"] == "market_lines"
+        assert g_mkt["cohort_info"]["silent_fallback_occurred"] is False
+        assert g_mkt["cohort_info"]["counts"]["player_games"] == 0
+        assert g_mkt["cohort_info"]["cohort_evaluable_player_games"] == 0
+        assert g_mkt["evaluation"]["weighted_bettable_relative"]["n_games"] == 0
+        assert g_mkt["evaluation"]["bettable_evaluation"]["status"] == "insufficient_sample"
+        assert g_mkt["evaluation"]["bettable_evaluation"]["is_formal_ready"] is False
+    finally:
+        con.close()
+
+
+def test_shadow_phase_a_causal_market_evaluation_disagreements_bootstrap_and_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify causal odds matching, deterministic line selection, disagreement buckets, bootstrap CIs, DNP VOID, and API contracts."""
+    from nba_stats.api.odds import AUTO_TRACK_EXCLUDED_STATS, DEFAULT_MIN_EDGE_BY_STAT, OddsService
+    from nba_stats.api.security import create_access_token
+    from nba_stats.data.odds_history import (
+        append_observations,
+        parse_observations,
+        publish_availability,
+    )
+    from nba_stats.data.prediction_history import (
+        append_prediction_run,
+        deterministic_prediction_id,
+        publish_prediction_availability,
+    )
+    from nba_stats.data.schema import init_schema
+    from nba_stats.ml.shadow import MARKET_LINE_SELECTION_POLICY, MARKET_PROTOCOL_VERSION
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("HF_DATASET_REPO", "")
+    monkeypatch.setenv("HF_TOKEN", "")
+    monkeypatch.setenv("THE_ODDS_API_KEY", "")
+
+    auth_secret = "phase-a-market-secret-1234567890-secure"
+    settings = Settings(
+        project_root=tmp_path,
+        nba_stats_data_dir=tmp_path / "data",
+        nba_stats_artifacts_dir=tmp_path / "artifacts",
+        app_env="test",
+        auth_password="test-password",
+        auth_token_secret=auth_secret,
+        cron_api_token="test-cron-token-1234567890",
+        hf_dataset_repo="",
+        hf_token="",
+        storage_write_enabled=True,
+        storage_require_remote_durability=False,
+    )
+    settings.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(settings.duckdb_path))
+    try:
+        init_schema(con)
+        create_prediction_history(con)
+
+        con.execute(
+            """
+            INSERT INTO teams VALUES
+                (1, 'DEN', 'Denver Nuggets', 'Nuggets', 'Denver', 'CO', 1976),
+                (2, 'LAL', 'Los Angeles Lakers', 'Lakers', 'Los Angeles', 'CA', 1948)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO players (player_id, full_name, position, pos_group, team_id, is_active) VALUES
+                (101, 'Star Center', 'C', 'C', 1, TRUE),
+                (102, 'Guard Sidekick', 'G', 'G', 1, TRUE),
+                (103, 'Wing Scorer', 'F', 'F', 1, TRUE),
+                (104, 'Stretch Four', 'F', 'F', 1, TRUE),
+                (105, 'Excluded Prop', 'G', 'G', 1, TRUE),
+                (106, 'Minutes Filler', 'C', 'C', 1, TRUE),
+                (107, 'DNP Bench', 'G', 'G', 1, TRUE),
+                (201, 'Twin Player', 'G', 'G', 1, TRUE),
+                (202, 'Twin Player', 'F', 'F', 2, TRUE)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES
+                ('0022603001', '2026-27', 'Regular Season', DATE '2026-12-05', 1, 2, 118, 109),
+                ('0022603002', '2026-27', 'Regular Season', DATE '2026-12-06', 1, 2, 114, 107),
+                ('0022603003', '2026-27', 'Regular Season', DATE '2026-12-07', 1, 2, 111, 103)
+            """
+        )
+
+        # Complete team boxscores (>=235m), including DNP player 107 with min=0.0
+        for gid, gdate in [
+            ("0022603001", "2026-12-05"),
+            ("0022603002", "2026-12-06"),
+            ("0022603003", "2026-12-07"),
+        ]:
+            con.execute(
+                """
+                INSERT INTO player_game_logs (
+                    game_id, season, season_type, game_date, player_id, player_name, team_id, opp_team_id,
+                    is_home, wl, min, pts, reb, ast, stl, blk, tov, pf, fga, ftm
+                ) VALUES
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 101, 'Star Center', 1, 2, TRUE, 'W', 32.0, 25.0, 9.0, 5.0, 1.0, 1.0, 2.0, 2.0, 16.0, 4.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 102, 'Guard Sidekick', 1, 2, TRUE, 'W', 30.0, 18.0, 4.0, 6.0, 1.0, 0.0, 1.0, 2.0, 13.0, 2.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 103, 'Wing Scorer', 1, 2, TRUE, 'W', 29.0, 17.0, 5.0, 3.0, 1.0, 0.0, 1.0, 2.0, 12.0, 2.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 104, 'Stretch Four', 1, 2, TRUE, 'W', 28.0, 15.0, 6.0, 2.0, 0.0, 1.0, 1.0, 2.0, 11.0, 2.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 105, 'Excluded Prop', 1, 2, TRUE, 'W', 16.0, 10.0, 5.0, 4.0, 0.0, 0.0, 1.0, 1.0, 8.0, 1.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 106, 'Minutes Filler', 1, 2, TRUE, 'W', 100.0, 20.0, 10.0, 5.0, 2.0, 1.0, 2.0, 4.0, 14.0, 3.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 107, 'DNP Bench', 1, 2, TRUE, 'W', 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0),
+                    (?, '2026-27', 'Regular Season', CAST(? AS DATE), 201, 'Twin Player', 1, 2, TRUE, 'W', 24.0, 12.0, 3.0, 2.0, 0.0, 0.0, 1.0, 1.0, 9.0, 1.0)
+                """,
+                [gid, gdate] * 8,
+            )
+
+        # Link canonical events evt_m1..m3 via prop_lines (quotes read solely from odds_observations)
+        for ev_id, gdate, fetched_at in [
+            ("evt_m1", "2026-12-05", datetime(2026, 12, 5, 20, 0, tzinfo=UTC)),
+            ("evt_m2", "2026-12-06", datetime(2026, 12, 6, 20, 0, tzinfo=UTC)),
+            ("evt_m3", "2026-12-07", datetime(2026, 12, 7, 20, 0, tzinfo=UTC)),
+        ]:
+            con.execute(
+                """
+                INSERT INTO prop_lines VALUES
+                    (CAST(? AS DATE), ?, 'Denver Nuggets', 'Los Angeles Lakers', 'fanduel', 'Star Center', 'star center', 'pts', 21.5, 1.91, 1.90, ?)
+                """,
+                [gdate, ev_id, fetched_at],
+            )
+
+        # Seed causal + non-causal odds captures across evt_m1..m3
+        d1_cutoff = datetime(2026, 12, 5, 22, 0, tzinfo=UTC)
+        d2_cutoff = datetime(2026, 12, 6, 22, 0, tzinfo=UTC)
+        d3_cutoff = datetime(2026, 12, 7, 22, 0, tzinfo=UTC)
+
+        def _seed_odds(
+            cap_id: str,
+            ev_id: str,
+            bm_key: str,
+            observed_at: datetime,
+            available_at: datetime | None,
+            markets: list[dict[str, object]],
+        ) -> None:
+            rows = parse_observations(
+                {"bookmakers": [{"key": bm_key, "last_update": (observed_at - timedelta(minutes=2)).isoformat(), "markets": markets}]},
+                capture_id=cap_id,
+                event_id=ev_id,
+                observed_at=observed_at,
+                storage_repo=None,
+            )
+            OddsService._resolve_observation_players(con, rows)
+            append_observations(con, rows)
+            if available_at is not None:
+                publish_availability(con, available_at, capture_ids=[cap_id])
+
+        # evt_m1: earlier draftkings (20.5) MUST lose to newer/preferred fanduel main line (21.5, 1.91/1.90),
+        # while alt line (24.5, 2.80/1.45) and post-decision/pre-tipoff capture (23:30Z) MUST be ignored!
+        _seed_odds(
+            "aaaa0001-0000-4000-8000-000000000001",
+            "evt_m1",
+            "draftkings",
+            datetime(2026, 12, 5, 18, 0, tzinfo=UTC),
+            datetime(2026, 12, 5, 18, 5, tzinfo=UTC),
+            [
+                {
+                    "key": "player_points",
+                    "outcomes": [
+                        {"name": "Over", "point": 20.5, "price": 1.92, "description": "Star Center"},
+                        {"name": "Under", "point": 20.5, "price": 1.88, "description": "Star Center"},
+                    ],
+                }
+            ],
+        )
+        _seed_odds(
+            "aaaa0001-0000-4000-8000-000000000002",
+            "evt_m1",
+            "fanduel",
+            datetime(2026, 12, 5, 20, 0, tzinfo=UTC),
+            datetime(2026, 12, 5, 20, 5, tzinfo=UTC),
+            [
+                {
+                    "key": "player_points",
+                    "outcomes": [
+                        # Alt line (more skewed) vs balanced main line (21.5: 1.91 vs 1.90)
+                        {"name": "Over", "point": 24.5, "price": 2.80, "description": "Star Center"},
+                        {"name": "Under", "point": 24.5, "price": 1.45, "description": "Star Center"},
+                        {"name": "Over", "point": 21.5, "price": 1.91, "description": "Star Center"},
+                        {"name": "Under", "point": 21.5, "price": 1.90, "description": "Star Center"},
+                        {"name": "Over", "point": 15.5, "price": 1.95, "description": "Guard Sidekick"},
+                        {"name": "Under", "point": 15.5, "price": 1.85, "description": "Guard Sidekick"},
+                        {"name": "Over", "point": 12.5, "price": 1.91, "description": "Stretch Four"},
+                        {"name": "Under", "point": 12.5, "price": 1.91, "description": "Stretch Four"},
+                        {"name": "Over", "point": 8.5, "price": 1.91, "description": "DNP Bench"},
+                        {"name": "Under", "point": 8.5, "price": 1.91, "description": "DNP Bench"},
+                        {"name": "Over", "point": 10.5, "price": 1.91, "description": "Twin Player"},
+                        {"name": "Under", "point": 10.5, "price": 1.91, "description": "Twin Player"},
+                    ],
+                },
+                {
+                    "key": "player_assists",
+                    "outcomes": [
+                        # Single-sided OVER only -> excluded without synthetic 1.87!
+                        {"name": "Over", "point": 5.5, "price": 1.91, "description": "Excluded Prop"},
+                    ],
+                },
+            ],
+        )
+        # Post-decision / pre-tipoff capture (23:30Z > cutoff 22:00Z, still < tipoff 01:00Z+1d)
+        _seed_odds(
+            "aaaa0001-0000-4000-8000-000000000003",
+            "evt_m1",
+            "fanduel",
+            datetime(2026, 12, 5, 23, 25, tzinfo=UTC),
+            datetime(2026, 12, 5, 23, 30, tzinfo=UTC),
+            [
+                {
+                    "key": "player_points",
+                    "outcomes": [
+                        {"name": "Over", "point": 22.5, "price": 1.95, "description": "Star Center"},
+                        {"name": "Under", "point": 22.5, "price": 1.85, "description": "Star Center"},
+                        {"name": "Over", "point": 11.5, "price": 1.91, "description": "Excluded Prop"},
+                        {"name": "Under", "point": 11.5, "price": 1.91, "description": "Excluded Prop"},
+                    ],
+                }
+            ],
+        )
+        # Missing availability marker (available_at=None) for Excluded Prop reb
+        _seed_odds(
+            "aaaa0001-0000-4000-8000-000000000004",
+            "evt_m1",
+            "fanduel",
+            datetime(2026, 12, 5, 19, 0, tzinfo=UTC),
+            None,
+            [
+                {
+                    "key": "player_rebounds",
+                    "outcomes": [
+                        {"name": "Over", "point": 6.5, "price": 1.91, "description": "Excluded Prop"},
+                        {"name": "Under", "point": 6.5, "price": 1.91, "description": "Excluded Prop"},
+                    ],
+                }
+            ],
+        )
+
+        # evt_m2 & evt_m3 valid pre-cutoff captures
+        _seed_odds(
+            "aaaa0002-0000-4000-8000-000000000001",
+            "evt_m2",
+            "fanduel",
+            datetime(2026, 12, 6, 20, 0, tzinfo=UTC),
+            datetime(2026, 12, 6, 20, 5, tzinfo=UTC),
+            [
+                {
+                    "key": "player_points",
+                    "outcomes": [
+                        {"name": "Over", "point": 21.5, "price": 1.91, "description": "Star Center"},
+                        {"name": "Under", "point": 21.5, "price": 1.90, "description": "Star Center"},
+                        {"name": "Over", "point": 15.5, "price": 1.95, "description": "Guard Sidekick"},
+                        {"name": "Under", "point": 15.5, "price": 1.85, "description": "Guard Sidekick"},
+                        {"name": "Over", "point": 14.5, "price": 1.91, "description": "Wing Scorer"},
+                        {"name": "Under", "point": 14.5, "price": 1.91, "description": "Wing Scorer"},
+                    ],
+                }
+            ],
+        )
+        _seed_odds(
+            "aaaa0003-0000-4000-8000-000000000001",
+            "evt_m3",
+            "fanduel",
+            datetime(2026, 12, 7, 20, 0, tzinfo=UTC),
+            datetime(2026, 12, 7, 20, 5, tzinfo=UTC),
+            [
+                {
+                    "key": "player_points",
+                    "outcomes": [
+                        {"name": "Over", "point": 14.5, "price": 1.91, "description": "Wing Scorer"},
+                        {"name": "Under", "point": 14.5, "price": 1.91, "description": "Wing Scorer"},
+                        {"name": "Over", "point": 12.5, "price": 1.91, "description": "Stretch Four"},
+                        {"name": "Under", "point": 12.5, "price": 1.91, "description": "Stretch Four"},
+                    ],
+                }
+            ],
+        )
+
+        model_id = "lgbm-v1-phase14-20261123"
+        pts_edge = float(DEFAULT_MIN_EDGE_BY_STAT["pts"])
+
+        def _insert_game_shadow(
+            run_id: str,
+            gid: str,
+            gdate: str,
+            cutoff_dt: datetime,
+            entries: list[tuple[int, str, str, float, float, float]],
+        ) -> None:
+            tipoff_dt = cutoff_dt + timedelta(hours=3)
+            run_row = {
+                "run_id": run_id,
+                "storage_repo": None,
+                "source": "shadow_candidate",
+                "game_id": gid,
+                "game_date": gdate,
+                "team_id": 1,
+                "opponent_team_id": 2,
+                "prediction_cutoff": cutoff_dt,
+                "generated_at": cutoff_dt,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "config_json": json.dumps({
+                    "experimental": True,
+                    "not_included_in_official_picks": True,
+                    "model_id": model_id,
+                    "active_model_id": "legacy-prod-20261126",
+                    "rotation_policy": "raw",
+                    "prospective_eligible": True,
+                    "retrospective": False,
+                    "tipoff_utc": tipoff_dt.isoformat(),
+                }),
+                "injury_capture_id": None,
+                "injury_provenance_status": "missing_reference",
+                "injury_context_json": "{}",
+                "completeness": "complete",
+                "missing_reasons_json": "[]",
+            }
+            snaps = []
+            for idx, (pid, pname, st, proj_min, act_v, cand_v) in enumerate(entries, start=1):
+                meta = {
+                    "experimental": True,
+                    "not_included_in_official_picks": True,
+                    "model_id": model_id,
+                    "active_model_id": "legacy-prod-20261126",
+                    "rotation_policy": "raw",
+                    "prospective_eligible": True,
+                    "retrospective": False,
+                    "tipoff_utc": tipoff_dt.isoformat(),
+                    "active_value": act_v,
+                    "method": "lgbm_v1",
+                }
+                snaps.append({
+                    "prediction_id": deterministic_prediction_id(run_id, idx),
+                    "run_id": run_id,
+                    "snapshot_ordinal": idx,
+                    "storage_repo": None,
+                    "game_id": gid,
+                    "nba_player_id": pid,
+                    "player_name": pname,
+                    "team_abbreviation": "DEN",
+                    "opponent_abbreviation": "LAL",
+                    "stat": st,
+                    "projected_value": cand_v,
+                    "projected_minutes": proj_min,
+                    "intermediate_json": json.dumps(meta),
+                    "prediction_cutoff": cutoff_dt,
+                    "generated_at": cutoff_dt,
+                    "model_version": model_id,
+                    "model_artifact_sha256": "abc",
+                    "feature_version": "nba-pregame-v1",
+                    "features_json": "{}",
+                    "injury_capture_id": None,
+                    "injury_observation_ordinal": None,
+                    "injury_provenance_status": "missing_reference",
+                    "completeness": "complete",
+                    "missing_reasons_json": "[]",
+                })
+            assert append_prediction_run(con, run_row, snaps) is True
+            publish_prediction_availability(con, cutoff_dt, run_ids=[run_id])
+
+        _insert_game_shadow(
+            "bbbb0001-0000-4000-8000-000000000001",
+            "0022603001",
+            "2026-12-05",
+            d1_cutoff,
+            [
+                # Include min rows for symmetric rotation cohort check (105 has 16.0 < 20.0)
+                (101, "Star Center", "min", 30.0, 30.0, 30.0),
+                (102, "Guard Sidekick", "min", 30.0, 30.0, 30.0),
+                (104, "Stretch Four", "min", 30.0, 30.0, 30.0),
+                (105, "Excluded Prop", "min", 16.0, 16.0, 16.0),
+                (107, "DNP Bench", "min", 22.0, 22.0, 22.0),
+                (201, "Twin Player", "min", 24.0, 24.0, 24.0),
+                # Star Center: opposite picks (Cand OVER 24.0 WIN vs Act UNDER 19.0 LOSS on 21.5)
+                (101, "Star Center", "pts", 30.0, 19.0, 24.0),
+                # Guard Sidekick: only Cand picks OVER 18.0 WIN; Act 15.0 leans slightly UNDER (<min_edge -> abstains!)
+                (102, "Guard Sidekick", "pts", 30.0, 15.0, 18.0),
+                # Stretch Four: both same side OVER WIN
+                (104, "Stretch Four", "pts", 30.0, 14.5, 15.0),
+                # DNP Bench: Candidate OVER 11.0 on 8.5 -> settled VOID
+                (107, "DNP Bench", "pts", 22.0, 8.6, 11.0),
+                # Causal exclusion cases on 105 & 201
+                (105, "Excluded Prop", "pts", 16.0, 10.0, 14.0),
+                (105, "Excluded Prop", "reb", 16.0, 5.0, 8.0),
+                (105, "Excluded Prop", "ast", 16.0, 4.0, 7.0),
+                (201, "Twin Player", "pts", 24.0, 11.0, 13.0),
+            ],
+        )
+        _insert_game_shadow(
+            "bbbb0002-0000-4000-8000-000000000002",
+            "0022603002",
+            "2026-12-06",
+            d2_cutoff,
+            [
+                (101, "Star Center", "min", 30.0, 30.0, 30.0),
+                (102, "Guard Sidekick", "min", 30.0, 30.0, 30.0),
+                (103, "Wing Scorer", "min", 30.0, 30.0, 30.0),
+                # opposite picks (Cand OVER 24.0 WIN vs Act UNDER 19.0 LOSS)
+                (101, "Star Center", "pts", 30.0, 19.0, 24.0),
+                # only Cand picks OVER 18.0 WIN; Act 16.0 leans OVER (<min_edge -> abstains!)
+                (102, "Guard Sidekick", "pts", 30.0, 16.0, 18.0),
+                # only Act picks UNDER 12.0 LOSS; Cand 14.6 leans OVER (<min_edge -> abstains!)
+                (103, "Wing Scorer", "pts", 30.0, 12.0, 14.6),
+            ],
+        )
+        _insert_game_shadow(
+            "bbbb0003-0000-4000-8000-000000000003",
+            "0022603003",
+            "2026-12-07",
+            d3_cutoff,
+            [
+                (103, "Wing Scorer", "min", 30.0, 30.0, 30.0),
+                (104, "Stretch Four", "min", 30.0, 30.0, 30.0),
+                # only Act picks UNDER 12.0 LOSS; Cand 14.6 leans OVER (<min_edge)
+                (103, "Wing Scorer", "pts", 30.0, 12.0, 14.6),
+                # both same side OVER WIN
+                (104, "Stretch Four", "pts", 30.0, 14.5, 15.0),
+            ],
+        )
+        con.commit()
+
+        g1 = grade_prospective_shadow(con, model_id, cohort="market_lines", bootstrap_replicas=150, bootstrap_seed=20261204)
+        g2 = grade_prospective_shadow(con, model_id, cohort="market_lines", bootstrap_replicas=150, bootstrap_seed=20261204)
+        g_rot = grade_prospective_shadow(con, model_id, cohort="rotation", bootstrap_replicas=150, bootstrap_seed=20261204)
+
+        mkt = g1["market_evaluation"]
+        assert mkt["protocol"]["version"] == MARKET_PROTOCOL_VERSION
+        assert mkt["protocol"]["line_selection_policy"] == MARKET_LINE_SELECTION_POLICY
+        assert mkt["protocol"]["no_synthetic_fallback_odds"] is True
+        assert mkt["protocol"]["auto_promotion_enabled"] is False
+        assert mkt["protocol"]["cohort_scope"] == "all_bettable"
+        assert mkt["protocol"]["edge_thresholds_used"]["pts"] == pts_edge
+        assert mkt["protocol"]["auto_track_excluded_stats"] == sorted(AUTO_TRACK_EXCLUDED_STATS)
+
+        # Coverage & causal exclusions (including post-decision/pre-tipoff, missing availability, single-sided, ambiguous)
+        cov = mkt["coverage"]
+        assert cov["matched_verified_rows"] == 8
+        assert cov["dnp_matched_void_picks"] == 1
+        assert cov["by_bookmaker"] == {"fanduel": 8}
+        assert cov["exclusions"]["odds_available_after_decision_cutoff"] == 1
+        assert cov["exclusions"]["odds_missing_availability_marker"] == 1
+        assert cov["exclusions"]["single_sided_or_incomplete_odds"] == 1
+        assert cov["exclusions"]["ambiguous_player_or_event_identity"] == 1
+
+        # Rotation scope filters out 105 (16m < 20m) from market exclusions too
+        assert g_rot["market_evaluation"]["protocol"]["cohort_scope"] == "rotation"
+        assert g_rot["market_evaluation"]["coverage"]["exclusions"]["odds_available_after_decision_cutoff"] == 0
+        assert g_rot["market_evaluation"]["coverage"]["exclusions"]["single_sided_or_incomplete_odds"] == 0
+
+        # Paper Trading H2H + DNP VOID exclusion from decided WR/ROI
+        h2h = mkt["paper_trading_h2h"]
+        assert h2h["candidate"]["picks"] == 7  # 6 played WINs + 1 DNP VOID
+        assert h2h["candidate"]["wins"] == 6
+        assert h2h["candidate"]["losses"] == 0
+        assert h2h["candidate"]["voids"] == 1
+        assert h2h["candidate"]["decided"] == 6
+        assert h2h["candidate"]["win_rate_pct"] == 100.0
+        assert h2h["active"]["wins"] == 2
+        assert h2h["active"]["losses"] == 4
+        assert h2h["active"]["voids"] == 0
+        assert h2h["comparison"]["n_games"] == 3
+        assert h2h["comparison"]["delta_win_rate_pct_ci95"] is not None
+        assert h2h["comparison"]["delta_roi_pct_ci95"] is not None
+        assert h2h["comparison"]["delta_net_units_ci95"] is not None
+
+        # Seed reproducibility
+        assert h2h["comparison"] == g2["market_evaluation"]["paper_trading_h2h"]["comparison"]
+
+        # Disagreement buckets strictly separated
+        dis = mkt["disagreements"]
+        assert dis["opposite_sides_all_lines"]["n"] == 5
+        assert dis["opposite_sides_picks"]["n"] == 2
+        assert dis["opposite_sides_picks"]["candidate"]["wins"] == 2
+        assert dis["opposite_sides_picks"]["active"]["losses"] == 2
+        assert dis["only_candidate_picks"]["n"] == 3  # 102 x2 (WIN) + 107 DNP (VOID)
+        assert dis["only_candidate_picks"]["candidate"]["wins"] == 2
+        assert dis["only_candidate_picks"]["candidate"]["voids"] == 1
+        assert dis["only_active_picks"]["n"] == 2  # 103 x2 (LOSS)
+        assert dis["only_active_picks"]["active"]["losses"] == 2
+        assert dis["both_same_side_picks"]["n"] == 2  # 104 x2 (WIN)
+        assert dis["both_same_side_picks"]["summary"]["wins"] == 2
+
+        # Fail-closed bootstrap CI = None when filtered to a single game
+        g_single = grade_prospective_shadow(
+            con,
+            model_id,
+            cohort="market_lines",
+            window_start_date="2026-12-07",
+            window_end_date="2026-12-07",
+            bootstrap_replicas=150,
+            bootstrap_seed=20261204,
+        )
+        single_cmp = g_single["market_evaluation"]["paper_trading_h2h"]["comparison"]
+        assert single_cmp["delta_win_rate_pct_ci95"] is None
+        assert single_cmp["delta_roi_pct_ci95"] is None
+        assert single_cmp["delta_net_units_ci95"] is None
+
+        # Individual comparison query + DNP VOID marker + disagreement/line filters
+        cmp_dnp = read_shadow_comparisons(con, game_date="2026-12-05", model_id=model_id, stat="pts", only_with_line=True)
+        assert cmp_dnp["available_dates"] == ["2026-12-07", "2026-12-06", "2026-12-05"]
+        by_pid_d1 = {r["player_id"]: r for r in cmp_dnp["rows"]}
+        assert set(by_pid_d1.keys()) == {101, 102, 104, 107}  # 105 & 201 excluded cleanly
+        assert by_pid_d1[101]["market_bookmaker"] == "fanduel"
+        assert by_pid_d1[101]["market_line"] == 21.5
+        assert by_pid_d1[101]["market_over_odds"] == 1.91
+        assert by_pid_d1[101]["market_under_odds"] == 1.90
+        assert by_pid_d1[101]["disagreement_type"] == "opposite_sides_picks"
+        assert by_pid_d1[107]["market_ou_winner"] == "VOID"
+
+        cmp_dis = read_shadow_comparisons(
+            con,
+            model_id=model_id,
+            stat="pts",
+            only_with_line=True,
+            disagreements_only=True,
+        )
+        assert all(
+            r["disagreement_type"] in {"opposite_sides_picks", "only_candidate_picks", "only_active_picks", "opposite_sides_no_pick"}
+            for r in cmp_dis["rows"]
+        )
+        assert all(r["player_id"] != 104 for r in cmp_dis["rows"])
+
+        # Tracked picks and active model remain completely untouched
+        assert con.execute("SELECT COUNT(*) FROM tracked_picks").fetchone()[0] == 0
+    finally:
+        con.close()
+
+    # FastAPI endpoint contracts + fail-closed invalid cohort
+    app = create_app(settings=settings, enable_scheduler=False)
+    token, _, _ = create_access_token(auth_secret, ttl_minutes=60)
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as client:
+        r_grade = client.get("/api/v1/models/shadow/grade?cohort=market_lines", headers=headers)
+        assert r_grade.status_code == 200, r_grade.text
+        body = r_grade.json()
+        assert body["cohort_info"]["cohort_applied"] == "market_lines"
+        assert body["auto_promotion_enabled"] is False
+        assert body["market_evaluation"]["coverage"]["matched_verified_rows"] == 8
+
+        r_bad = client.get("/api/v1/models/shadow/grade?cohort=bogus", headers=headers)
+        assert r_bad.status_code == 422
+
+        r_cmp = client.get(
+            "/api/v1/models/shadow/compare?stat=pts&only_with_line=true&disagreements_only=true",
+            headers=headers,
+        )
+        assert r_cmp.status_code == 200, r_cmp.text
+        cmp_body = r_cmp.json()
+        assert cmp_body["available_dates"] == ["2026-12-07", "2026-12-06", "2026-12-05"]
+        assert cmp_body["count"] == 7  # 2 opp + 3 only_cand (incl. 107 DNP) + 2 only_act
+
+    reg = load_registry()
+    assert reg.active_model_id == "legacy-prod-20261126"
+    assert DEFAULT_MIN_EDGE_BY_STAT["pts"] == 1.8
