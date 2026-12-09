@@ -18,9 +18,11 @@ import requests
 
 from nba_stats.api.injuries import InjuryService
 from nba_stats.data import migrations
+from nba_stats.data.historical_context import HistoryBoundary, confirmed_out_by_team
 from nba_stats.data.injury_history import (
     append_injury_capture,
     build_error_capture,
+    extract_espn_team_abbreviations,
     get_injury_context_as_of,
     get_player_injury_status_as_of,
     latest_injury_capture,
@@ -602,3 +604,262 @@ def test_single_flight_deduplicates_concurrent_fetches_into_one_capture(tmp_path
     with duckdb.connect(str(db_path)) as con:
         assert con.execute("SELECT count(*) FROM injury_captures").fetchone() == (1,)
         assert con.execute("SELECT count(*) FROM injury_observations").fetchone() == (1,)
+
+
+def test_live_espn_payload_team_abbreviations_confirmed_out_and_append_only_preservation(
+    tmp_path: Path,
+) -> None:
+    """RISK-07 regression: live ESPN schema lacks team_block['team'] and nests team under athlete.team."""
+    now_utc = datetime.now(UTC)
+    ts_iso = (now_utc - timedelta(minutes=10)).isoformat()
+    item_ts_iso = (now_utc - timedelta(minutes=20)).isoformat()
+    live_espn_payload: dict[str, object] = {
+        "timestamp": ts_iso,
+        "status": "success",
+        "injuries": [
+            {
+                "id": "1",
+                "displayName": "Atlanta Hawks",
+                "injuries": [
+                    {
+                        "id": "1001",
+                        "status": "Out",
+                        "shortComment": "Knee",
+                        "date": item_ts_iso,
+                        "athlete": {
+                            "displayName": "Trae Young",
+                            "team": {"id": "1", "abbreviation": "ATL", "displayName": "Atlanta Hawks"},
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "9",
+                "displayName": "Golden State Warriors",
+                "injuries": [
+                    {
+                        "id": "1002",
+                        "status": "Out",
+                        "shortComment": "Ankle",
+                        "date": item_ts_iso,
+                        "athlete": {
+                            "displayName": "Stephen Curry",
+                            "team": {"id": "9", "abbreviation": "GS", "displayName": "Golden State Warriors"},
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "3",
+                "displayName": "New Orleans Pelicans",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "athlete": {
+                            "displayName": "Zion Williamson",
+                            "team": {"abbreviation": "NO", "displayName": "New Orleans Pelicans"},
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "18",
+                "displayName": "New York Knicks",
+                "injuries": [
+                    {
+                        "status": "Questionable",
+                        "athlete": {
+                            "displayName": "Jalen Brunson",
+                            "team": {"abbreviation": "NY", "displayName": "New York Knicks"},
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "24",
+                "displayName": "San Antonio Spurs",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "athlete": {
+                            "displayName": "Victor Wembanyama",
+                            "team": {"abbreviation": "SA", "displayName": "San Antonio Spurs"},
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "26",
+                "displayName": "Utah Jazz",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "athlete": {
+                            "displayName": "Lauri Markkanen",
+                            "team": {"abbreviation": "UTAH", "displayName": "Utah Jazz"},
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "27",
+                "displayName": "Washington Wizards",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "athlete": {
+                            "displayName": "Jordan Poole",
+                            "team": {"abbreviation": "WSH", "displayName": "Washington Wizards"},
+                        },
+                    }
+                ],
+            },
+            {
+                "id": "12",
+                "displayName": "LA Clippers",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "athlete": {
+                            "displayName": "Kawhi Leonard",
+                            "team": {"displayName": "LA Clippers"},  # no abbreviation -> displayName fallback
+                        },
+                    }
+                ],
+            },
+        ],
+    }
+
+    # Direct precedence & edge-case checks for extract_espn_team_abbreviations
+    assert extract_espn_team_abbreviations(
+        {"team": {"abbreviation": "BOS"}},
+        {"athlete": {"team": {"abbreviation": "NY"}}},
+    ) == ("NY", "NYK")
+    assert extract_espn_team_abbreviations({"abbreviation": "sa"}, None) == ("SA", "SAS")
+    assert extract_espn_team_abbreviations({"displayName": "LA Clippers"}, None) == (None, "LAC")
+    assert extract_espn_team_abbreviations({"displayName": "Unknown Franchise"}, None) == (None, None)
+
+    cap, obs = parse_injury_capture(
+        live_espn_payload, capture_id=CAP_1, observed_at=NOW, storage_repo=None
+    )
+    assert cap["completeness"] == "complete"
+    assert cap["malformed_entry_count"] == 0
+    by_player = {row["player_name"]: row for row in obs}
+    assert by_player["Trae Young"]["raw_team_abbreviation"] == "ATL"
+    assert by_player["Trae Young"]["team_abbreviation"] == "ATL"
+    assert by_player["Stephen Curry"]["raw_team_abbreviation"] == "GS"
+    assert by_player["Stephen Curry"]["team_abbreviation"] == "GSW"
+    assert by_player["Zion Williamson"]["raw_team_abbreviation"] == "NO"
+    assert by_player["Zion Williamson"]["team_abbreviation"] == "NOP"
+    assert by_player["Jalen Brunson"]["raw_team_abbreviation"] == "NY"
+    assert by_player["Jalen Brunson"]["team_abbreviation"] == "NYK"
+    assert by_player["Victor Wembanyama"]["raw_team_abbreviation"] == "SA"
+    assert by_player["Victor Wembanyama"]["team_abbreviation"] == "SAS"
+    assert by_player["Lauri Markkanen"]["raw_team_abbreviation"] == "UTAH"
+    assert by_player["Lauri Markkanen"]["team_abbreviation"] == "UTA"
+    assert by_player["Jordan Poole"]["raw_team_abbreviation"] == "WSH"
+    assert by_player["Jordan Poole"]["team_abbreviation"] == "WAS"
+    # displayName fallback resolves NBA abbr without fabricating raw_team_abbreviation
+    assert by_player["Kawhi Leonard"]["raw_team_abbreviation"] is None
+    assert by_player["Kawhi Leonard"]["team_abbreviation"] == "LAC"
+
+    # Malformed athlete.team triggers partial completeness while preserving valid team_block fallback
+    malformed_cap, malformed_obs = parse_injury_capture(
+        {
+            "injuries": [
+                {
+                    "displayName": "Boston Celtics",
+                    "injuries": [
+                        {
+                            "status": "Out",
+                            "athlete": {"displayName": "Jaylen Brown", "team": "bad-string"},
+                        }
+                    ],
+                }
+            ]
+        },
+        capture_id=CAP_2,
+        observed_at=NOW,
+        storage_repo=None,
+    )
+    assert malformed_cap["completeness"] == "partial"
+    assert malformed_cap["malformed_entry_count"] == 1
+    assert malformed_obs[0]["team_abbreviation"] == "BOS"
+    assert malformed_obs[0]["raw_team_abbreviation"] is None
+
+    # End-to-end DuckDB check: historical NULL rows remain append-only untouched & confirmed_out_by_team resolves
+    db_path = tmp_path / "live_espn_history.duckdb"
+    with duckdb.connect(str(db_path)) as con:
+        init_schema(con)
+        con.execute(
+            """
+            INSERT INTO players (player_id, full_name, is_active) VALUES
+                (1629027, 'Trae Young', TRUE),
+                (201939, 'Stephen Curry', TRUE),
+                (1641705, 'Victor Wembanyama', TRUE),
+                (202695, 'Kawhi Leonard', TRUE)
+            """
+        )
+        # Seed pre-fix historical capture with team_abbreviation = NULL (must remain untouched)
+        old_obs_time = now_utc - timedelta(days=1)
+        old_cap = {
+            "capture_id": CAP_3,
+            "storage_repo": None,
+            "provider": "espn_injuries",
+            "observed_at": old_obs_time,
+            "provider_updated_at": old_obs_time,
+            "completeness": "complete",
+            "team_count": 1,
+            "observation_count": 1,
+            "malformed_entry_count": 0,
+            "error_message": None,
+        }
+        old_obs = [
+            {
+                "capture_id": CAP_3,
+                "observation_ordinal": 1,
+                "storage_repo": None,
+                "provider": "espn_injuries",
+                "provider_player_id": None,
+                "player_name": "Stephen Curry",
+                "player_name_norm": "stephen curry",
+                "nba_player_id": 201939,
+                "identity_status": "matched_catalog_name",
+                "team_abbreviation": None,
+                "raw_team_abbreviation": None,
+                "status": "OUT",
+                "raw_status": "Out",
+                "description": "Historical NULL row",
+                "observed_at": old_obs_time,
+                "provider_updated_at": old_obs_time,
+            }
+        ]
+        assert append_injury_capture(con, old_cap, old_obs) is True
+        assert publish_injury_availability(con, old_obs_time + timedelta(seconds=5), capture_ids=[CAP_3]) == 1
+
+        # Append new capture via InjuryService using the live ESPN schema
+        svc = InjuryService(ttl_seconds=600, duckdb_path=db_path)
+        with patch.object(svc, "_fetch_raw_json", return_value=live_espn_payload):
+            svc_res = svc.get_injuries()
+
+        assert "GSW" in svc_res["by_team"]
+        assert svc_res["by_team"]["GSW"][0]["player_name"] == "Stephen Curry"
+        assert "LAC" in svc_res["by_team"]
+        assert svc_res["by_team"]["LAC"][0]["player_name"] == "Kawhi Leonard"
+        assert svc_res["by_name"]["stephen curry"]["status"] == "OUT"
+
+        # Historical NULL row is strictly untouched (append-only invariant)
+        hist_row = con.execute(
+            "SELECT team_abbreviation, raw_team_abbreviation FROM injury_observations WHERE capture_id = ?::UUID",
+            [CAP_3],
+        ).fetchone()
+        assert hist_row == (None, None)
+
+        # Latest capture resolves confirmed_out_by_team correctly for downstream WOWY / unified pipeline
+        cutoff = datetime.now(UTC) + timedelta(minutes=1)
+        boundary = HistoryBoundary.build(cutoff.date().isoformat(), cutoff)
+        confirmed = confirmed_out_by_team(con, boundary)
+        assert confirmed.get("ATL") == {1629027: "Trae Young"}
+        assert confirmed.get("GSW") == {201939: "Stephen Curry"}
+        assert confirmed.get("SAS") == {1641705: "Victor Wembanyama"}
+        assert confirmed.get("LAC") == {202695: "Kawhi Leonard"}

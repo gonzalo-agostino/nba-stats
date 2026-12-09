@@ -212,7 +212,8 @@ class WhatIfSimulator:
         if self.duckdb_path is None or not self.duckdb_path.exists():
             return None
         try:
-            with duckdb.connect(str(self.duckdb_path), read_only=True) as con:
+            # Match app/service RW connection mode; DuckDB rejects mixed read_only=True/False in one process.
+            with duckdb.connect(str(self.duckdb_path)) as con:
                 row = con.execute(
                     """
                     SELECT

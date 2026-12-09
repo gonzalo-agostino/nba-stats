@@ -17,10 +17,11 @@ import requests
 
 from nba_stats.api.cache_control import SingleFlightGroup, get_usage_telemetry
 from nba_stats.data.injury_history import (
-    ESPN_TO_NBA_ABBR,
+    ESPN_TO_NBA_ABBR,  # noqa: F401
     append_injury_capture,
     build_error_capture,
     classify_injury_status,
+    extract_espn_team_abbreviations,
     normalize_name,
     parse_injury_capture,
     publish_injury_availability,
@@ -229,12 +230,6 @@ class InjuryService:
                 for team_block in raw.get("injuries") or []:
                     if not isinstance(team_block, dict):
                         continue
-                    team_info = team_block.get("team") or {}
-                    if not isinstance(team_info, dict):
-                        team_info = {}
-                    raw_abbr = str(team_info.get("abbreviation") or "").upper()
-                    nba_abbr = ESPN_TO_NBA_ABBR.get(raw_abbr, raw_abbr)
-                    entries: list[dict[str, str]] = []
 
                     team_items = team_block.get("injuries") or []
                     if not isinstance(team_items, list):
@@ -258,15 +253,14 @@ class InjuryService:
                             "raw_status": raw_status,
                             "comment": short_comment,
                         }
-                        entries.append(record)
+                        _, item_nba_abbr = extract_espn_team_abbreviations(team_block, item)
+                        if item_nba_abbr:
+                            by_team.setdefault(item_nba_abbr, []).append(record)
                         by_name[normalize_name(full_name)] = record
                         if status == "OUT":
                             total_out += 1
                         elif status == "DTD":
                             total_dtd += 1
-
-                    if nba_abbr and entries:
-                        by_team[nba_abbr] = entries
 
                 history_provenance: dict[str, Any] | None = None
                 if history_capture is not None:

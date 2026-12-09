@@ -1,8 +1,34 @@
 # Handoff — Estado Actual del Proyecto
 
-> **Última actualización:** 2026-12-07 (UTC-3)
-> **Rama integrada:** `feat/shadow-evaluation-dashboard` → `main` (sobre `3d5c7f4`)
+> **Última actualización:** 2026-12-09 (UTC-3)
+> **Rama de integración controlada:** `integration/shadow-market-and-risk07` (sobre `main` @ `ce5b42b`: integra Fase C @ `a82fbbf` + Fase A @ `756032a` + remediaciones P0–P3 y preparación `DEPLOY-02`; **sin merge a `main` ni despliegue productivo sin autorización explícita**)
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
+
+## Integración Controlada Fase C + Fase A (`integration/shadow-market-and-risk07`)
+
+- **Estado:** Auditoría técnica independiente, remediación de hallazgos (`1 P0`, `1 P1`, `2 P2`, `1 P3`), preparación de rollback bidireccional (`DEPLOY-02`), matriz cross-version 4-vías en Chromium/HTTP real, validación aislada a escala multi-mes y suite completa offline en **verde** (`343 passed`, cobertura `82.18%`, Ruff, `tsc`, Vite build, ADR-0002 `9/9`, DEPLOY-02 `7/7`, escala `PASS`). Origen remoto confirmado con CI verde: Fase C (`a82fbbf9ccc6265a943b5041fb5c61977a834dc8`, CI Run `48318570468`) y Fase A (`756032af2bf0e580c611286c2e488fbbf8a66699`, CI Run `48325109911`).
+- **Informe integral y veredicto (`GO CONDICIONADO`):** [docs/reports/2026-12-09-integration-shadow-market-and-risk07.md](reports/2026-12-09-integration-shadow-market-and-risk07.md).
+- **Próximo paso autorizado pendiente del propietario:** (1) Abrir Draft PR `integration/shadow-market-and-risk07 → main` para validar CI remoto sobre el HEAD integrado; (2) ejecutar `scripts/validate_shadow_isolated.py --db ... --manifest ...` en copia aislada del snapshot durable HF antes del corte; (3) con autorización explícita del propietario, hacer merge y desplegar **1º Backend Cloud Run (V2) → 2º Frontend Vercel (V2)** preservando el digest V1 para `DEPLOY-02`.
+
+## Evaluación Sombra por Cohorte, 7 Props Apostables y Mercado Causal (`shadow-eval-v1` + `shadow-market-v1` · Fase A)
+
+- **Estado en rama de origen (`feat/shadow-market-evaluation` @ `756032a`, CI Run `48325109911`):** Implementado, validado 100 % offline y CI remoto aprobado; integrado en `integration/shadow-market-and-risk07` sobre Fase C. Ver [informe técnico de Fase A](reports/2026-12-09-shadow-market-evaluation.md).
+- **Decisiones clave incorporadas:**
+  - **Separación estricta de stats apostables vs auxiliares (`src/nba_stats/ml/shadow.py`):** El resumen principal y el gráfico ponderado (`weighted_bettable_relative`, `bettable_evaluation`, `p_value_holm_bettable`) evalúan únicamente las **7 props apostables** (`pts, reb, ast, pra, pr, pa, ra` con peso uniforme `1/7`). `MIN` pasa a `minutes_diagnostic` y `STL`, `BLK`, `TOV`, `PF`, `FGA`, `FTM` quedan en `by_stat` bajo toggle opcional de auxiliares.
+  - **Igualdad de universo, cohorte simétrica y cero fallback silencioso:** `cohort="rotation"` aplica `(active_min + candidate_min) / 2.0 >= 20.0` (simétrico entre ambos modelos) y `cohort="market_lines"` restringe al subconjunto con cuota verificada pre-decisión, propagando `cohort_evaluable_player_games` y `cohort_consecutive_nba_dates` a los criterios de etapa (`formal` vs `preliminary`) sin jamás degradar silenciosamente a `"all"` si la cohorte seleccionada tiene 0 filas. Se preserva `cohort="all"` como default del endpoint para compatibilidad backward (`shadow-eval-v1`).
+  - **Vínculo causal estricto al momento de decisión y selección determinística de mercado:** Emparejamiento solo lectura sobre `odds_observations` + `odds_capture_availability` exigiendo `observed_at <= available_at <= prediction_cutoff < tipoff_utc`, ambas caras (`OVER` y `UNDER` válidas), sin cuotas sintéticas (`1.87`), desglosando exclusiones causales (`odds_available_after_decision_cutoff`, `odds_missing_availability_marker`, `single_sided_or_incomplete_odds`, `ambiguous_player_or_event_identity`, `no_market_line_for_stat`) y aplicando política determinística (captura pre-decisión más reciente → prioridad de bookmaker `PREFERRED_BOOKMAKERS` → línea principal más equilibrada `min(|over - under|)`) con máximo 1 oportunidad por `(canonical_matchup_key, player_id, stat)`.
+  - **Separación de métricas de mercado y desacuerdos (`market_evaluation`):** Distingue Acierto Direccional vs MAE vs Paper Trading H2H (Win Rate, ROI, Unidades netas con umbrales inmutables `DEFAULT_MIN_EDGE_BY_STAT` y DNP en `VOID`) con IC 95 % por bootstrap pareado por `game_id` (fail-closed `None` si `< 2` partidos), y separa explícitamente `opposite_sides_all_lines`, `opposite_sides_picks`, `only_candidate_picks`, `only_active_picks` y `both_same_side_picks`.
+  - **Protección de producción y Fase B:** Modelo activo (`legacy-prod-20261126`), `tracked_picks`, ROI oficial y `AUTO_TRACK_EXCLUDED_STATS` permanecen intactos (`auto_promotion_enabled = False`, 0 consumo extra de The Odds API). Fase B (`lgbm-v1-prob-phase17-20261123`) queda diferida para la etapa siguiente previa verificación de artefacto, contratos, calibración, memoria y latencia en Cloud Run.
+
+## Corrección `RISK-07` — `team_abbreviation` en Lesiones Point-in-Time (Fase C)
+
+**Implementado y validado offline en rama independiente `fix/injury-history-team-abbreviation` (`a82fbbf`, CI Run `48318570468`) e integrado en `integration/shadow-market-and-risk07`; sin merge a `main` ni despliegue.**
+
+- **Causa raíz verificada:** El feed público real de ESPN (`/apis/site/v2/sports/basketball/nba/injuries`) omite `team_block["team"]` y anida el equipo en `item["athlete"]["team"]["abbreviation"]` / `displayName`.
+- **Corrección implementada:** Añadidos `ESPN_TEAM_DISPLAY_NAME_TO_NBA_ABBR` y `extract_espn_team_abbreviations()` en `src/nba_stats/data/injury_history.py` (precedencia `athlete.team.abbreviation` → `team_block.team.abbreviation` → `team_block.abbreviation` → fallback por `displayName` sin inventar `raw_team_abbreviation`, *fail-closed*) y actualizado `by_team` en `src/nba_stats/api/injuries.py`.
+- **Invariantes preservados:** Historial `append-only` previo con `NULL` intacto; `by_name`, modelo activo (`legacy-prod-20261126`) y `tracked_picks` intactos; `0` llamadas adicionales ni mutación de DB productiva.
+- **Validación offline en rama de origen (`APP_ENV=test`, Python 3.12.16):** `uv run --no-sync pytest -q --cov --cov-report=json` → **339 passed** (`27 passed` en suite dirigida), `scripts/check_coverage.py` → **`Coverage floors passed`** (`injury_history.py`: `91.02%` líneas / `79.63%` ramas), Ruff y `git diff --check` en verde.
+- **Informe técnico:** [docs/reports/2026-12-09-risk07-injury-history-team-abbreviation.md](reports/2026-12-09-risk07-injury-history-team-abbreviation.md).
 
 ## Dashboard de Evaluación Prospectiva Activo vs Sombra (`shadow-eval-v1`)
 

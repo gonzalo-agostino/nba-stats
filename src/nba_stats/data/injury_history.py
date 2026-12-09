@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,6 +32,78 @@ ESPN_TO_NBA_ABBR: dict[str, str] = {
     "UTAH": "UTA",
     "WSH": "WAS",
 }
+
+ESPN_TEAM_DISPLAY_NAME_TO_NBA_ABBR: dict[str, str] = {
+    "atlanta hawks": "ATL",
+    "boston celtics": "BOS",
+    "brooklyn nets": "BKN",
+    "charlotte hornets": "CHA",
+    "chicago bulls": "CHI",
+    "cleveland cavaliers": "CLE",
+    "dallas mavericks": "DAL",
+    "denver nuggets": "DEN",
+    "detroit pistons": "DET",
+    "golden state warriors": "GSW",
+    "houston rockets": "HOU",
+    "indiana pacers": "IND",
+    "la clippers": "LAC",
+    "los angeles clippers": "LAC",
+    "la lakers": "LAL",
+    "los angeles lakers": "LAL",
+    "memphis grizzlies": "MEM",
+    "miami heat": "MIA",
+    "milwaukee bucks": "MIL",
+    "minnesota timberwolves": "MIN",
+    "new orleans pelicans": "NOP",
+    "new york knicks": "NYK",
+    "oklahoma city thunder": "OKC",
+    "orlando magic": "ORL",
+    "philadelphia 76ers": "PHI",
+    "phoenix suns": "PHX",
+    "portland trail blazers": "POR",
+    "sacramento kings": "SAC",
+    "san antonio spurs": "SAS",
+    "toronto raptors": "TOR",
+    "utah jazz": "UTA",
+    "washington wizards": "WAS",
+}
+
+
+def extract_espn_team_abbreviations(
+    team_block: Mapping[str, Any],
+    item: Mapping[str, Any] | None = None,
+) -> tuple[str | None, str | None]:
+    """Extract `(raw_team_abbreviation, nba_team_abbreviation)` from an ESPN injury block/item.
+
+    Precedence (fail-closed; never fabricates `raw_team_abbreviation` when absent):
+    1. `item["athlete"]["team"]["abbreviation"]`
+    2. `team_block["team"]["abbreviation"]`
+    3. `team_block["abbreviation"]`
+    4. Normalized `displayName` across the same hierarchy -> `(None, nba_abbr)`
+    5. `(None, None)` when unresolvable.
+    """
+    athlete = item.get("athlete") if item is not None else None
+    ath_team = athlete.get("team") if isinstance(athlete, Mapping) else None
+    item_team: Mapping[str, Any] = ath_team if isinstance(ath_team, Mapping) else {}
+    raw_bt = team_block.get("team")
+    block_team: Mapping[str, Any] = raw_bt if isinstance(raw_bt, Mapping) else {}
+
+    for container in (item_team, block_team, team_block):
+        cand_abbr = container.get("abbreviation")
+        if cand_abbr is not None:
+            raw_abbr = str(cand_abbr).strip().upper()
+            if raw_abbr:
+                return raw_abbr, ESPN_TO_NBA_ABBR.get(raw_abbr, raw_abbr)
+
+    for container in (item_team, block_team, team_block):
+        cand_name = container.get("displayName")
+        if cand_name is not None:
+            norm_name = " ".join(str(cand_name).strip().lower().split())
+            mapped = ESPN_TEAM_DISPLAY_NAME_TO_NBA_ABBR.get(norm_name)
+            if mapped is not None:
+                return None, mapped
+
+    return None, None
 
 _NAME_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
 _FIRST_NAME_ALIASES: dict[str, str] = {
@@ -221,11 +294,6 @@ def parse_injury_capture(
         team_info = team_block.get("team")
         if team_info is not None and not isinstance(team_info, dict):
             malformed_entry_count += 1
-            team_info = {}
-        team_info = team_info or {}
-
-        raw_abbr = str(team_info.get("abbreviation") or "").strip().upper() or None
-        nba_abbr = ESPN_TO_NBA_ABBR.get(raw_abbr, raw_abbr) if raw_abbr else None
 
         team_items = team_block.get("injuries")
         if team_items is None:
@@ -243,6 +311,11 @@ def parse_injury_capture(
                 malformed_entry_count += 1
                 athlete = {}
             athlete = athlete or {}
+            athlete_team = athlete.get("team")
+            if athlete_team is not None and not isinstance(athlete_team, dict):
+                malformed_entry_count += 1
+
+            raw_abbr, nba_abbr = extract_espn_team_abbreviations(team_block, item)
 
             full_name = str(athlete.get("displayName") or "").strip() or None
             raw_pid = athlete.get("id")

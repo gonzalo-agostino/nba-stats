@@ -2,10 +2,11 @@ import { useState } from "react";
 import type { ShadowCoreEvolutionPoint, ShadowCumulativePoint } from "@/lib/api";
 
 interface ShadowCumulativeChartProps {
-  mode: "stat_mae" | "core_relative";
+  mode: "stat_mae" | "bettable_relative" | "core_relative";
   statLabel: string;
   statSeries: ShadowCumulativePoint[];
   coreSeries: ShadowCoreEvolutionPoint[];
+  bettableSeries?: ShadowCoreEvolutionPoint[];
   practicalThresholdPct: number;
 }
 
@@ -14,6 +15,7 @@ export function ShadowCumulativeChart({
   statLabel,
   statSeries,
   coreSeries,
+  bettableSeries = [],
   practicalThresholdPct,
 }: ShadowCumulativeChartProps) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null);
@@ -27,8 +29,13 @@ export function ShadowCumulativeChart({
   const plotW = width - padL - padR;
   const plotH = height - padT - padB;
 
-  if (mode === "core_relative") {
-    if (coreSeries.length === 0) {
+  if (mode === "bettable_relative" || mode === "core_relative") {
+    const activeSeries = mode === "bettable_relative" ? bettableSeries : coreSeries;
+    const legendText =
+      mode === "bettable_relative"
+        ? "Mejora relativa ponderada (7 props apostables)"
+        : "Mejora relativa ponderada (8 stats core)";
+    if (activeSeries.length === 0) {
       return (
         <div className="flex h-44 items-center justify-center rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] text-xs text-[var(--text-muted)]">
           Sin jornadas finalizadas suficientes para graficar la evolución relativa ponderada.
@@ -36,23 +43,23 @@ export function ShadowCumulativeChart({
       );
     }
 
-    const vals = coreSeries.map((p) => p.weighted_improvement_mae_pct_cum);
+    const vals = activeSeries.map((p) => p.weighted_improvement_mae_pct_cum);
     const minY = Math.min(-practicalThresholdPct - 1, ...vals) - 0.5;
     const maxY = Math.max(practicalThresholdPct + 1, ...vals) + 0.5;
     const spanY = Math.max(1e-6, maxY - minY);
 
     const xAt = (idx: number) =>
-      coreSeries.length === 1
+      activeSeries.length === 1
         ? padL + plotW / 2
-        : padL + (idx / (coreSeries.length - 1)) * plotW;
+        : padL + (idx / (activeSeries.length - 1)) * plotW;
     const yAt = (v: number) => padT + ((maxY - v) / spanY) * plotH;
 
-    const linePath = coreSeries
+    const linePath = activeSeries
       .map((p, i) => `${i === 0 ? "M" : "L"} ${xAt(i).toFixed(1)} ${yAt(p.weighted_improvement_mae_pct_cum).toFixed(1)}`)
       .join(" ");
 
-    const activeIdx = hoverIdx !== null && hoverIdx < coreSeries.length ? hoverIdx : coreSeries.length - 1;
-    const activePt = coreSeries[activeIdx];
+    const activeIdx = hoverIdx !== null && hoverIdx < activeSeries.length ? hoverIdx : activeSeries.length - 1;
+    const activePt = activeSeries[activeIdx];
     const zeroY = yAt(0);
     const thrY = yAt(practicalThresholdPct);
 
@@ -62,7 +69,7 @@ export function ShadowCumulativeChart({
           <div className="flex items-center gap-3 text-[var(--text-secondary)]">
             <span className="inline-flex items-center gap-1.5">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
-              Mejora relativa ponderada (8 stats core)
+              {legendText}
             </span>
             <span className="inline-flex items-center gap-1.5">
               <span className="h-0.5 w-3 border-t border-dashed border-amber-400" />
@@ -130,11 +137,11 @@ export function ShadowCumulativeChart({
             {minY.toFixed(1)}%
           </text>
 
-          {coreSeries.length > 1 && (
+          {activeSeries.length > 1 && (
             <path d={linePath} fill="none" stroke="#34d399" strokeWidth={2.25} strokeLinecap="round" strokeLinejoin="round" />
           )}
 
-          {coreSeries.map((pt, i) => {
+          {activeSeries.map((pt, i) => {
             const cx = xAt(i);
             const cy = yAt(pt.weighted_improvement_mae_pct_cum);
             const isSel = i === activeIdx;
@@ -147,7 +154,7 @@ export function ShadowCumulativeChart({
               >
                 <circle cx={cx} cy={cy} r={isSel ? 5 : 3.5} fill="#34d399" stroke="#090c12" strokeWidth={1.5} />
                 <circle cx={cx} cy={cy} r={14} fill="transparent" />
-                {(coreSeries.length <= 8 || i === 0 || i === coreSeries.length - 1 || i % Math.ceil(coreSeries.length / 6) === 0) && (
+                {(activeSeries.length <= 8 || i === 0 || i === activeSeries.length - 1 || i % Math.ceil(activeSeries.length / 6) === 0) && (
                   <text x={cx} y={height - 10} textAnchor="middle" fontSize="9.5" fill="var(--text-muted)">
                     {pt.game_date.slice(5)}
                   </text>
