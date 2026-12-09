@@ -400,8 +400,19 @@ export function ShadowCompareView({
   const statLossPct = statTotal > 0 ? ((statH2H?.active_wins ?? 0) / statTotal) * 100 : 0;
 
   const loading = loadingGrade || loadingRows;
+  const hasCohortSupport = Boolean(grade?.cohort_info);
+  const hasBettableSupport = Boolean(evalBlock?.weighted_bettable_relative);
+  const hasBettableChart = Boolean(grade?.cumulative_evolution?.bettable_weighted_relative);
   const cohortApplied = grade?.cohort_info?.cohort_applied ?? cohort;
   const cohortEmpty = !loadingGrade && grade !== null && (bettableWeighted?.n_games ?? 0) === 0;
+  const displayConsecutiveDates =
+    grade?.cohort_info?.cohort_consecutive_nba_dates ?? progress?.consecutive_nba_dates ?? 0;
+  const displayEvaluablePg =
+    grade?.cohort_info?.cohort_evaluable_player_games ?? counts?.evaluable_player_games ?? 0;
+  const targetMinDates = protocol?.global_formal_threshold?.min_consecutive_dates ?? 14;
+  const targetEvaluableRows = protocol?.global_formal_threshold?.target_player_game_rows ?? 2000;
+  const displayConsecutivePct = Math.min(100, (displayConsecutiveDates / Math.max(1, targetMinDates)) * 100);
+  const displayEvaluablePct = Math.min(100, (displayEvaluablePg / Math.max(1, targetEvaluableRows)) * 100);
 
   return (
     <div className="space-y-4 pb-20 sm:pb-8">
@@ -594,7 +605,15 @@ export function ShadowCompareView({
                     </span>
                   )}
                   <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
-                    Cohorte aplicada: <strong>{COHORT_OPTIONS.find((c) => c.key === cohortApplied)?.label}</strong> · sin fallback
+                    {grade !== null && !hasCohortSupport ? (
+                      <>
+                        Cohorte aplicada: <strong>Todo el plantel (backend heredado)</strong>
+                      </>
+                    ) : (
+                      <>
+                        Cohorte aplicada: <strong>{COHORT_OPTIONS.find((c) => c.key === cohortApplied)?.label}</strong> · sin fallback
+                      </>
+                    )}
                   </span>
                 </div>
                 <p className="text-xs text-[var(--text-secondary)]">
@@ -615,17 +634,18 @@ export function ShadowCompareView({
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-[var(--text-secondary)]">Jornadas consecutivas NBA</span>
                   <span className="num font-semibold text-[var(--text-primary)]">
-                    {progress?.consecutive_nba_dates ?? 0} / {protocol?.global_formal_threshold?.min_consecutive_dates ?? 14}
+                    {displayConsecutiveDates} / {targetMinDates}
                   </span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
                   <div
                     className="h-full rounded-full bg-amber-400 transition-all"
-                    style={{ width: `${Math.min(100, progress?.consecutive_dates_pct ?? 0)}%` }}
+                    style={{ width: `${displayConsecutivePct}%` }}
                   />
                 </div>
                 <div className="text-[10px] text-[var(--text-muted)]">
                   Observadas distintas: {progress?.observed_distinct_dates ?? 0} jornadas
+                  {hasCohortSupport && cohortApplied !== "all" ? ` · Global: ${progress?.consecutive_nba_dates ?? 0}` : ""}
                 </div>
               </div>
 
@@ -633,19 +653,19 @@ export function ShadowCompareView({
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="text-[var(--text-secondary)]">Player-games evaluables</span>
                   <span className="num font-semibold text-[var(--text-primary)]">
-                    {(counts?.evaluable_player_games ?? 0).toLocaleString()} /{" "}
-                    {(protocol?.global_formal_threshold?.target_player_game_rows ?? 2000).toLocaleString()}
+                    {displayEvaluablePg.toLocaleString()} / {targetEvaluableRows.toLocaleString()}
                   </span>
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]">
                   <div
                     className="h-full rounded-full bg-emerald-400 transition-all"
-                    style={{ width: `${Math.min(100, progress?.evaluable_rows_pct ?? 0)}%` }}
+                    style={{ width: `${displayEvaluablePct}%` }}
                   />
                 </div>
                 <div className="text-[10px] text-[var(--text-muted)]">
                   Jugados: {counts?.played_player_games ?? grade?.strata_counts?.played ?? 0} · Ausentes/DNP:{" "}
                   {(grade?.strata_counts?.confirmed_dnp ?? 0) + (grade?.strata_counts?.unknown_absence ?? 0)}
+                  {hasCohortSupport && cohortApplied !== "all" ? ` · Global: ${(counts?.evaluable_player_games ?? 0).toLocaleString()}` : ""}
                 </div>
               </div>
 
@@ -762,10 +782,14 @@ export function ShadowCompareView({
               <div className="flex items-start justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-semibold text-[var(--text-primary)]">
-                    Resumen Relativo Ponderado (7 Props Apostables)
+                    {grade !== null && !hasBettableSupport
+                      ? "Resumen Relativo Ponderado (8 Stats Core · backend heredado)"
+                      : "Resumen Relativo Ponderado (7 Props Apostables)"}
                   </h3>
                   <p className="text-[11px] text-[var(--text-muted)]">
-                    Solo PTS, REB, AST, PRA, PR, PA, RA (14,3% c/u · excluye MIN, STL y BLK)
+                    {grade !== null && !hasBettableSupport
+                      ? "Incluye PTS, REB, AST, PRA, STL, BLK, TOV y MIN desde API heredada"
+                      : "Solo PTS, REB, AST, PRA, PR, PA, RA (14,3% c/u · excluye MIN, STL y BLK)"}
                   </p>
                 </div>
                 <span className="num rounded-md border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-2 py-0.5 text-[11px] text-[var(--text-secondary)]">
@@ -1347,7 +1371,7 @@ export function ShadowCompareView({
             </div>
 
             <ShadowCumulativeChart
-              mode={chartMode}
+              mode={chartMode === "bettable_relative" && grade !== null && !hasBettableChart ? "core_relative" : chartMode}
               statLabel={selectedStat}
               statSeries={grade?.cumulative_evolution?.by_stat?.[selectedStat] ?? []}
               coreSeries={grade?.cumulative_evolution?.core_weighted_relative ?? []}
@@ -1826,7 +1850,11 @@ export function ShadowCompareView({
                         </td>
                         <td className="px-2 py-2 text-right num">
                           <span className="font-semibold text-emerald-400">
-                            {r.actual_value !== null ? r.actual_value.toFixed(1) : "Pend."}
+                            {r.actual_value !== null
+                              ? r.actual_value.toFixed(1)
+                              : r.market_ou_winner === "VOID"
+                              ? "DNP"
+                              : "Pend."}
                           </span>
                           {r.market_ou_winner && (
                             <div className="text-[9px] font-semibold text-[var(--text-secondary)]">

@@ -7,7 +7,7 @@ import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import duckdb
@@ -140,7 +140,46 @@ def _canonical_matchup_key(
     return f"{gdate}|gid:{eff_gid}"
 
 
-def _build_official_game_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+def _date_window_bounds(scoped_dates: list[str], pad_days: int) -> tuple[str, str] | None:
+    if not scoped_dates:
+        return None
+    parsed_days = []
+    for ds in scoped_dates:
+        try:
+            parsed_days.append(datetime.fromisoformat(ds[:10]).date())
+        except ValueError:
+            return None
+    lo = min(parsed_days) - timedelta(days=pad_days)
+    hi = max(parsed_days) + timedelta(days=pad_days)
+    return lo.isoformat(), hi.isoformat()
+
+
+def _scoped_date_or_id_where(
+    *,
+    date_col: str,
+    id_col: str,
+    bounds: tuple[str, str] | None,
+    ids: list[str],
+) -> tuple[str, list[Any]]:
+    clauses: list[str] = []
+    params: list[Any] = []
+    if bounds is not None:
+        clauses.append(f"{date_col} BETWEEN ?::DATE AND ?::DATE")
+        params.extend([bounds[0], bounds[1]])
+    if ids:
+        clauses.append(f"{id_col} IN (SELECT UNNEST(?::VARCHAR[]))")
+        params.append(ids)
+    if not clauses:
+        return "", []
+    return "WHERE (" + " OR ".join(clauses) + ")", params
+
+
+def _build_official_game_index(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    game_dates: set[str] | None = None,
+    raw_game_ids: set[str] | None = None,
+) -> dict[str, Any]:
     """Build read-only lookup maps of official NBA games, boxscore finality, and team minutes."""
     partial_flags: dict[str, bool] = {}
     log_teams_by_game: dict[str, set[int]] = {}
@@ -148,8 +187,27 @@ def _build_official_game_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
     team_min_map: dict[tuple[str, int], float] = {}
     player_logs_by_game_player: dict[tuple[str, int], dict[str, float | None]] = {}
 
+    scoped_dates = sorted({str(d)[:10] for d in (game_dates or ()) if d and len(str(d)) >= 10})
+    scoped_gids = sorted({str(g).strip() for g in (raw_game_ids or ()) if g and not is_synthetic_game_id(str(g))})
+    if game_dates is not None and not scoped_dates and not scoped_gids:
+        return {
+            "by_id": {},
+            "by_date_pair": {},
+            "by_date_team": {},
+            "games_by_date": {},
+            "team_min_map": {},
+            "player_logs": {},
+        }
+
+    bounds = _date_window_bounds(scoped_dates, pad_days=7) if game_dates is not None else None
+    logs_where, logs_params = (
+        _scoped_date_or_id_where(date_col="game_date", id_col="game_id", bounds=bounds, ids=scoped_gids)
+        if (game_dates is not None and (bounds is not None or not scoped_dates))
+        else ("", [])
+    )
+
     log_rows = con.execute(
-        """
+        f"""
         SELECT
             game_id,
             game_date::VARCHAR,
@@ -167,7 +225,9 @@ def _build_official_game_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
             fga,
             ftm
         FROM player_game_logs
-        """
+        {logs_where}
+        """,
+        logs_params,
     ).fetchall()
     for row in log_rows:
         gid = str(row[0] or "").strip()
@@ -215,11 +275,18 @@ def _build_official_game_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'games'"
     ).fetchone()
     if has_games_table and int(has_games_table[0]) > 0:
+        games_where, games_params = (
+            _scoped_date_or_id_where(date_col="game_date", id_col="game_id", bounds=bounds, ids=scoped_gids)
+            if (game_dates is not None and (bounds is not None or not scoped_dates))
+            else ("", [])
+        )
         game_rows = con.execute(
-            """
+            f"""
             SELECT game_id, game_date::VARCHAR, home_team_id, away_team_id, home_pts, away_pts
             FROM games
-            """
+            {games_where}
+            """,
+            games_params,
         ).fetchall()
         for gid_raw, gdate_raw, h_tid, a_tid, h_pts, a_pts in game_rows:
             gid = str(gid_raw or "").strip()
@@ -865,7 +932,12 @@ def _register_event_candidate(
         bucket["team_name_pairs"].add(team_names)
 
 
-def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]:
+def _build_causal_market_index(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    game_dates: set[str] | None = None,
+    raw_game_ids: set[str] | None = None,
+) -> dict[str, Any]:
     """Build read-only causal lookup over odds_observations, availability, and verified events."""
     tables = {
         str(r[0])
@@ -886,6 +958,14 @@ def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
     }
     if "odds_observations" not in tables:
         return empty_index
+
+    scoped_dates = sorted({str(d)[:10] for d in (game_dates or ()) if d and len(str(d)) >= 10})
+    scoped_raw_list = sorted({str(g).strip() for g in (raw_game_ids or ()) if str(g or "").strip()})
+    if game_dates is not None and not scoped_dates and not scoped_raw_list:
+        return empty_index
+
+    bounds = _date_window_bounds(scoped_dates, pad_days=2) if game_dates is not None else None
+    is_scoped = game_dates is not None and (bounds is not None or not scoped_dates)
 
     team_lookup: dict[str, int] = {}
     has_teams_table = False
@@ -915,9 +995,15 @@ def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
         return t_ids, t_names
 
     event_candidates: dict[str, dict[str, Any]] = {}
+    ev_where, ev_params = (
+        _scoped_date_or_id_where(date_col="game_date", id_col="event_id", bounds=bounds, ids=scoped_raw_list)
+        if is_scoped
+        else ("", [])
+    )
     if "prop_lines" in tables:
         for ev_id, gdate_raw, h_raw, a_raw in con.execute(
-            "SELECT DISTINCT event_id, game_date::VARCHAR, home_team, away_team FROM prop_lines"
+            f"SELECT DISTINCT event_id, game_date::VARCHAR, home_team, away_team FROM prop_lines {ev_where}",
+            ev_params,
         ).fetchall():
             t_ids, t_names = _resolve_tid_pair(h_raw, a_raw)
             _register_event_candidate(
@@ -929,7 +1015,8 @@ def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
             )
     if "game_odds" in tables:
         for ev_id, gdate_raw, h_raw, a_raw in con.execute(
-            "SELECT DISTINCT event_id, game_date::VARCHAR, home_team, away_team FROM game_odds"
+            f"SELECT DISTINCT event_id, game_date::VARCHAR, home_team, away_team FROM game_odds {ev_where}",
+            ev_params,
         ).fetchall():
             t_ids, t_names = _resolve_tid_pair(h_raw, a_raw)
             _register_event_candidate(
@@ -940,8 +1027,19 @@ def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
                 team_names=t_names,
             )
     if "games" in tables:
+        g_where, g_params = (
+            _scoped_date_or_id_where(
+                date_col="game_date",
+                id_col="game_id",
+                bounds=bounds,
+                ids=[g for g in scoped_raw_list if not is_synthetic_game_id(g)],
+            )
+            if is_scoped
+            else ("", [])
+        )
         for gid_raw, gdate_raw, h_tid, a_tid in con.execute(
-            "SELECT game_id, game_date::VARCHAR, home_team_id, away_team_id FROM games"
+            f"SELECT game_id, game_date::VARCHAR, home_team_id, away_team_id FROM games {g_where}",
+            g_params,
         ).fetchall():
             gid = str(gid_raw or "").strip()
             if not gid or is_synthetic_game_id(gid):
@@ -982,6 +1080,10 @@ def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
             if t_names is not None:
                 events_by_date_names.setdefault((gdate, t_names), set()).add(ev_id)
 
+    relevant_events = sorted(set(event_candidates.keys()) | set(scoped_raw_list))
+    if is_scoped and not relevant_events:
+        return {**empty_index, "available": True, "has_teams_table": has_teams_table, "event_meta": event_meta}
+
     player_norm_by_id: dict[int, str] = {}
     if "players" in tables:
         for pid, full_name in con.execute("SELECT player_id, full_name FROM players").fetchall():
@@ -991,6 +1093,8 @@ def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
     has_avail = "odds_capture_availability" in tables
     avail_join = "LEFT JOIN odds_capture_availability AS a ON a.capture_id = o.capture_id" if has_avail else ""
     avail_col = "a.available_at" if has_avail else "NULL AS available_at"
+    obs_event_filter = " AND o.event_id IN (SELECT UNNEST(?::VARCHAR[]))" if is_scoped else ""
+    obs_params: list[Any] = [relevant_events] if is_scoped else []
     obs_rows = con.execute(
         f"""
         SELECT
@@ -1009,8 +1113,9 @@ def _build_causal_market_index(con: duckdb.DuckDBPyConnection) -> dict[str, Any]
             {avail_col}
         FROM odds_observations AS o
         {avail_join}
-        WHERE o.provider = 'the_odds_api'
-        """
+        WHERE o.provider = 'the_odds_api'{obs_event_filter}
+        """,
+        obs_params,
     ).fetchall()
 
     obs_by_event_stat_pid: dict[tuple[str, str, int], list[dict[str, Any]]] = {}
@@ -1098,8 +1203,8 @@ def _match_causal_market_quote(
 
     if not cand_events:
         # Check if an event for this date/team was registered as ambiguous in event_meta
-        for ev_id, meta in event_meta.items():
-            if meta["status"] == "ambiguous" and (ev_id == raw_gid or ev_id == resolved_gid):
+        for candidate_ev in (raw_gid, resolved_gid):
+            if candidate_ev and (event_meta.get(candidate_ev) or {}).get("status") == "ambiguous":
                 return None, "ambiguous_player_or_event_identity"
         return None, "no_market_line_for_stat"
 
@@ -2026,7 +2131,7 @@ def read_shadow_comparisons(
         avail_params.append(model_id)
     date_rows = con.execute(
         f"""
-        SELECT DISTINCT
+        SELECT
             r.game_date::VARCHAR AS game_date,
             s.prediction_cutoff,
             s.generated_at,
@@ -2036,6 +2141,7 @@ def read_shadow_comparisons(
         JOIN prediction_runs r ON r.run_id = s.run_id
         LEFT JOIN prediction_run_availability a ON a.run_id = r.run_id
         WHERE {' AND '.join(avail_where)}
+        QUALIFY row_number() OVER (PARTITION BY r.run_id ORDER BY s.snapshot_ordinal) = 1
         """,
         avail_params,
     ).fetchall()
@@ -2095,11 +2201,27 @@ def read_shadow_comparisons(
         params,
     ).fetchall()
 
-    game_index = _build_official_game_index(con)
-    market_index = _build_causal_market_index(con)
-    player_logs: dict[tuple[str, int], dict[str, float | None]] = game_index["player_logs"]
+    if not raw_rows:
+        return {
+            "experimental": True,
+            "not_included_in_official_picks": True,
+            "dedup_rule": DEDUP_RULE,
+            "available_dates": available_dates,
+            "count": 0,
+            "rows": [],
+        }
 
-    dedup: dict[tuple[str, int, str, str], tuple[tuple[datetime, datetime, int, str], dict[str, Any]]] = {}
+    scoped_dates = {str(r[2])[:10] for r in raw_rows if r[2] is not None}
+    scoped_raw_gids = {str(r[1] or "").strip() for r in raw_rows if r[1]}
+    game_index = _build_official_game_index(con, game_dates=scoped_dates, raw_game_ids=scoped_raw_gids)
+    player_logs: dict[tuple[str, int], dict[str, float | None]] = game_index["player_logs"]
+    team_min_map: dict[tuple[str, int], float] = game_index["team_min_map"]
+
+    # Deduplicate canonically first so market lookup runs once per unique opportunity
+    dedup_raw: dict[
+        tuple[str, int, str, str],
+        tuple[tuple[datetime, datetime, int, str], tuple[Any, ...], dict[str, Any], ResolvedShadowGame, bool],
+    ] = {}
     for rec in raw_rows:
         run_id = str(rec[0])
         raw_gid = str(rec[1] or "")
@@ -2112,7 +2234,6 @@ def read_shadow_comparisons(
         cutoff_dt = _to_utc(rec[14]) or datetime.min.replace(tzinfo=UTC)
         avail_dt = _to_utc(rec[16]) or datetime.min.replace(tzinfo=UTC)
         meta = json.loads(rec[19]) if rec[19] else {}
-        tipoff_dt = _to_utc(meta.get("tipoff_utc"))
 
         strictly_prospective = _is_strictly_prospective(meta, rec[14], rec[15], rec[16])
         if prospective_only and not strictly_prospective:
@@ -2127,12 +2248,64 @@ def read_shadow_comparisons(
         )
         dedup_key = (resolved.canonical_matchup_key, pid, stat_key, model_ver)
         rank_key = (cutoff_dt, avail_dt, 0 if resolved.is_synthetic else 1, run_id)
+        prev = dedup_raw.get(dedup_key)
+        if prev is None or rank_key > prev[0]:
+            dedup_raw[dedup_key] = (rank_key, rec, meta, resolved, strictly_prospective)
 
-        actual_map = (
-            player_logs.get((resolved.resolved_game_id, pid), {})
-            if (resolved.resolved_game_id and resolved.is_finalized)
-            else {}
+    winners = list(dedup_raw.values())
+    if not winners:
+        return {
+            "experimental": True,
+            "not_included_in_official_picks": True,
+            "dedup_rule": DEDUP_RULE,
+            "available_dates": available_dates,
+            "count": 0,
+            "rows": [],
+        }
+
+    # Pre-sort and pre-slice BEFORE market lookup when no post-market filters are active
+    winners.sort(
+        key=lambda entry: (
+            str(entry[1][2])[:10] if entry[1][2] is not None else "",
+            entry[3].resolved_game_id or str(entry[1][1] or ""),
+            -int(entry[1][5]),
+            -int(entry[1][20] or 0),
+        ),
+        reverse=True,
+    )
+    if not only_with_line and not disagreements_only:
+        winners = winners[: int(limit)]
+
+    mkt_dates = {str(e[1][2])[:10] for e in winners if e[1][2] is not None}
+    mkt_gids = {str(e[1][1] or "").strip() for e in winners if e[1][1]} | {
+        e[3].resolved_game_id for e in winners if e[3].resolved_game_id
+    }
+    market_index = _build_causal_market_index(con, game_dates=mkt_dates, raw_game_ids=mkt_gids)
+
+    rows_list: list[dict[str, Any]] = []
+    for _rank_key, rec, meta, resolved, strictly_prospective in winners:
+        run_id = str(rec[0])
+        raw_gid = str(rec[1] or "")
+        gdate = str(rec[2])[:10] if rec[2] is not None else ""
+        tid = int(rec[3]) if rec[3] is not None else None
+        opp_tid = int(rec[4]) if rec[4] is not None else None
+        pid = int(rec[5])
+        stat_key = str(rec[9])
+        model_ver = str(rec[12])
+        tipoff_dt = _to_utc(meta.get("tipoff_utc"))
+
+        team_tot_min = (
+            team_min_map.get((resolved.resolved_game_id, tid))
+            if (resolved.resolved_game_id and resolved.is_finalized and tid is not None)
+            else None
         )
+        boxscore_complete = bool(
+            resolved.resolved_game_id
+            and resolved.is_finalized
+            and team_tot_min is not None
+            and team_tot_min >= 235.0
+        )
+        actual_map = player_logs.get((resolved.resolved_game_id, pid), {}) if boxscore_complete else {}
         actual_val = actual_map.get(stat_key)
         actual_min = actual_map.get("min")
         active_val = meta.get("active_value")
@@ -2182,10 +2355,10 @@ def read_shadow_comparisons(
                 act_edge = a_eval["edge"]
                 act_fires = a_eval["fires_pick"]
                 disagree_type = _classify_market_disagreement(a_eval, c_eval)
-            if actual_val is not None:
-                if actual_min is not None and float(actual_min) <= 0.0:
+            if boxscore_complete:
+                if actual_min is None or float(actual_min) <= 0.0:
                     ou_winner = "VOID"
-                else:
+                elif actual_val is not None:
                     act_f = float(actual_val)
                     if abs(act_f - mkt_line) < EPSILON:
                         ou_winner = "PUSH"
@@ -2239,25 +2412,15 @@ def read_shadow_comparisons(
             "candidate_fires_pick": cand_fires,
             "disagreement_type": disagree_type,
             "market_ou_winner": ou_winner,
-            "_sort_ordinal": int(rec[20] or 0),
         }
-        prev = dedup.get(dedup_key)
-        if prev is None or rank_key > prev[0]:
-            dedup[dedup_key] = (rank_key, item)
+        rows_list.append(item)
 
-    rows_list = [v[1] for v in dedup.values()]
     if only_with_line:
         rows_list = [r for r in rows_list if r["market_line"] is not None]
     if disagreements_only:
         rows_list = [r for r in rows_list if r["disagreement_type"] in _DISAGREEMENT_FILTER_TYPES]
 
-    ordered = sorted(
-        rows_list,
-        key=lambda x: (x["game_date"], x["game_id"], -x["player_id"], -x["_sort_ordinal"]),
-        reverse=True,
-    )[: int(limit)]
-    for item in ordered:
-        item.pop("_sort_ordinal", None)
+    ordered = rows_list[: int(limit)]
 
     return {
         "experimental": True,
@@ -2732,8 +2895,10 @@ def grade_prospective_shadow(
         params,
     ).fetchall()
 
-    game_index = _build_official_game_index(con)
-    market_index = _build_causal_market_index(con)
+    scoped_dates = {str(r[1])[:10] for r in raw_rows if r[1] is not None} if raw_rows else set()
+    scoped_gids = {str(r[4] or "").strip() for r in raw_rows if r[4]} if raw_rows else set()
+    game_index = _build_official_game_index(con, game_dates=scoped_dates, raw_game_ids=scoped_gids)
+    market_index = _build_causal_market_index(con, game_dates=scoped_dates, raw_game_ids=scoped_gids)
     team_min_map: dict[tuple[str, int], float] = game_index["team_min_map"]
     player_logs: dict[tuple[str, int], dict[str, float | None]] = game_index["player_logs"]
     games_by_date: dict[str, set[str]] = game_index["games_by_date"]
@@ -3831,14 +3996,40 @@ def capture_slate_shadow_predictions(
         boundary = HistoryBoundary.build(game_date_str[:10], now_utc)
 
         for tid, opp_id, is_home in ((int(away_id), int(home_id), False), (int(home_id), int(away_id), True)):
+            b2b_key = "home_b2b" if is_home else "away_b2b"
+            if b2b_key in game and game.get(b2b_key) is not None:
+                is_b2b = bool(game.get(b2b_key))
+            elif hasattr(active_simulator, "_team_rest_as_of"):
+                try:
+                    has_tgl = con.execute(
+                        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'team_game_logs'"
+                    ).fetchone()
+                    if has_tgl and int(has_tgl[0]) > 0:
+                        prev_gd = con.execute(
+                            "SELECT MAX(game_date) FROM team_game_logs WHERE team_id = ? AND game_date < ?",
+                            [tid, boundary.before_date],
+                        ).fetchone()[0]
+                        is_b2b = (
+                            max(0, (boundary.game_date - prev_gd).days - 1) == 0
+                            if prev_gd is not None
+                            else False
+                        )
+                    else:
+                        is_b2b = False
+                except duckdb.Error:
+                    is_b2b = False
+            else:
+                is_b2b = False
             active_payload = active_simulator.simulate_team(
                 team_id=tid,
                 opponent_team_id=opp_id,
+                is_back_to_back=is_b2b,
                 is_home=is_home,
                 include_base=False,
                 include_shap=False,
                 game_date=game_date_str[:10],
                 game_id=gid,
+                prediction_cutoff=now_utc,
                 injury_context=injury_context,
                 source="shadow_active_ref",
             )
@@ -3853,6 +4044,10 @@ def capture_slate_shadow_predictions(
                     active_projs[int(r["player_id"])] = (
                         scen.model_dump() if hasattr(scen, "model_dump") else dict(scen)
                     )
+                elif r.get("is_out"):
+                    active_projs[int(r["player_id"])] = {
+                        k: 0.0 for k in ("min", "pts", "reb", "ast", "stl", "blk", "tov", "pra", "pr", "pa", "ra")
+                    }
 
             ctx = PregameContext(
                 game_id=gid,

@@ -1866,3 +1866,471 @@ def test_shadow_phase_a_causal_market_evaluation_disagreements_bootstrap_and_api
     reg = load_registry()
     assert reg.active_model_id == "legacy-prod-20261126"
     assert DEFAULT_MIN_EDGE_BY_STAT["pts"] == 1.8
+
+
+def test_phase_c_and_phase_a_shadow_capture_injury_and_b2b_parity(tmp_path: Path) -> None:
+    """Verify Phase C + Phase A integration gives Active and Shadow identical PIT injury & B2B context."""
+    from unittest.mock import patch
+
+    from nba_stats.api.injuries import InjuryService
+    from nba_stats.data.injury_history import append_injury_capture, publish_injury_availability
+    from nba_stats.ml.registry import ModelRegistryEntry
+    from nba_stats.ml.shadow import capture_slate_shadow_predictions
+
+    settings = Settings(project_root=tmp_path, nba_stats_data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    features = FeaturesConfig()
+    with duckdb.connect(str(settings.duckdb_path)) as con:
+        _seed_synthetic_warehouse(con, n_games=20)
+        con.execute("UPDATE player_game_logs SET stl=1, blk=1, tov=1, pf=2, fga=10, ftm=2")
+        create_injury_history(con)
+        create_prediction_history(con)
+
+        # Keep an existing tracked pick and an old append-only NULL injury row untouched
+        con.execute(
+            """
+            INSERT INTO tracked_picks (
+                pick_id, game_date, game_id, player_id, player_name,
+                team_abbreviation, opponent_abbreviation, stat, bookmaker,
+                line, side, odds_decimal, projected_value, edge, status, created_at
+            ) VALUES (
+                'official-pick-keep', '2025-12-05', 'G0018', 102, 'Guard Sidekick',
+                'DEN', 'LAL', 'pts', 'testbook',
+                14.5, 'OVER', 1.91, 16.5, 2.0, 'PENDING', CURRENT_TIMESTAMP
+            )
+            """
+        )
+        old_time = datetime.now(UTC) - timedelta(days=2)
+        old_cap_id = "cccccccc-0000-4000-8000-000000000001"
+        assert append_injury_capture(
+            con,
+            {
+                "capture_id": old_cap_id,
+                "storage_repo": None,
+                "provider": "espn_injuries",
+                "observed_at": old_time,
+                "provider_updated_at": old_time,
+                "completeness": "complete",
+                "team_count": 1,
+                "observation_count": 1,
+                "malformed_entry_count": 0,
+                "error_message": None,
+            },
+            [
+                {
+                    "capture_id": old_cap_id,
+                    "observation_ordinal": 1,
+                    "storage_repo": None,
+                    "provider": "espn_injuries",
+                    "provider_player_id": None,
+                    "player_name": "Star Center",
+                    "player_name_norm": "star center",
+                    "nba_player_id": 101,
+                    "identity_status": "matched_catalog_name",
+                    "team_abbreviation": None,
+                    "raw_team_abbreviation": None,
+                    "status": "OUT",
+                    "raw_status": "Out",
+                    "description": "Legacy NULL row",
+                    "observed_at": old_time,
+                    "provider_updated_at": old_time,
+                }
+            ],
+        ) is True
+        assert publish_injury_availability(con, old_time + timedelta(seconds=5), capture_ids=[old_cap_id]) == 1
+        train = training_frame(con, features)
+
+    train_and_backtest(
+        train,
+        settings,
+        TrainingConfig(
+            stage2_targets=["pts", "reb", "ast", "stl", "blk", "tov", "pf", "fga", "ftm"],
+            derived_targets={"pra": ["pts", "reb", "ast"], "pr": ["pts", "reb"], "pa": ["pts", "ast"]},
+            validation=ValidationConfig(n_splits=3, min_train_fraction=0.5, min_prior_games=2),
+            lightgbm={"n_estimators": 6, "min_child_samples": 2, "n_jobs": 1, "verbosity": -1},
+        ),
+    )
+
+    # Ingest live-schema ESPN payload via Phase C parser BEFORE shadow capture
+    live_espn_payload = {
+        "injuries": [
+            {
+                "id": "7",
+                "displayName": "Denver Nuggets",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "shortComment": "Knee soreness",
+                        "athlete": {
+                            "displayName": "Star Center",
+                            "team": {"abbreviation": "DEN", "displayName": "Denver Nuggets"},
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+    inj_svc = InjuryService(ttl_seconds=600, duckdb_path=settings.duckdb_path)
+    with patch.object(inj_svc, "_fetch_raw_json", return_value=live_espn_payload):
+        inj_data = inj_svc.get_injuries()
+    assert inj_data["by_team"].get("DEN")
+    assert inj_data["by_team"]["DEN"][0]["player_name"] == "Star Center"
+
+    active_sim = WhatIfSimulator(settings=settings, features_config=features)
+    cand_sim = WhatIfSimulator(settings=settings, features_config=features)
+    cand_entry = ModelRegistryEntry(
+        model_id="lgbm-v1-parity-test",
+        status="shadow",
+        data_snapshot_commit="offline",
+        data_snapshot_sha256="0" * 64,
+        feature_contract="nba-pregame-v1",
+        artifact_location="local://models",
+        artifact_sha256={"metadata.json": "0" * 64},
+    )
+
+    recorded_calls: list[dict[str, object]] = []
+    orig_sim_team = active_sim.simulate_team
+
+    def _spy_simulate_team(*args: object, **kwargs: object) -> dict[str, object]:
+        res = orig_sim_team(*args, **kwargs)
+        recorded_calls.append({
+            "team_id": kwargs.get("team_id"),
+            "prediction_cutoff": kwargs.get("prediction_cutoff"),
+            "is_back_to_back": kwargs.get("is_back_to_back"),
+            "rows": res.get("rows") or [],
+        })
+        return res
+
+    active_sim.simulate_team = _spy_simulate_team  # type: ignore[method-assign]
+
+    tipoff_future = datetime.now(UTC) + timedelta(hours=3)
+    slate_date = (tipoff_future.astimezone(ZoneInfo("America/New_York")) - timedelta(hours=4)).date().isoformat()
+    games = [
+        {
+            "game_id": "G-PARITY-01",
+            "home_team_id": 1,
+            "away_team_id": 2,
+            "home_abbr": "DEN",
+            "away_abbr": "LAL",
+            "home_b2b": True,
+            "away_b2b": False,
+            "game_status": "7:30 PM EST",
+            "status_name": "STATUS_SCHEDULED",
+            "commence_time_utc": tipoff_future.isoformat(),
+            "game_state": "pre",
+            "schedule_source": "espn_scoreboard",
+        }
+    ]
+
+    with duckdb.connect(str(settings.duckdb_path)) as con:
+        cap_res = capture_slate_shadow_predictions(
+            con,
+            active_simulator=active_sim,
+            candidate_simulator=cand_sim,
+            candidate_entry=cand_entry,
+            active_model_id="legacy-prod-20261126",
+            games=games,
+            game_date_str=slate_date,
+            injury_context=inj_data,
+        )
+        assert cap_res["captured_runs"] == 2
+        assert len(recorded_calls) == 2
+
+        by_tid_call = {c["team_id"]: c for c in recorded_calls}
+        # Parity assertions: BOTH prediction_cutoff and team B2B passed to Active simulator
+        assert by_tid_call[1]["prediction_cutoff"] is not None
+        assert by_tid_call[2]["prediction_cutoff"] is not None
+        assert by_tid_call[1]["is_back_to_back"] is True
+        assert by_tid_call[2]["is_back_to_back"] is False
+
+        # Active team 1 marked Star Center OUT identically to Candidate's confirmed_out
+        den_rows = {int(r["player_id"]): r for r in by_tid_call[1]["rows"]}
+        assert den_rows[101]["is_out"] is True
+        assert den_rows[101]["scenario"] is None or float(den_rows[101]["scenario"].pts) == 0.0
+        assert den_rows[102]["is_out"] is False
+        assert den_rows[102]["scenario"] is not None
+
+        # Persisted shadow snapshots reflect confirmed_out for Star Center and populated active_value for Guard Sidekick
+        snap_rows = con.execute(
+            """
+            SELECT nba_player_id, intermediate_json
+            FROM prediction_snapshots
+            WHERE game_id = 'G-PARITY-01' AND stat = 'pts'
+            """
+        ).fetchall()
+        snap_by_pid = {int(r[0]): json.loads(r[1]) for r in snap_rows}
+        assert snap_by_pid[101]["availability"] == "confirmed_out"
+        assert snap_by_pid[101]["active_value"] == 0.0
+        assert snap_by_pid[102]["availability"] != "confirmed_out"
+        assert snap_by_pid[102]["active_value"] is not None
+
+        # Historical NULL row and tracked_picks untouched (append-only & production immutability)
+        hist_null = con.execute(
+            "SELECT team_abbreviation, raw_team_abbreviation FROM injury_observations WHERE capture_id = ?::UUID",
+            [old_cap_id],
+        ).fetchone()
+        assert hist_null == (None, None)
+        picks = con.execute("SELECT pick_id, status FROM tracked_picks").fetchall()
+        assert picks == [("official-pick-keep", "PENDING")]
+
+        # Settle G-PARITY-01 as finalized with pre-decision FanDuel quote for Star Center (DNP 0 min)
+        # and confirm grade_prospective_shadow keeps confirmed_out in VOID accounting without breaking paired stats
+        from nba_stats.api.odds import OddsService
+        from nba_stats.data.odds_history import (
+            append_observations,
+            parse_observations,
+            publish_availability,
+        )
+        from nba_stats.ml.shadow import grade_prospective_shadow
+
+        quote_ts = datetime.now(UTC) - timedelta(minutes=15)
+        avail_ts = quote_ts + timedelta(minutes=1)
+        odds_cap = "dddd1111-0000-4000-8000-000000000001"
+        con.execute(
+            "INSERT INTO games VALUES ('G-PARITY-01', '2026-27', 'Regular Season', CAST(? AS DATE), 1, 2, 114, 108)",
+            [slate_date],
+        )
+        con.execute(
+            """
+            INSERT INTO player_game_logs (
+                game_id, season, season_type, game_date, player_id, player_name, team_id, opp_team_id,
+                is_home, wl, min, pts, reb, ast, stl, blk, tov, pf, fga, ftm
+            ) VALUES
+                ('G-PARITY-01', '2026-27', 'Regular Season', CAST(? AS DATE), 102, 'Guard Sidekick', 1, 2, TRUE, 'W', 240.0, 22.0, 6.0, 7.0, 1.0, 0.0, 2.0, 2.0, 15.0, 3.0),
+                ('G-PARITY-01', '2026-27', 'Regular Season', CAST(? AS DATE), 101, 'Star Center', 1, 2, TRUE, 'W', 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+            """,
+            [slate_date, slate_date],
+        )
+        con.execute(
+            """
+            INSERT INTO prop_lines VALUES (
+                CAST(? AS DATE), 'evt_parity_01', 'Denver Nuggets', 'Los Angeles Lakers',
+                'fanduel', 'Star Center', 'star center', 'pts', 22.5, 1.91, 1.91, ?
+            )
+            """,
+            [slate_date, quote_ts],
+        )
+        odds_rows = parse_observations(
+            {
+                "bookmakers": [
+                    {
+                        "key": "fanduel",
+                        "last_update": quote_ts.isoformat(),
+                        "markets": [
+                            {
+                                "key": "player_points",
+                                "outcomes": [
+                                    {"name": "Over", "point": 22.5, "price": 1.91, "description": "Star Center"},
+                                    {"name": "Under", "point": 22.5, "price": 1.91, "description": "Star Center"},
+                                ],
+                            }
+                        ],
+                    }
+                ]
+            },
+            capture_id=odds_cap,
+            event_id="evt_parity_01",
+            observed_at=quote_ts,
+            storage_repo=None,
+        )
+        OddsService._resolve_observation_players(con, odds_rows)
+        append_observations(con, odds_rows)
+        publish_availability(con, avail_ts, capture_ids=[odds_cap])
+
+        grade_dnp = grade_prospective_shadow(
+            con,
+            cand_entry.model_id,
+            active_model_id="legacy-prod-20261126",
+            cohort="all",
+            bootstrap_replicas=50,
+            bootstrap_seed=7,
+        )
+        assert grade_dnp["strata_counts"]["confirmed_dnp"] >= 1
+        assert grade_dnp["market_evaluation"]["coverage"]["dnp_matched_void_picks"] >= 1
+
+
+def test_shadow_compare_incomplete_boxscore_and_missing_log_dnp_void(tmp_path: Path) -> None:
+    """Verify read_shadow_comparisons enforces >=235m boxscore completeness and marks missing-log DNPs as VOID."""
+    from nba_stats.api.odds import OddsService
+    from nba_stats.data.odds_history import (
+        append_observations,
+        parse_observations,
+        publish_availability,
+    )
+    from nba_stats.data.prediction_history import (
+        append_prediction_run,
+        deterministic_prediction_id,
+        publish_prediction_availability,
+    )
+    from nba_stats.data.schema import init_schema
+
+    db_path = tmp_path / "shadow_cmp_completeness.duckdb"
+    con = duckdb.connect(str(db_path))
+    try:
+        init_schema(con)
+        create_prediction_history(con)
+
+        con.execute(
+            """
+            INSERT INTO teams VALUES
+                (1, 'DEN', 'Denver Nuggets', 'Nuggets', 'Denver', 'CO', 1976),
+                (2, 'LAL', 'Los Angeles Lakers', 'Lakers', 'Los Angeles', 'CA', 1948)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO players (player_id, full_name, position, pos_group, team_id, is_active) VALUES
+                (101, 'Star Center', 'C', 'C', 1, TRUE),
+                (102, 'Absentee Guard', 'G', 'G', 1, TRUE)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES
+                ('0022604001', '2026-27', 'Regular Season', DATE '2026-12-05', 1, 2, 112, 104),
+                ('0022604002', '2026-27', 'Regular Season', DATE '2026-12-06', 1, 2, 108, 100)
+            """
+        )
+        # Game 1: complete boxscore (>= 235m) for Star Center ONLY (102 Absentee Guard has NO log row)
+        # Game 2: incomplete boxscore (< 235m) even though wl='W' and scores exist
+        con.execute(
+            """
+            INSERT INTO player_game_logs (
+                game_id, season, season_type, game_date, player_id, player_name, team_id, opp_team_id,
+                is_home, wl, min, pts, reb, ast, stl, blk, tov, pf, fga, ftm
+            ) VALUES
+                ('0022604001', '2026-27', 'Regular Season', DATE '2026-12-05', 101, 'Star Center', 1, 2, TRUE, 'W', 240.0, 26.0, 9.0, 5.0, 1.0, 1.0, 2.0, 2.0, 16.0, 4.0),
+                ('0022604002', '2026-27', 'Regular Season', DATE '2026-12-06', 101, 'Star Center', 1, 2, TRUE, 'W', 120.0, 18.0, 6.0, 3.0, 1.0, 0.0, 1.0, 1.0, 11.0, 2.0)
+            """
+        )
+        for ev_id, gdate, ts in [
+            ("evt_c1", "2026-12-05", datetime(2026, 12, 5, 19, 0, tzinfo=UTC)),
+            ("evt_c2", "2026-12-06", datetime(2026, 12, 6, 19, 0, tzinfo=UTC)),
+        ]:
+            con.execute(
+                """
+                INSERT INTO prop_lines VALUES
+                    (CAST(? AS DATE), ?, 'Denver Nuggets', 'Los Angeles Lakers', 'fanduel', 'Absentee Guard', 'absentee guard', 'pts', 15.5, 1.91, 1.91, ?)
+                """,
+                [gdate, ev_id, ts],
+            )
+            cap_id = f"dddd000{ev_id[-1]}-0000-4000-8000-000000000001"
+            rows = parse_observations(
+                {
+                    "bookmakers": [
+                        {
+                            "key": "fanduel",
+                            "last_update": ts.isoformat(),
+                            "markets": [
+                                {
+                                    "key": "player_points",
+                                    "outcomes": [
+                                        {"name": "Over", "point": 15.5, "price": 1.91, "description": "Absentee Guard"},
+                                        {"name": "Under", "point": 15.5, "price": 1.91, "description": "Absentee Guard"},
+                                        {"name": "Over", "point": 20.5, "price": 1.91, "description": "Star Center"},
+                                        {"name": "Under", "point": 20.5, "price": 1.91, "description": "Star Center"},
+                                    ],
+                                }
+                            ],
+                        }
+                    ]
+                },
+                capture_id=cap_id,
+                event_id=ev_id,
+                observed_at=ts,
+                storage_repo=None,
+            )
+            OddsService._resolve_observation_players(con, rows)
+            append_observations(con, rows)
+            publish_availability(con, ts + timedelta(minutes=2), capture_ids=[cap_id])
+
+        model_id = "lgbm-v1-phase14-20261123"
+        for idx, (gid, gdate, pid, pname) in enumerate([
+            ("0022604001", "2026-12-05", 102, "Absentee Guard"),
+            ("0022604002", "2026-12-06", 101, "Star Center"),
+        ], start=1):
+            base_day = datetime.fromisoformat(gdate).replace(tzinfo=UTC)
+            cutoff_dt = base_day + timedelta(hours=21)
+            tipoff_dt = base_day + timedelta(hours=23)
+            run_id = f"eeee000{idx}-0000-4000-8000-000000000001"
+            meta = {
+                "experimental": True,
+                "not_included_in_official_picks": True,
+                "model_id": model_id,
+                "active_model_id": "legacy-prod-20261126",
+                "rotation_policy": "raw",
+                "prospective_eligible": True,
+                "retrospective": False,
+                "tipoff_utc": tipoff_dt.isoformat(),
+                "active_value": 16.0,
+                "method": "lgbm_v1",
+            }
+            assert append_prediction_run(
+                con,
+                {
+                    "run_id": run_id,
+                    "storage_repo": None,
+                    "source": "shadow_candidate",
+                    "game_id": gid,
+                    "game_date": gdate,
+                    "team_id": 1,
+                    "opponent_team_id": 2,
+                    "prediction_cutoff": cutoff_dt,
+                    "generated_at": cutoff_dt,
+                    "model_version": model_id,
+                    "model_artifact_sha256": "abc",
+                    "feature_version": "nba-pregame-v1",
+                    "config_json": json.dumps(meta),
+                    "injury_capture_id": None,
+                    "injury_provenance_status": "missing_reference",
+                    "injury_context_json": "{}",
+                    "completeness": "complete",
+                    "missing_reasons_json": "[]",
+                },
+                [
+                    {
+                        "prediction_id": deterministic_prediction_id(run_id, 1),
+                        "run_id": run_id,
+                        "snapshot_ordinal": 1,
+                        "storage_repo": None,
+                        "game_id": gid,
+                        "nba_player_id": pid,
+                        "player_name": pname,
+                        "team_abbreviation": "DEN",
+                        "opponent_abbreviation": "LAL",
+                        "stat": "pts",
+                        "projected_value": 19.0,
+                        "projected_minutes": 28.0,
+                        "intermediate_json": json.dumps(meta),
+                        "prediction_cutoff": cutoff_dt,
+                        "generated_at": cutoff_dt,
+                        "model_version": model_id,
+                        "model_artifact_sha256": "abc",
+                        "feature_version": "nba-pregame-v1",
+                        "features_json": "{}",
+                        "injury_capture_id": None,
+                        "injury_observation_ordinal": None,
+                        "injury_provenance_status": "missing_reference",
+                        "completeness": "complete",
+                        "missing_reasons_json": "[]",
+                    }
+                ],
+            ) is True
+            publish_prediction_availability(con, cutoff_dt, run_ids=[run_id])
+
+        cmp_res = read_shadow_comparisons(con, model_id=model_id, stat="pts")
+        by_game = {r["game_id"]: r for r in cmp_res["rows"]}
+        # Finalized complete boxscore with absent player log -> VOID (matches grader!)
+        assert by_game["0022604001"]["actual_value"] is None
+        assert by_game["0022604001"]["market_ou_winner"] == "VOID"
+        # Incomplete boxscore (<235m) -> actual hidden and ou_winner is None
+        assert by_game["0022604002"]["actual_value"] is None
+        assert by_game["0022604002"]["market_ou_winner"] is None
+
+        grade_res = grade_prospective_shadow(con, model_id, bootstrap_replicas=50, bootstrap_seed=7)
+        assert grade_res["strata_counts"]["unknown_absence"] == 1
+        assert grade_res["strata_counts"]["incomplete_boxscore"] == 1
+        assert grade_res["market_evaluation"]["coverage"]["dnp_matched_void_picks"] == 1
+    finally:
+        con.close()

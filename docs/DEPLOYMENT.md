@@ -299,3 +299,46 @@ uv run python scripts/package_candidate_model.py download lgbm-v1-prob-phase17-2
    - Opción B (GitHub Actions manual): ejecutar `workflow_dispatch` sobre `.github/workflows/keepalive-and-sync.yml` con `run_shadow=true` (y el resto en `false`).
 3. Confirmar en la pestaña **Sombra** de Vercel que aparecen las proyecciones comparadas (`GET /api/v1/models/shadow/compare`) y, tras finalizar la jornada, la calificación emparejada (`GET /api/v1/models/shadow/grade`).
 4. **Estado del scheduler:** `.github/workflows/keepalive-and-sync.yml` permanece **`disabled_manually`** (0 ejecuciones automáticas) hasta decisión explícita del propietario tras validar en vivo el nuevo despliegue.
+
+---
+
+## Ventana Segura Fase C + Fase A: Orden de Despliegue, Rollback `DEPLOY-02` Verificado y Validación Aislada
+
+Esta guía complementa la sección anterior para integrar conjuntamente **Fase C (`fix/injury-history-team-abbreviation`)** y **Fase A (`feat/shadow-market-evaluation`)** sin mutar `tracked_picks`, sin activar Fase B y con `0` créditos adicionales de The Odds API.
+
+### 1. Orden seguro de despliegue (`1º Backend Cloud Run → 2º Frontend Vercel`)
+
+La compatibilidad cruzada entre `ce5b42b` (`main`, V1) y `integration/shadow-market-and-risk07` (V2) se validó en Chromium + servidor FastAPI real (`scripts/run_browser_contract.py`):
+
+1. **Primero — Backend Cloud Run (`nba-stats-api`, V2):** el contrato API es estrictamente aditivo y retrocompatible con el frontend publicado V1 (`ce5b42b`: `shadow-eval-v1`, `weighted_core_relative`, `cumulative_evolution.core_weighted_relative`, `by_stat`, `/models/shadow/compare`).
+2. **Segundo — Frontend Vercel (V2):** una vez sano el backend V2 (`/api/v1/health`, `/api/v1/models/shadow/grade?cohort=market_lines`), desplegar Vercel V2. Como defensa ante despliegues desfasados o caché transitoria del Service Worker, el frontend V2 detecta respuestas heredadas (`!grade?.cohort_info` / `!weighted_bettable_relative`) y evita etiquetar falsamente datos heredados como cohorte de mercado o 7 props apostables.
+
+### 2. Validación de solo lectura sobre copia aislada (pre-corte)
+
+Antes de autorizar el corte en Cloud Run, descargar el snapshot durable vigente en un directorio temporal aislado fuera de Git y ejecutar en modo **estrictamente solo lectura** (`APP_ENV=test`, sin credenciales de escritura ni llamadas pagas):
+
+```bash
+uv run --no-sync python scripts/release/verify_production_snapshot.py --db /tmp/isolated/nba.duckdb --manifest /tmp/isolated/nba.duckdb.manifest.json
+uv run --no-sync python scripts/validate_shadow_isolated.py --db /tmp/isolated/nba.duckdb --manifest /tmp/isolated/nba.duckdb.manifest.json
+```
+
+Para reproducir sin datos productivos un almacén multi-mes representativo (`43.200` boxscores, `50.400` observaciones de cuotas, `12.000` snapshots sombra, `6.030` observaciones de lesiones y `740` picks oficiales intactos) verificando invariancia SHA-256, latencia y memoria bajo el límite de Cloud Run (`2 GiB`):
+
+```bash
+uv run --no-sync python scripts/validate_shadow_isolated.py --synthetic-scale
+```
+
+### 3. Procedimiento de rollback `DEPLOY-02` verificado (`V2 ↔ V1` bidireccional)
+
+Dado que Fase C y Fase A no introducen migraciones destructivas ni modifican `tracked_picks` o el esquema DuckDB append-only, el rollback binario en Cloud Run es seguro bajo estas reglas obligatorias:
+
+1. **Antes de desplegar V2:** registrar el nombre y digest inmutable (`sha256:...`) de la revisión V1 activa en `nba-stats-api` (`gcloud run revisions list --service nba-stats-api --region us-central1 --project project-ef97d99c-fa46-42c1-80d`) y confirmar el último `commit_sha` durable en Hugging Face.
+2. **Si se requiere rollback de V2 → V1:**
+   - **Drenar el escritor único (`maxScale=1`):** asegurar que no haya sincronizaciones ni cron activos en la revisión V2 (`STORAGE_WRITE_ENABLED=false` o revisión escalada a 0 tráfico) antes de habilitar escrituras en V1. Cualquier escritor V2 rezagado que intente subir con un `parent_commit` desactualizado es rechazado por CAS (`HTTP 412 / CONFLICT`) sin sobrescribir el historial durable.
+   - **No borrar ni revertir el dataset durable en Hugging Face:** los registros nuevos escritos por V2 (`injury_observations` con `team_abbreviation`, `prediction_runs`, `grading_audit_log`) son completamente legibles e inmutables bajo V1 (`ce5b42b`).
+   - **Reenrutar 100 % del tráfico Cloud Run** a la revisión V1 fijada por digest (`gcloud run services update-traffic nba-stats-api --to-revisions=<REV_V1>=100 ...`) y, solo si el propietario decide revertir también la UI, promover el deployment V1 previo en Vercel.
+3. **Verificación reproducible offline (7 etapas con binarios reales `ce5b42b` ↔ `HEAD` y CAS HTTP 412):**
+
+```bash
+uv run --no-sync python scripts/rehearse_deploy02_rollback.py
+```

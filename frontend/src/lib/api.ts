@@ -1557,7 +1557,7 @@ export interface ShadowComparisonRow {
   active_fires_pick?: boolean | null;
   candidate_fires_pick?: boolean | null;
   disagreement_type?: string | null;
-  market_ou_winner?: "OVER" | "UNDER" | "PUSH" | null;
+  market_ou_winner?: "OVER" | "UNDER" | "PUSH" | "VOID" | null;
 }
 
 export interface ShadowCompareResponse {

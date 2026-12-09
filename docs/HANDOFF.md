@@ -1,13 +1,14 @@
 # Handoff — Estado Actual del Proyecto
 
 > **Última actualización:** 2026-12-09 (UTC-3)
-> **Última actualización:** 2026-12-09 (UTC-3)
-> **Rama de integración controlada:** `integration/shadow-market-and-risk07` (sobre `main` @ `ce5b42b`: integra Fase C @ `a82fbbf` + Fase A @ `756032a`; **sin merge a `main` ni despliegue productivo sin autorización explícita**)
+> **Rama de integración controlada:** `integration/shadow-market-and-risk07` (sobre `main` @ `ce5b42b`: integra Fase C @ `a82fbbf` + Fase A @ `756032a` + remediaciones P0–P3 y preparación `DEPLOY-02`; **sin merge a `main` ni despliegue productivo sin autorización explícita**)
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
 
 ## Integración Controlada Fase C + Fase A (`integration/shadow-market-and-risk07`)
 
-- **Estado:** En integración controlada, remediación de auditoría independiente y preparación de despliegue (`DEPLOY-02`, matriz cross-version y validación aislada en curso). Las ramas de origen tienen CI remoto verde confirmado externamente en GitHub: Fase C (`a82fbbf9ccc6265a943b5041fb5c61977a834dc8`, CI Run `48318570468`) y Fase A (`756032af2bf0e580c611286c2e488fbbf8a66699`, CI Run `48325109911`).
+- **Estado:** Auditoría técnica independiente, remediación de hallazgos (`1 P0`, `1 P1`, `2 P2`, `1 P3`), preparación de rollback bidireccional (`DEPLOY-02`), matriz cross-version 4-vías en Chromium/HTTP real, validación aislada a escala multi-mes y suite completa offline en **verde** (`343 passed`, cobertura `82.18%`, Ruff, `tsc`, Vite build, ADR-0002 `9/9`, DEPLOY-02 `7/7`, escala `PASS`). Origen remoto confirmado con CI verde: Fase C (`a82fbbf9ccc6265a943b5041fb5c61977a834dc8`, CI Run `48318570468`) y Fase A (`756032af2bf0e580c611286c2e488fbbf8a66699`, CI Run `48325109911`).
+- **Informe integral y veredicto (`GO CONDICIONADO`):** [docs/reports/2026-12-09-integration-shadow-market-and-risk07.md](reports/2026-12-09-integration-shadow-market-and-risk07.md).
+- **Próximo paso autorizado pendiente del propietario:** (1) Abrir Draft PR `integration/shadow-market-and-risk07 → main` para validar CI remoto sobre el HEAD integrado; (2) ejecutar `scripts/validate_shadow_isolated.py --db ... --manifest ...` en copia aislada del snapshot durable HF antes del corte; (3) con autorización explícita del propietario, hacer merge y desplegar **1º Backend Cloud Run (V2) → 2º Frontend Vercel (V2)** preservando el digest V1 para `DEPLOY-02`.
 
 ## Evaluación Sombra por Cohorte, 7 Props Apostables y Mercado Causal (`shadow-eval-v1` + `shadow-market-v1` · Fase A)
 
