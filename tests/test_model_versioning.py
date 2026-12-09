@@ -2334,3 +2334,380 @@ def test_shadow_compare_incomplete_boxscore_and_missing_log_dnp_void(tmp_path: P
         assert grade_res["market_evaluation"]["coverage"]["dnp_matched_void_picks"] == 1
     finally:
         con.close()
+
+
+def test_shadow_epoch_v2_separation_promotion_guard_and_api(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify strict Epoch V2 separation, append-only V1 preservation, promotion blocking on V1 rows, and API filters."""
+    from fastapi.testclient import TestClient
+
+    from nba_stats.api.app import create_app
+    from nba_stats.api.security import create_access_token
+    from nba_stats.config import Settings
+    from nba_stats.data.prediction_history import (
+        append_prediction_run,
+        deterministic_prediction_id,
+        publish_prediction_availability,
+    )
+    from nba_stats.data.schema import init_schema
+    from nba_stats.ml.registry import load_registry
+    from nba_stats.ml.shadow import (
+        CORE_EVAL_STATS,
+        SHADOW_EPOCH_V1_ID,
+        SHADOW_EPOCH_V2_ID,
+        SHADOW_EPOCH_V2_START_UTC,
+        SHADOW_STATS,
+        _classify_snapshot_epoch,
+        _evaluate_weighted_group_status,
+        grade_prospective_shadow,
+        read_shadow_comparisons,
+        run_shadow_comparison,
+    )
+
+    monkeypatch.setenv("APP_ENV", "test")
+    monkeypatch.setenv("HF_DATASET_REPO", "")
+    monkeypatch.setenv("HF_TOKEN", "")
+    monkeypatch.setenv("THE_ODDS_API_KEY", "")
+
+    auth_secret = "test-secret-epoch-v2-32chars-minimum!!"
+    settings = Settings(
+        project_root=Path.cwd(),
+        nba_stats_data_dir=tmp_path / "data",
+        app_env="test",
+        auth_bypass_local=False,
+        auth_password="test-password",
+        auth_token_secret=auth_secret,
+        cron_api_token="test-cron-token-1234567890",
+        hf_dataset_repo="",
+        hf_token="",
+        storage_write_enabled=True,
+        storage_require_remote_durability=False,
+        cors_origins="https://nba-stats-blond-phi.vercel.app",
+    )
+    settings.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    con = duckdb.connect(str(settings.duckdb_path))
+    model_id = "lgbm-v1-phase14-20261123"
+    try:
+        init_schema(con)
+        create_prediction_history(con)
+        con.execute(
+            """
+            INSERT INTO teams VALUES
+                (1, 'AAA', 'Alpha A', 'Alpha', 'CityA', 'CA', 1976),
+                (2, 'BBB', 'Beta B', 'Beta', 'CityB', 'NY', 1948)
+            """
+        )
+        con.execute(
+            """
+            INSERT INTO players (player_id, full_name, position, pos_group, team_id, is_active) VALUES
+                (501, 'Epoch Star', 'G', 'G', 1, TRUE),
+                (502, 'Epoch Teammate', 'F', 'F', 1, TRUE)
+            """
+        )
+
+        # 1. Seed legacy V1 game (2026-12-08 < 2026-12-09T19:44:57Z, no evaluation_epoch key)
+        v1_cutoff = datetime(2026, 12, 8, 21, 0, tzinfo=UTC)
+        v1_tipoff = datetime(2026, 12, 9, 0, 0, tzinfo=UTC)
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES (?, '2026-27', 'Regular Season', ?::DATE, ?, ?, ?, ?)
+            """,
+            ["0022605001", "2026-12-08", 2, 1, 108, 105],
+        )
+        con.execute(
+            """
+            INSERT INTO player_game_logs (
+                game_id, season, season_type, game_date, player_id, player_name, team_id, opp_team_id,
+                is_home, wl, min, pts, reb, ast, stl, blk, tov, pf, fga, ftm
+            ) VALUES
+                (?, '2026-27', 'Regular Season', ?::DATE, 501, 'Epoch Star', 1, 2, FALSE, 'L', 34.0, 22.0, 6.0, 5.0, 1.0, 0.0, 2.0, 2.0, 16.0, 4.0),
+                (?, '2026-27', 'Regular Season', ?::DATE, 502, 'Epoch Teammate', 1, 2, FALSE, 'L', 206.0, 83.0, 34.0, 18.0, 6.0, 4.0, 10.0, 15.0, 70.0, 14.0)
+            """,
+            ["0022605001", "2026-12-08", "0022605001", "2026-12-08"],
+        )
+        v1_meta = {
+            "experimental": True,
+            "not_included_in_official_picks": True,
+            "model_id": model_id,
+            "active_model_id": "legacy-prod-20261126",
+            "rotation_policy": "raw",
+            "prospective_eligible": True,
+            "retrospective": False,
+            "tipoff_utc": v1_tipoff.isoformat(),
+            "active_value": 15.0,
+            "method": "lgbm_v1",
+        }
+        v1_run_id = "eeee0001-0000-4000-8000-000000000001"
+        assert append_prediction_run(
+            con,
+            {
+                "run_id": v1_run_id,
+                "storage_repo": None,
+                "source": "shadow_candidate",
+                "game_id": "0022605001",
+                "game_date": "2026-12-08",
+                "team_id": 1,
+                "opponent_team_id": 2,
+                "prediction_cutoff": v1_cutoff,
+                "generated_at": v1_cutoff,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "config_json": json.dumps(v1_meta),
+                "injury_capture_id": None,
+                "injury_provenance_status": "missing_reference",
+                "injury_context_json": "{}",
+                "completeness": "complete",
+                "missing_reasons_json": "[]",
+            },
+            [
+                {
+                    "prediction_id": deterministic_prediction_id(v1_run_id, idx),
+                    "run_id": v1_run_id,
+                    "snapshot_ordinal": idx,
+                    "storage_repo": None,
+                    "game_id": "0022605001",
+                    "nba_player_id": 501,
+                    "player_name": "Epoch Star",
+                    "team_abbreviation": "AAA",
+                    "opponent_abbreviation": "BBB",
+                    "stat": st,
+                    "projected_value": 21.0 if st != "min" else 34.0,
+                    "projected_minutes": 34.0,
+                    "intermediate_json": json.dumps(v1_meta),
+                    "prediction_cutoff": v1_cutoff,
+                    "generated_at": v1_cutoff,
+                    "model_version": model_id,
+                    "model_artifact_sha256": "abc",
+                    "feature_version": "nba-pregame-v1",
+                    "features_json": "{}",
+                    "injury_capture_id": None,
+                    "injury_observation_ordinal": None,
+                    "injury_provenance_status": "missing_reference",
+                    "completeness": "complete",
+                    "missing_reasons_json": "[]",
+                }
+                for idx, st in enumerate(["min", "pts", "reb", "ast", "pra", "pr", "pa", "ra"], start=1)
+            ],
+        ) is True
+        publish_prediction_availability(con, v1_cutoff, run_ids=[v1_run_id])
+
+        # 2. Seed clean V2 game (2026-12-10 >= 2026-12-09T19:44:57Z)
+        v2_cutoff = datetime(2026, 12, 10, 21, 0, tzinfo=UTC)
+        v2_tipoff = datetime(2026, 12, 11, 0, 0, tzinfo=UTC)
+        con.execute(
+            """
+            INSERT INTO games (game_id, season, season_type, game_date, home_team_id, away_team_id, home_pts, away_pts)
+            VALUES (?, '2026-27', 'Regular Season', ?::DATE, ?, ?, ?, ?)
+            """,
+            ["0022605002", "2026-12-10", 2, 1, 112, 110],
+        )
+        con.execute(
+            """
+            INSERT INTO player_game_logs (
+                game_id, season, season_type, game_date, player_id, player_name, team_id, opp_team_id,
+                is_home, wl, min, pts, reb, ast, stl, blk, tov, pf, fga, ftm
+            ) VALUES
+                (?, '2026-27', 'Regular Season', ?::DATE, 501, 'Epoch Star', 1, 2, FALSE, 'L', 35.0, 24.0, 7.0, 6.0, 1.0, 0.0, 2.0, 2.0, 18.0, 4.0),
+                (?, '2026-27', 'Regular Season', ?::DATE, 502, 'Epoch Teammate', 1, 2, FALSE, 'L', 206.0, 86.0, 35.0, 19.0, 6.0, 4.0, 10.0, 15.0, 72.0, 14.0)
+            """,
+            ["0022605002", "2026-12-10", "0022605002", "2026-12-10"],
+        )
+        v2_meta = {
+            **v1_meta,
+            "evaluation_epoch": SHADOW_EPOCH_V2_ID,
+            "tipoff_utc": v2_tipoff.isoformat(),
+            "active_value": 18.0,
+        }
+        v2_run_id = "eeee0002-0000-4000-8000-000000000002"
+        assert append_prediction_run(
+            con,
+            {
+                "run_id": v2_run_id,
+                "storage_repo": None,
+                "source": "shadow_candidate",
+                "game_id": "0022605002",
+                "game_date": "2026-12-10",
+                "team_id": 1,
+                "opponent_team_id": 2,
+                "prediction_cutoff": v2_cutoff,
+                "generated_at": v2_cutoff,
+                "model_version": model_id,
+                "model_artifact_sha256": "abc",
+                "feature_version": "nba-pregame-v1",
+                "config_json": json.dumps(v2_meta),
+                "injury_capture_id": None,
+                "injury_provenance_status": "missing_reference",
+                "injury_context_json": "{}",
+                "completeness": "complete",
+                "missing_reasons_json": "[]",
+            },
+            [
+                {
+                    "prediction_id": deterministic_prediction_id(v2_run_id, idx),
+                    "run_id": v2_run_id,
+                    "snapshot_ordinal": idx,
+                    "storage_repo": None,
+                    "game_id": "0022605002",
+                    "nba_player_id": 501,
+                    "player_name": "Epoch Star",
+                    "team_abbreviation": "AAA",
+                    "opponent_abbreviation": "BBB",
+                    "stat": st,
+                    "projected_value": 23.0 if st != "min" else 35.0,
+                    "projected_minutes": 35.0,
+                    "intermediate_json": json.dumps(v2_meta),
+                    "prediction_cutoff": v2_cutoff,
+                    "generated_at": v2_cutoff,
+                    "model_version": model_id,
+                    "model_artifact_sha256": "abc",
+                    "feature_version": "nba-pregame-v1",
+                    "features_json": "{}",
+                    "injury_capture_id": None,
+                    "injury_observation_ordinal": None,
+                    "injury_provenance_status": "missing_reference",
+                    "completeness": "complete",
+                    "missing_reasons_json": "[]",
+                }
+                for idx, st in enumerate(["min", "pts", "reb", "ast", "pra", "pr", "pa", "ra"], start=1)
+            ],
+        ) is True
+        publish_prediction_availability(con, v2_cutoff, run_ids=[v2_run_id])
+
+        # Verify classifier determinism around exact boundary
+        assert _classify_snapshot_epoch({}, v1_cutoff) == SHADOW_EPOCH_V1_ID
+        assert _classify_snapshot_epoch({}, SHADOW_EPOCH_V2_START_UTC) == SHADOW_EPOCH_V2_ID
+        assert _classify_snapshot_epoch({"evaluation_epoch": "v2"}, v1_cutoff) == SHADOW_EPOCH_V2_ID
+
+        # Epoch V2 grading excludes all V1 rows with zero fallback and stays promotion-eligible
+        g_v2 = grade_prospective_shadow(con, model_id, epoch="v2", bootstrap_replicas=40, bootstrap_seed=7)
+        assert g_v2["epoch_info"]["epoch_requested"] == "v2"
+        assert g_v2["epoch_info"]["epoch_applied"] == "v2"
+        assert g_v2["epoch_info"]["silent_fallback_occurred"] is False
+        assert g_v2["epoch_info"]["v1_legacy_prospective_snapshots"] == 8
+        assert g_v2["epoch_info"]["v2_prospective_snapshots"] == 8
+        assert g_v2["epoch_info"]["excluded_other_epoch_snapshots"] == 8
+        assert g_v2["epoch_info"]["includes_contaminated_v1_history"] is False
+        assert g_v2["epoch_info"]["promotion_eligible"] is True
+        assert g_v2["counts"]["played_player_games"] == 1
+        assert g_v2["by_stat"]["pts"]["n_paired"] == 1
+
+        # Legacy V1 & Combined 'all' mark V1 contamination and block formal promotion
+        for legacy_epoch in ("v1_legacy", "all"):
+            g_leg = grade_prospective_shadow(
+                con, model_id, epoch=legacy_epoch, bootstrap_replicas=40, bootstrap_seed=7
+            )
+            assert g_leg["epoch_info"]["epoch_applied"] == legacy_epoch
+            assert g_leg["epoch_info"]["includes_contaminated_v1_history"] is True
+            assert g_leg["epoch_info"]["promotion_eligible"] is False
+            assert g_leg["epoch_info"]["promotion_blocked_reason"] == "contains_v1_pre_parity_history"
+            assert g_leg["evaluation"]["promotion_eligible"] is False
+            assert g_leg["evaluation"]["bettable_evaluation"]["promotion_eligible"] is False
+
+        # Direct unit check: even with >=14 consecutive dates & >=2000 player-games, allow_formal_promotion=False blocks candidate_superior
+        full_by_stat = {
+            st: {"evaluation_stage": "formal", "evaluation_status": "candidate_superior"}
+            for st in CORE_EVAL_STATS
+        }
+        blocked_res = _evaluate_weighted_group_status(
+            stats_tuple=CORE_EVAL_STATS,
+            flagship_stats=("pts", "pra", "min"),
+            by_stat=full_by_stat,
+            weighted_relative={
+                "weighted_improvement_mae_pct": 8.0,
+                "weighted_improvement_mae_pct_ci95": [4.0, 12.0],
+            },
+            consecutive_dates=16,
+            evaluable_pg=2500,
+            min_practical_improvement_pct=2.0,
+            allow_formal_promotion=False,
+            promotion_blocked_reason="contains_v1_pre_parity_history",
+        )
+        assert blocked_res["is_formal_ready"] is False
+        assert blocked_res["promotion_eligible"] is False
+        assert blocked_res["status"] == "insufficient_sample"
+        assert blocked_res["status_reason"] == "promotion_blocked:contains_v1_pre_parity_history"
+
+        # Compare endpoint helper filters by epoch cleanly and preserves V1 rows in DB
+        cmp_v2 = read_shadow_comparisons(con, model_id=model_id, stat="pts", epoch="v2")
+        assert cmp_v2["epoch_applied"] == "v2"
+        assert cmp_v2["available_dates"] == ["2026-12-10"]
+        assert [r["game_id"] for r in cmp_v2["rows"]] == ["0022605002"]
+        assert cmp_v2["rows"][0]["evaluation_epoch"] == "v2"
+
+        cmp_v1 = read_shadow_comparisons(con, model_id=model_id, stat="pts", epoch="v1_legacy")
+        assert cmp_v1["epoch_applied"] == "v1_legacy"
+        assert cmp_v1["available_dates"] == ["2026-12-08"]
+        assert [r["game_id"] for r in cmp_v1["rows"]] == ["0022605001"]
+        assert cmp_v1["rows"][0]["evaluation_epoch"] == "v1_legacy"
+
+        # Verify V1 rows remained strictly immutable in DuckDB
+        assert con.execute("SELECT COUNT(*) FROM prediction_snapshots").fetchone()[0] == 16
+
+        # Verify run_shadow_comparison stamps evaluation_epoch="v2" automatically
+        from types import SimpleNamespace
+
+        import pandas as pd
+
+        class _StubCandSim:
+            def project_rotation(self, _ctx: PregameContext, _opts: object) -> SimpleNamespace:
+                proj = SimpleNamespace(model_dump=lambda: {s: 20.0 for s in SHADOW_STATS})
+                return SimpleNamespace(
+                    allocation=SimpleNamespace(projections={501: proj}),
+                    features=pd.DataFrame([{"pred_min": 34.0, "games_played_prior": 10.0}], index=[501]),
+                    availability={501: "unknown"},
+                    roles={501: "starter"},
+                )
+
+        cand_entry = load_registry().get_model(model_id)
+        fake_sim = _StubCandSim()
+        ctx = PregameContext(
+            game_id="0022605003",
+            boundary=HistoryBoundary.build("2026-12-11", datetime(2026, 12, 11, 20, 0, tzinfo=UTC)),
+            season="2026-27",
+            team_id=1,
+            opponent_id=2,
+            is_home=True,
+            players=((501, "Epoch Star"),),
+        )
+        run_shadow_comparison(
+            con,
+            fake_sim,  # type: ignore[arg-type]
+            cand_entry,
+            ctx,
+            tipoff_utc=datetime(2026, 12, 12, 0, 0, tzinfo=UTC),
+            game_status="SCHEDULED",
+            experimental_variant=None,
+            persist=True,
+        )
+        stamped = con.execute(
+            "SELECT intermediate_json FROM prediction_snapshots WHERE game_id = '0022605003' LIMIT 1"
+        ).fetchone()
+        assert stamped is not None
+        assert json.loads(stamped[0])["evaluation_epoch"] == "v2"
+    finally:
+        con.close()
+
+    # FastAPI endpoint check for ?epoch=v2 / ?epoch=v1_legacy / invalid 422
+    app = create_app(settings=settings, enable_scheduler=False)
+    token, _, _ = create_access_token(auth_secret, ttl_minutes=60)
+    headers = {"Authorization": f"Bearer {token}"}
+    with TestClient(app) as client:
+        r_v2 = client.get("/api/v1/models/shadow/grade?epoch=v2", headers=headers)
+        assert r_v2.status_code == 200, r_v2.text
+        assert r_v2.json()["epoch_info"]["epoch_applied"] == "v2"
+        assert r_v2.json()["counts"]["played_player_games"] == 1
+
+        r_cmp_v1 = client.get(
+            "/api/v1/models/shadow/compare?stat=pts&epoch=v1_legacy", headers=headers
+        )
+        assert r_cmp_v1.status_code == 200, r_cmp_v1.text
+        assert r_cmp_v1.json()["epoch_applied"] == "v1_legacy"
+        assert r_cmp_v1.json()["count"] == 1
+        assert r_cmp_v1.json()["rows"][0]["game_id"] == "0022605001"
+
+        r_bad = client.get("/api/v1/models/shadow/grade?epoch=bogus", headers=headers)
+        assert r_bad.status_code == 422

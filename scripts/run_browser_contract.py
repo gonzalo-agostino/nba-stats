@@ -130,7 +130,12 @@ def check_update_all(browser):
     context.close()
 
 
-def _make_full_shadow_grade_payload(cohort: str = "market_lines", *, empty_market: bool = False) -> dict:
+def _make_full_shadow_grade_payload(
+    cohort: str = "market_lines",
+    *,
+    empty_market: bool = False,
+    epoch: str = "v2",
+) -> dict:
     zero_picks = {
         "picks": 0,
         "wins": 0,
@@ -251,12 +256,28 @@ def _make_full_shadow_grade_payload(cohort: str = "market_lines", *, empty_marke
         }
         for st in bettable_stats
     ]
+    includes_v1 = epoch != "v2"
     return {
         "model_id": "lgbm-v1-phase14-20261123",
         "protocol_version": "shadow-eval-v2",
         "market_protocol_version": "shadow-market-v1",
         "auto_promotion_enabled": False,
         "dedup_rule": "canonical_matchup_latest_pre_tipoff",
+        "epoch_info": {
+            "current_epoch": "v2",
+            "epoch_requested": epoch,
+            "epoch_applied": epoch,
+            "silent_fallback_occurred": False,
+            "epoch_v2_start_utc": "2026-12-09T19:44:57+00:00",
+            "epoch_v2_start_date": "2026-12-09",
+            "promotion_eligible_epoch": "v2",
+            "v1_legacy_prospective_snapshots": 120,
+            "v2_prospective_snapshots": 240,
+            "excluded_other_epoch_snapshots": 0 if epoch == "all" else (120 if epoch == "v2" else 240),
+            "includes_contaminated_v1_history": includes_v1,
+            "promotion_eligible": not includes_v1,
+            "promotion_blocked_reason": "contains_v1_pre_parity_history" if includes_v1 else None,
+        },
         "cohort_info": {
             "cohort_requested": cohort,
             "cohort_applied": cohort,
@@ -645,12 +666,13 @@ def check_shadow_full_and_cross_version(browser) -> dict[str, str]:
                     route.fulfill(json={"overall": {"total": 0}, "parlays": []})
                 elif url.path == "/api/v1/models/shadow/grade":
                     req_cohort = params.get("cohort", ["market_lines"])[0]
+                    req_epoch = params.get("epoch", ["v2"])[0]
                     if mode == "legacy_v1":
                         route.fulfill(json=_make_legacy_v1_grade_payload())
                     elif mode == "empty_market":
-                        route.fulfill(json=_make_full_shadow_grade_payload(req_cohort, empty_market=True))
+                        route.fulfill(json=_make_full_shadow_grade_payload(req_cohort, empty_market=True, epoch=req_epoch))
                     else:
-                        route.fulfill(json=_make_full_shadow_grade_payload(req_cohort, empty_market=False))
+                        route.fulfill(json=_make_full_shadow_grade_payload(req_cohort, empty_market=False, epoch=req_epoch))
                 elif url.path == "/api/v1/models/shadow/compare":
                     route.fulfill(json={"experimental": True, "not_included_in_official_picks": True, "available_dates": ["2026-12-05"], "count": len(compare_rows), "rows": compare_rows})
                 else:
@@ -669,6 +691,10 @@ def check_shadow_full_and_cross_version(browser) -> dict[str, str]:
             expect(page.get_by_text("Diagnóstico MIN")).to_be_visible()
             expect(page.get_by_text("Desacuerdos Separados (Lados opuestos vs Abstención selectiva)")).to_be_visible()
             expect(page.get_by_text("Choque de Picks (Edge)")).to_be_visible()
+            expect(page.get_by_text(re.compile(r"Época: Época V2 · Limpia · limpia V2"))).to_be_visible()
+            page.get_by_role("button", name=re.compile(r"^Histórico V1 \(Pre-paridad\)")).click()
+            expect(page.get_by_text(re.compile(r"Histórico V1 pre-paridad incluido"))).to_be_visible()
+            page.get_by_role("button", name=re.compile(r"^Época V2 · Limpia")).first.click()
             page.get_by_role("button", name=re.compile(r"^Rotación ≥20m")).click()
             expect(page.get_by_text("Cohorte aplicada: Rotación ≥20m · sin fallback")).to_be_visible()
             page.get_by_role("button", name=re.compile(r"^Todo el plantel")).click()

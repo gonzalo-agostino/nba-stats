@@ -23,6 +23,7 @@ import {
   type ShadowByStatItem,
   type ShadowCohortMode,
   type ShadowComparisonRow,
+  type ShadowEpochMode,
   type ShadowEvaluationStage,
   type ShadowEvaluationStatus,
   type ShadowGradeResponse,
@@ -55,6 +56,24 @@ const COHORT_OPTIONS: { key: ShadowCohortMode; label: string; hint: string }[] =
   { key: "market_lines", label: "Con línea real", hint: "Solo props con cuota verificada pre-decisión" },
   { key: "rotation", label: "Rotación ≥20m", hint: "Proyección simétrica (Act + Cand)/2 ≥ 20 min" },
   { key: "all", label: "Todo el plantel", hint: "Incluye suplentes y jugadores sin línea" },
+];
+
+const EPOCH_OPTIONS: { key: ShadowEpochMode; label: string; hint: string }[] = [
+  {
+    key: "v2",
+    label: "Época V2 · Limpia",
+    hint: "Evaluación válida desde 2026-12-09 19:44 UTC (Fase C + paridad B2B/lesiones)",
+  },
+  {
+    key: "v1_legacy",
+    label: "Histórico V1 (Pre-paridad)",
+    hint: "Registros pre-release (< 2026-12-09 19:44 UTC) bloqueados para promoción",
+  },
+  {
+    key: "all",
+    label: "Todo (V1+V2)",
+    hint: "Vista combinada solo diagnóstica (promoción bloqueada si incluye V1)",
+  },
 ];
 
 function statusMeta(status: ShadowEvaluationStatus | undefined): {
@@ -221,6 +240,7 @@ export function ShadowCompareView({
   onOpenPlayer?: (req: OpenPlayerCardRequest) => void;
 }) {
   const [subTab, setSubTab] = useState<"dashboard" | "inspect">("dashboard");
+  const [epoch, setEpoch] = useState<ShadowEpochMode>("v2");
   const [cohort, setCohort] = useState<ShadowCohortMode>("market_lines");
   const [showAuxiliaryStats, setShowAuxiliaryStats] = useState<boolean>(false);
   const [selectedStat, setSelectedStat] = useState<string>("pts");
@@ -266,6 +286,7 @@ export function ShadowCompareView({
           activeModelId: parsedCohort.activeModelId,
           rotationPolicy: parsedCohort.rotationPolicy,
           cohort,
+          epoch,
         }),
       ]);
       setRegistry(reg);
@@ -275,7 +296,7 @@ export function ShadowCompareView({
     } finally {
       setLoadingGrade(false);
     }
-  }, [cohort, parsedCohort.activeModelId, parsedCohort.rotationPolicy]);
+  }, [cohort, epoch, parsedCohort.activeModelId, parsedCohort.rotationPolicy]);
 
   const loadComparisons = useCallback(async () => {
     setLoadingRows(true);
@@ -283,6 +304,7 @@ export function ShadowCompareView({
       const cmp = await fetchShadowComparisons({
         gameDate: inspectDate && inspectDate !== "ALL" ? inspectDate : undefined,
         stat: inspectStat,
+        epoch,
         prospectiveOnly,
         onlyWithLine,
         disagreementsOnly,
@@ -306,7 +328,7 @@ export function ShadowCompareView({
     } finally {
       setLoadingRows(false);
     }
-  }, [disagreementsOnly, inspectDate, inspectDateTouched, inspectStat, onlyWithLine, prospectiveOnly]);
+  }, [disagreementsOnly, epoch, inspectDate, inspectDateTouched, inspectStat, onlyWithLine, prospectiveOnly]);
 
   useEffect(() => {
     void loadGrade();
@@ -401,10 +423,16 @@ export function ShadowCompareView({
 
   const loading = loadingGrade || loadingRows;
   const hasCohortSupport = Boolean(grade?.cohort_info);
+  const epochInfo = grade?.epoch_info;
+  const hasEpochSupport = Boolean(epochInfo);
   const hasBettableSupport = Boolean(evalBlock?.weighted_bettable_relative);
   const hasBettableChart = Boolean(grade?.cumulative_evolution?.bettable_weighted_relative);
   const cohortApplied = grade?.cohort_info?.cohort_applied ?? cohort;
-  const cohortEmpty = !loadingGrade && grade !== null && (bettableWeighted?.n_games ?? 0) === 0;
+  const epochEmptyV2 =
+    !loadingGrade && hasEpochSupport && epoch === "v2" && (epochInfo?.v2_prospective_snapshots ?? 0) === 0;
+  const epochShowsV1 =
+    hasEpochSupport && (Boolean(epochInfo?.includes_contaminated_v1_history) || (epochInfo?.epoch_applied ?? epoch) !== "v2");
+  const cohortEmpty = !loadingGrade && grade !== null && !epochEmptyV2 && (bettableWeighted?.n_games ?? 0) === 0;
   const displayConsecutiveDates =
     grade?.cohort_info?.cohort_consecutive_nba_dates ?? progress?.consecutive_nba_dates ?? 0;
   const displayEvaluablePg =
@@ -549,6 +577,39 @@ export function ShadowCompareView({
               })}
             </div>
           )}
+
+          {hasEpochSupport && (
+            <div className="ui-pill-group text-xs" role="group" aria-label="Época de evaluación">
+              {EPOCH_OPTIONS.map((opt) => {
+                const snapCnt =
+                  opt.key === "v2"
+                    ? epochInfo?.v2_prospective_snapshots
+                    : opt.key === "v1_legacy"
+                    ? epochInfo?.v1_legacy_prospective_snapshots
+                    : (epochInfo?.v2_prospective_snapshots ?? 0) + (epochInfo?.v1_legacy_prospective_snapshots ?? 0);
+                const active = epoch === opt.key;
+                return (
+                  <button
+                    key={opt.key}
+                    type="button"
+                    title={opt.hint}
+                    onClick={() => setEpoch(opt.key)}
+                    className={cn(
+                      "rounded-md px-2.5 py-1.5 font-medium transition-colors cursor-pointer",
+                      active
+                        ? opt.key === "v2"
+                          ? "bg-emerald-500 text-slate-950 font-semibold"
+                          : "bg-rose-500 text-white font-semibold"
+                        : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    )}
+                  >
+                    {opt.label}
+                    {snapCnt !== undefined ? ` (${snapCnt.toLocaleString()})` : ""}
+                  </button>
+                );
+              })}
+            </div>
+          )}
         </div>
 
         {obs && obs.total_attempts > 0 && (
@@ -612,6 +673,21 @@ export function ShadowCompareView({
                     ) : (
                       <>
                         Cohorte aplicada: <strong>{COHORT_OPTIONS.find((c) => c.key === cohortApplied)?.label}</strong> · sin fallback
+                      </>
+                    )}
+                  </span>
+                  <span className="rounded-full border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2 py-0.5 text-[10px] text-[var(--text-secondary)]">
+                    {hasEpochSupport ? (
+                      <>
+                        Época:{" "}
+                        <strong>
+                          {EPOCH_OPTIONS.find((o) => o.key === (epochInfo?.epoch_applied ?? epoch))?.label}
+                        </strong>
+                        {epochInfo?.promotion_eligible === false ? " · promoción bloqueada" : " · limpia V2"}
+                      </>
+                    ) : (
+                      <>
+                        Época: <strong>Backend sin filtro (todo el historial)</strong>
                       </>
                     )}
                   </span>
@@ -691,6 +767,50 @@ export function ShadowCompareView({
               </div>
             </div>
           </div>
+
+          {/* Explicit Epoch V2 empty notice & Contaminated V1 Warning */}
+          {epochEmptyV2 && (
+            <div className="rounded-xl border border-sky-500/40 bg-sky-500/10 p-4 text-xs space-y-2">
+              <div className="font-semibold text-sky-300">
+                Época V2 iniciada el {epochInfo?.epoch_v2_start_date ?? "2026-12-09"} (19:44 UTC): 0 snapshots prospectivos aún (sin fallback al histórico V1).
+              </div>
+              <p className="text-[var(--text-secondary)]">
+                Los {(epochInfo?.v1_legacy_prospective_snapshots ?? 0).toLocaleString()} snapshots V1 previos a la paridad de lesiones/B2B permanecen conservados append-only como referencia histórica y quedan excluidos de decisiones de promoción.
+              </p>
+              {(epochInfo?.v1_legacy_prospective_snapshots ?? 0) > 0 && (
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setEpoch("v1_legacy")}
+                    className="rounded-md border border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 py-1 font-medium text-[var(--text-primary)] hover:border-sky-400 cursor-pointer"
+                  >
+                    Inspeccionar histórico V1 (solo referencia · {epochInfo?.v1_legacy_prospective_snapshots?.toLocaleString()})
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {epochShowsV1 && (
+            <div className="rounded-xl border border-rose-500/40 bg-rose-500/10 p-3.5 text-xs flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <div className="font-semibold text-rose-300">
+                  Histórico V1 pre-paridad incluido — solo trazabilidad, promoción formal bloqueada (promotion_eligible: false)
+                </div>
+                <p className="text-[var(--text-secondary)]">
+                  {epochInfo?.contamination_note ??
+                    "La época V1 (< 2026-12-09 19:44 UTC) carece de team_abbreviation en lesiones y paridad B2B/lesiones en shadow_active_ref; se conserva inmutable pero no es válida para promover el candidato."}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setEpoch("v2")}
+                className="shrink-0 rounded-md border border-emerald-500/40 bg-emerald-500/15 px-3 py-1.5 font-medium text-emerald-300 hover:bg-emerald-500/25 cursor-pointer"
+              >
+                Volver a Época V2 · Limpia
+              </button>
+            </div>
+          )}
 
           {/* Explicit Empty-Cohort Notice (Zero silent fallback) */}
           {cohortEmpty && (

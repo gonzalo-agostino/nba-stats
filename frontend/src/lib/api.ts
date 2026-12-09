@@ -1539,6 +1539,7 @@ export interface ShadowComparisonRow {
   feature_contract: string;
   prediction_cutoff: string;
   tipoff_utc?: string | null;
+  evaluation_epoch?: string | null;
   prospective_eligible: boolean;
   injury_capture_verified: boolean;
   method: string | null;
@@ -1560,10 +1561,34 @@ export interface ShadowComparisonRow {
   market_ou_winner?: "OVER" | "UNDER" | "PUSH" | "VOID" | null;
 }
 
+export type ShadowEpochMode = "v2" | "v1_legacy" | "all";
+
+export interface ShadowEpochInfo {
+  current_epoch: string;
+  epoch_requested: ShadowEpochMode;
+  epoch_applied: ShadowEpochMode;
+  silent_fallback_occurred: boolean;
+  epoch_v2_start_utc: string;
+  epoch_v2_start_date: string;
+  epoch_v2_release_commit?: string;
+  epoch_v2_merge_commit?: string;
+  promotion_eligible_epoch: string;
+  v1_legacy_prospective_snapshots: number;
+  v2_prospective_snapshots: number;
+  excluded_other_epoch_snapshots: number;
+  includes_contaminated_v1_history: boolean;
+  promotion_eligible: boolean;
+  promotion_blocked_reason: string | null;
+  contamination_note?: string;
+}
+
 export interface ShadowCompareResponse {
   experimental: boolean;
   not_included_in_official_picks: boolean;
   dedup_rule?: string;
+  epoch_requested?: ShadowEpochMode;
+  epoch_applied?: ShadowEpochMode;
+  epoch_v2_start_utc?: string;
   available_dates?: string[];
   count: number;
   rows: ShadowComparisonRow[];
@@ -1902,6 +1927,7 @@ export interface ShadowGradeResponse {
     cohort_evaluable_player_games?: number;
     cohort_consecutive_nba_dates?: number;
   };
+  epoch_info?: ShadowEpochInfo;
   cohort_summary_counts?: Record<ShadowCohortMode, ShadowCohortSummaryCount>;
   experiment?: {
     active_model_id: string;
@@ -1944,6 +1970,8 @@ export interface ShadowGradeResponse {
     status: ShadowEvaluationStatus;
     status_reason: string;
     is_formal_ready: boolean;
+    promotion_eligible?: boolean;
+    promotion_blocked_reason?: string | null;
     exploratory_status: ShadowEvaluationStatus;
     exploratory_reason: string;
     weighted_core_relative: {
@@ -1984,6 +2012,8 @@ export interface ShadowGradeResponse {
       status: ShadowEvaluationStatus;
       status_reason: string;
       is_formal_ready: boolean;
+      promotion_eligible?: boolean;
+      promotion_blocked_reason?: string | null;
       exploratory_status: ShadowEvaluationStatus;
       exploratory_reason: string;
       bettable_stats_superior: string[];
@@ -2004,6 +2034,7 @@ export interface ShadowGradeResponse {
   counts?: {
     raw_snapshots: number;
     excluded_non_prospective_snapshots: number;
+    excluded_other_epoch_snapshots?: number;
     excluded_other_experiments_snapshots?: number;
     deduplicated_prospective_snapshots: number;
     captured_player_games: number;
@@ -2066,6 +2097,7 @@ export function fetchModelRegistry(): Promise<ModelRegistrySummary> {
 export function fetchShadowComparisons(params?: {
   gameDate?: string;
   stat?: string;
+  epoch?: ShadowEpochMode;
   prospectiveOnly?: boolean;
   onlyWithLine?: boolean;
   disagreementsOnly?: boolean;
@@ -2074,6 +2106,7 @@ export function fetchShadowComparisons(params?: {
   const qs = new URLSearchParams();
   if (params?.gameDate) qs.set("game_date", params.gameDate);
   if (params?.stat) qs.set("stat", params.stat);
+  if (params?.epoch) qs.set("epoch", params.epoch);
   if (params?.prospectiveOnly) qs.set("prospective_only", "true");
   if (params?.onlyWithLine) qs.set("only_with_line", "true");
   if (params?.disagreementsOnly) qs.set("disagreements_only", "true");
@@ -2087,6 +2120,7 @@ export function fetchShadowGrade(params?: {
   activeModelId?: string;
   rotationPolicy?: string;
   cohort?: ShadowCohortMode;
+  epoch?: ShadowEpochMode;
   windowStartDate?: string;
   windowEndDate?: string;
   minPracticalImprovementPct?: number;
@@ -2096,6 +2130,7 @@ export function fetchShadowGrade(params?: {
   if (params?.activeModelId) qs.set("active_model_id", params.activeModelId);
   if (params?.rotationPolicy) qs.set("rotation_policy", params.rotationPolicy);
   if (params?.cohort) qs.set("cohort", params.cohort);
+  if (params?.epoch) qs.set("epoch", params.epoch);
   if (params?.windowStartDate) qs.set("window_start_date", params.windowStartDate);
   if (params?.windowEndDate) qs.set("window_end_date", params.windowEndDate);
   if (params?.minPracticalImprovementPct !== undefined) {
