@@ -1,8 +1,20 @@
 # Handoff — Estado Actual del Proyecto
 
-> **Última actualización:** 2026-12-07 (UTC-3)
-> **Rama integrada:** `feat/shadow-evaluation-dashboard` → `main` (sobre `3d5c7f4`)
+> **Última actualización:** 2026-12-09 (UTC-3)
+> **Ramas activas pendientes de revisión/autorización (sin merge a `main`):**
+> - **Fase A (`feat/shadow-market-evaluation`, base `ce5b42b`):** Rediseño de Evaluación Sombra por cohorte, separación de 7 props apostables y contraste causal contra el mercado (`shadow-market-v1`).
+> - **Fase C (`fix/injury-history-team-abbreviation` @ `a82fbbf`, base `ce5b42b`, rama/PR independiente):** Corrección de parser ESPN `RISK-07` (`team_abbreviation` en `injury_observations` e `injuries.py`).
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
+
+## Evaluación Sombra por Cohorte, 7 Props Apostables y Mercado Causal (`shadow-eval-v1` + `shadow-market-v1` · Fase A)
+
+- **Estado:** Implementado y validado 100 % offline en rama `feat/shadow-market-evaluation` (sin merge a `main`, sin despliegue a producción y sin autopromoción del candidato). Ver [informe técnico](reports/2026-12-09-shadow-market-evaluation.md).
+- **Decisiones clave incorporadas:**
+  - **Separación estricta de stats apostables vs auxiliares (`src/nba_stats/ml/shadow.py`):** El resumen principal y el gráfico ponderado (`weighted_bettable_relative`, `bettable_evaluation`, `p_value_holm_bettable`) evalúan únicamente las **7 props apostables** (`pts, reb, ast, pra, pr, pa, ra` con peso uniforme `1/7`). `MIN` pasa a `minutes_diagnostic` y `STL`, `BLK`, `TOV`, `PF`, `FGA`, `FTM` quedan en `by_stat` bajo toggle opcional de auxiliares.
+  - **Igualdad de universo, cohorte simétrica y cero fallback silencioso:** `cohort="rotation"` aplica `(active_min + candidate_min) / 2.0 >= 20.0` (simétrico entre ambos modelos) y `cohort="market_lines"` restringe al subconjunto con cuota verificada pre-decisión, propagando `cohort_evaluable_player_games` y `cohort_consecutive_nba_dates` a los criterios de etapa (`formal` vs `preliminary`) sin jamás degradar silenciosamente a `"all"` si la cohorte seleccionada tiene 0 filas. Se preserva `cohort="all"` como default del endpoint para compatibilidad backward (`shadow-eval-v1`).
+  - **Vínculo causal estricto al momento de decisión y selección determinística de mercado:** Emparejamiento solo lectura sobre `odds_observations` + `odds_capture_availability` exigiendo `observed_at <= available_at <= prediction_cutoff < tipoff_utc`, ambas caras (`OVER` y `UNDER` válidas), sin cuotas sintéticas (`1.87`), desglosando exclusiones causales (`odds_available_after_decision_cutoff`, `odds_missing_availability_marker`, `single_sided_or_incomplete_odds`, `ambiguous_player_or_event_identity`, `no_market_line_for_stat`) y aplicando política determinística (captura pre-decisión más reciente → prioridad de bookmaker `PREFERRED_BOOKMAKERS` → línea principal más equilibrada `min(|over - under|)`) con máximo 1 oportunidad por `(canonical_matchup_key, player_id, stat)`.
+  - **Separación de métricas de mercado y desacuerdos (`market_evaluation`):** Distingue Acierto Direccional vs MAE vs Paper Trading H2H (Win Rate, ROI, Unidades netas con umbrales inmutables `DEFAULT_MIN_EDGE_BY_STAT` y DNP en `VOID`) con IC 95 % por bootstrap pareado por `game_id` (fail-closed `None` si `< 2` partidos), y separa explícitamente `opposite_sides_all_lines`, `opposite_sides_picks`, `only_candidate_picks`, `only_active_picks` y `both_same_side_picks`.
+  - **Protección de producción y Fase B:** Modelo activo (`legacy-prod-20261126`), `tracked_picks`, ROI oficial y `AUTO_TRACK_EXCLUDED_STATS` permanecen intactos (`auto_promotion_enabled = False`, 0 consumo extra de The Odds API). Fase B (`lgbm-v1-prob-phase17-20261123`) queda diferida para la etapa siguiente previa verificación de artefacto, contratos, calibración, memoria y latencia en Cloud Run.
 
 ## Dashboard de Evaluación Prospectiva Activo vs Sombra (`shadow-eval-v1`)
 

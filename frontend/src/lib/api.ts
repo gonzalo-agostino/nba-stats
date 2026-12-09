@@ -1546,14 +1546,183 @@ export interface ShadowComparisonRow {
   rotation_policy: string;
   actual_value: number | null;
   actual_minutes: number | null;
+  market_line?: number | null;
+  market_bookmaker?: string | null;
+  market_over_odds?: number | null;
+  market_under_odds?: number | null;
+  active_side?: "OVER" | "UNDER" | null;
+  candidate_side?: "OVER" | "UNDER" | null;
+  active_edge?: number | null;
+  candidate_edge?: number | null;
+  active_fires_pick?: boolean | null;
+  candidate_fires_pick?: boolean | null;
+  disagreement_type?: string | null;
+  market_ou_winner?: "OVER" | "UNDER" | "PUSH" | null;
 }
 
 export interface ShadowCompareResponse {
   experimental: boolean;
   not_included_in_official_picks: boolean;
   dedup_rule?: string;
+  available_dates?: string[];
   count: number;
   rows: ShadowComparisonRow[];
+}
+
+export type ShadowCohortMode = "market_lines" | "rotation" | "all";
+
+export interface ShadowCohortSummaryCount {
+  bettable_paired_rows: number;
+  all_paired_rows: number;
+  player_games: number;
+  games: number;
+}
+
+export interface ShadowMarketPicksSummary {
+  picks: number;
+  wins: number;
+  losses: number;
+  pushes: number;
+  voids: number;
+  decided: number;
+  stake_win_loss: number;
+  win_rate_pct: number | null;
+  win_rate_pct_ci95: [number, number] | null;
+  roi_pct: number | null;
+  roi_pct_ci95: [number, number] | null;
+  yield_pct: number | null;
+  net_units: number;
+  net_units_ci95: [number, number] | null;
+  over_picks: number;
+  under_picks: number;
+  over_pct_of_picks: number | null;
+  over_record: string;
+  under_record: string;
+}
+
+export interface ShadowMarketH2HComparison {
+  n_games: number;
+  delta_win_rate_pct: number | null;
+  delta_win_rate_pct_ci95: [number, number] | null;
+  delta_roi_pct: number | null;
+  delta_roi_pct_ci95: [number, number] | null;
+  delta_net_units: number;
+  delta_net_units_ci95: [number, number] | null;
+}
+
+export interface ShadowDirectionalSummary {
+  n_total_with_line: number;
+  n_non_push: number;
+  pushes: number;
+  n_games: number;
+  active_correct: number;
+  active_acc_pct: number | null;
+  active_acc_pct_ci95: [number, number] | null;
+  candidate_correct: number;
+  candidate_acc_pct: number | null;
+  candidate_acc_pct_ci95: [number, number] | null;
+  delta_acc_pct: number | null;
+  delta_acc_pct_ci95: [number, number] | null;
+}
+
+export interface ShadowMarketByStatItem {
+  stat: string;
+  n_played_total: number;
+  n_with_line: number;
+  line_coverage_pct: number;
+  n_games_with_line: number;
+  mae_active: number | null;
+  mae_candidate: number | null;
+  improvement_mae_pct: number | null;
+  delta_mae_ci95: [number, number] | null;
+  bias_active: number | null;
+  bias_candidate: number | null;
+  directional_active_pct: number | null;
+  directional_candidate_pct: number | null;
+  delta_directional_pct: number | null;
+  delta_directional_pct_ci95: [number, number] | null;
+  active_picks: ShadowMarketPicksSummary;
+  candidate_picks: ShadowMarketPicksSummary;
+}
+
+export interface ShadowMarketEvaluation {
+  protocol: {
+    version: string;
+    cohort_scope?: string;
+    causality_rule: string;
+    decision_cutoff_field: string;
+    line_selection_policy: string;
+    bookmaker_priority: string[];
+    bettable_stats: string[];
+    edge_thresholds_used: Record<string, number>;
+    edge_thresholds_source: string;
+    auto_track_excluded_stats: string[];
+    no_synthetic_fallback_odds: boolean;
+    is_exploratory: boolean;
+    exploratory_min_games: number;
+    exploratory_min_decided_picks: number;
+    auto_promotion_enabled: boolean;
+  };
+  coverage: {
+    total_bettable_played_rows: number;
+    matched_verified_rows: number;
+    coverage_pct: number;
+    matched_games: number;
+    total_games: number;
+    matched_player_games: number;
+    dnp_matched_void_picks: number;
+    by_bookmaker: Record<string, number>;
+    exclusions: {
+      odds_available_after_decision_cutoff: number;
+      odds_missing_availability_marker: number;
+      single_sided_or_incomplete_odds: number;
+      ambiguous_player_or_event_identity: number;
+      no_market_line_for_stat: number;
+    };
+  };
+  directional_accuracy: ShadowDirectionalSummary;
+  paper_trading_h2h: {
+    active: ShadowMarketPicksSummary;
+    candidate: ShadowMarketPicksSummary;
+    comparison: ShadowMarketH2HComparison;
+  };
+  disagreements: {
+    opposite_sides_all_lines: {
+      n: number;
+      n_non_push: number;
+      pushes: number;
+      n_games: number;
+      active_correct: number;
+      active_acc_pct: number | null;
+      candidate_correct: number;
+      candidate_acc_pct: number | null;
+      delta_acc_pct: number | null;
+      delta_acc_pct_ci95: [number, number] | null;
+    };
+    opposite_sides_picks: {
+      n: number;
+      n_games: number;
+      active: ShadowMarketPicksSummary;
+      candidate: ShadowMarketPicksSummary;
+      comparison: ShadowMarketH2HComparison;
+    };
+    only_candidate_picks: {
+      n: number;
+      n_games: number;
+      candidate: ShadowMarketPicksSummary;
+    };
+    only_active_picks: {
+      n: number;
+      n_games: number;
+      active: ShadowMarketPicksSummary;
+    };
+    both_same_side_picks: {
+      n: number;
+      n_games: number;
+      summary: ShadowMarketPicksSummary;
+    };
+  };
+  by_stat: ShadowMarketByStatItem[];
 }
 
 export type ShadowEvaluationStatus =
@@ -1612,11 +1781,17 @@ export interface ShadowByStatItem {
   } | null;
   p_value_two_sided: number | null;
   p_value_holm: number | null;
+  p_value_holm_bettable?: number | null;
   p_value_holm_all_stats?: number | null;
+  is_bettable?: boolean;
+  stat_group?: "bettable_core" | "auxiliary_driver" | "auxiliary_secondary" | string;
   multiple_testing_family?: string;
   evaluation_stage: ShadowEvaluationStage;
   evaluation_status: ShadowEvaluationStatus;
   status_reason: string;
+  bettable_evaluation_stage?: ShadowEvaluationStage | null;
+  bettable_evaluation_status?: ShadowEvaluationStatus | null;
+  bettable_status_reason?: string | null;
 }
 
 export interface ShadowCumulativePoint {
@@ -1715,8 +1890,19 @@ export interface ShadowCaptureObservability {
 export interface ShadowGradeResponse {
   model_id: string;
   protocol_version?: string;
+  market_protocol_version?: string;
   auto_promotion_enabled?: boolean;
   dedup_rule?: string;
+  cohort_info?: {
+    cohort_requested: ShadowCohortMode;
+    cohort_applied: ShadowCohortMode;
+    silent_fallback_occurred: boolean;
+    rotation_min_projected_minutes: number;
+    counts: Partial<ShadowCohortSummaryCount>;
+    cohort_evaluable_player_games?: number;
+    cohort_consecutive_nba_dates?: number;
+  };
+  cohort_summary_counts?: Record<ShadowCohortMode, ShadowCohortSummaryCount>;
   experiment?: {
     active_model_id: string;
     candidate_model_id: string;
@@ -1727,6 +1913,7 @@ export interface ShadowGradeResponse {
   };
   protocol?: {
     version: string;
+    market_protocol_version?: string;
     bootstrap_cluster_unit: string;
     bootstrap_replicas: number;
     bootstrap_seed: number;
@@ -1743,6 +1930,13 @@ export interface ShadowGradeResponse {
     core_stats: string[];
     flagship_stats: string[];
     core_stat_weights: Record<string, number>;
+    bettable_core_stats?: string[];
+    bettable_flagship_stats?: string[];
+    bettable_stat_weights?: Record<string, number>;
+    auxiliary_driver_stats?: string[];
+    auxiliary_secondary_stats?: string[];
+    rotation_min_projected_minutes?: number;
+    edge_thresholds_used?: Record<string, number>;
     aggregation_rule: string;
   };
   evaluation?: {
@@ -1770,6 +1964,35 @@ export interface ShadowGradeResponse {
       n_paired: number;
       candidate_win_rate_excl_ties_pct: number | null;
     };
+    weighted_bettable_relative?: {
+      stats_included: string[];
+      weights_used: Record<string, number>;
+      n_games: number;
+      weighted_improvement_mae_pct: number | null;
+      weighted_improvement_mae_pct_ci95: [number, number] | null;
+      p_value_two_sided: number | null;
+    };
+    bettable_head_to_head?: {
+      candidate_wins: number;
+      active_wins: number;
+      ties: number;
+      n_paired: number;
+      candidate_win_rate_excl_ties_pct: number | null;
+    };
+    bettable_evaluation?: {
+      formal_stage: ShadowEvaluationStage;
+      status: ShadowEvaluationStatus;
+      status_reason: string;
+      is_formal_ready: boolean;
+      exploratory_status: ShadowEvaluationStatus;
+      exploratory_reason: string;
+      bettable_stats_superior: string[];
+      bettable_stats_inferior: string[];
+      bettable_flagship_inferior: string[];
+      stats_present: string[];
+      stats_missing: string[];
+    };
+    minutes_diagnostic?: ShadowByStatItem | null;
     all_stats_head_to_head: {
       candidate_wins: number;
       active_wins: number;
@@ -1821,8 +2044,10 @@ export interface ShadowGradeResponse {
   by_stat?: Record<string, ShadowByStatItem>;
   cumulative_evolution?: {
     core_weighted_relative: ShadowCoreEvolutionPoint[];
+    bettable_weighted_relative?: ShadowCoreEvolutionPoint[];
     by_stat: Record<string, ShadowCumulativePoint[]>;
   };
+  market_evaluation?: ShadowMarketEvaluation;
   over_under_calibration?: ShadowOverUnderCalibration;
   capture_observability?: ShadowCaptureObservability;
 }
@@ -1842,12 +2067,16 @@ export function fetchShadowComparisons(params?: {
   gameDate?: string;
   stat?: string;
   prospectiveOnly?: boolean;
+  onlyWithLine?: boolean;
+  disagreementsOnly?: boolean;
   limit?: number;
 }): Promise<ShadowCompareResponse> {
   const qs = new URLSearchParams();
   if (params?.gameDate) qs.set("game_date", params.gameDate);
   if (params?.stat) qs.set("stat", params.stat);
   if (params?.prospectiveOnly) qs.set("prospective_only", "true");
+  if (params?.onlyWithLine) qs.set("only_with_line", "true");
+  if (params?.disagreementsOnly) qs.set("disagreements_only", "true");
   if (params?.limit) qs.set("limit", String(params.limit));
   const suffix = qs.toString() ? `?${qs.toString()}` : "";
   return requestJson<ShadowCompareResponse>(`/api/v1/models/shadow/compare${suffix}`);
@@ -1857,6 +2086,7 @@ export function fetchShadowGrade(params?: {
   modelId?: string;
   activeModelId?: string;
   rotationPolicy?: string;
+  cohort?: ShadowCohortMode;
   windowStartDate?: string;
   windowEndDate?: string;
   minPracticalImprovementPct?: number;
@@ -1865,6 +2095,7 @@ export function fetchShadowGrade(params?: {
   if (params?.modelId) qs.set("model_id", params.modelId);
   if (params?.activeModelId) qs.set("active_model_id", params.activeModelId);
   if (params?.rotationPolicy) qs.set("rotation_policy", params.rotationPolicy);
+  if (params?.cohort) qs.set("cohort", params.cohort);
   if (params?.windowStartDate) qs.set("window_start_date", params.windowStartDate);
   if (params?.windowEndDate) qs.set("window_end_date", params.windowEndDate);
   if (params?.minPracticalImprovementPct !== undefined) {

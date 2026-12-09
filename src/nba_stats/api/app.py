@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import duckdb
 from fastapi import Depends, FastAPI, HTTPException, Query, Request, Response
@@ -2807,6 +2807,8 @@ def create_app(
         model_id: str | None = None,
         stat: str | None = None,
         prospective_only: bool = False,
+        only_with_line: bool = False,
+        disagreements_only: bool = False,
         limit: int = Query(default=100, ge=1, le=500),
     ) -> dict[str, Any]:
         """Read-only experimental shadow predictions vs active model (never mixed with official picks)."""
@@ -2816,6 +2818,7 @@ def create_app(
             return {
                 "experimental": True,
                 "not_included_in_official_picks": True,
+                "available_dates": [],
                 "count": 0,
                 "rows": [],
             }
@@ -2826,6 +2829,8 @@ def create_app(
                 model_id=model_id,
                 stat=stat,
                 prospective_only=prospective_only,
+                only_with_line=only_with_line,
+                disagreements_only=disagreements_only,
                 limit=limit,
             )
 
@@ -2837,6 +2842,7 @@ def create_app(
         model_id: str | None = None,
         active_model_id: str | None = None,
         rotation_policy: str | None = None,
+        cohort: Literal["market_lines", "rotation", "all"] = Query(default="all"),
         window_start_date: str | None = None,
         window_end_date: str | None = None,
         min_practical_improvement_pct: float = Query(default=2.0, ge=0.0, le=50.0),
@@ -2859,6 +2865,7 @@ def create_app(
                 target_id,
                 active_model_id=active_model_id,
                 rotation_policy=rotation_policy,
+                cohort=cohort,
                 window_start_date=window_start_date,
                 window_end_date=window_end_date,
                 bootstrap_replicas=BOOTSTRAP_REPLICAS,
