@@ -1,8 +1,18 @@
 # Handoff — Estado Actual del Proyecto
 
-> **Última actualización:** 2026-12-07 (UTC-3)
-> **Rama integrada:** `feat/shadow-evaluation-dashboard` → `main` (sobre `3d5c7f4`)
+> **Última actualización:** 2026-12-09 (UTC-3)
+> **Rama activa (Fase C · `RISK-07`):** `fix/injury-history-team-abbreviation` (sobre `main` @ `ce5b42b`)
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
+
+## Corrección `RISK-07` — `team_abbreviation` en Lesiones Point-in-Time (Fase C)
+
+**Implementado y validado offline en rama independiente `fix/injury-history-team-abbreviation` (2026-12-09 ART); sin merge a `main` ni despliegue.**
+
+- **Causa raíz verificada:** El feed público real de ESPN (`/apis/site/v2/sports/basketball/nba/injuries`) omite `team_block["team"]` y anida el equipo en `item["athlete"]["team"]["abbreviation"]` / `displayName`.
+- **Corrección implementada:** Añadidos `ESPN_TEAM_DISPLAY_NAME_TO_NBA_ABBR` y `extract_espn_team_abbreviations()` en `src/nba_stats/data/injury_history.py` (precedencia `athlete.team.abbreviation` → `team_block.team.abbreviation` → `team_block.abbreviation` → fallback por `displayName` sin inventar `raw_team_abbreviation`, *fail-closed*) y actualizado `by_team` en `src/nba_stats/api/injuries.py`.
+- **Invariantes preservados:** Historial `append-only` previo con `NULL` intacto; `by_name`, modelo activo (`legacy-prod-20261126`) y `tracked_picks` intactos; `0` llamadas adicionales ni mutación de DB productiva.
+- **Validación offline (`APP_ENV=test`, Python 3.12.16):** `uv run --no-sync pytest -q --cov --cov-report=json` → **339 passed** (`27 passed` en suite dirigida), `scripts/check_coverage.py` → **`Coverage floors passed`** (`injury_history.py`: `91.02%` líneas / `79.63%` ramas), Ruff y `git diff --check` en verde.
+- **Informe técnico:** [docs/reports/2026-12-09-risk07-injury-history-team-abbreviation.md](reports/2026-12-09-risk07-injury-history-team-abbreviation.md).
 
 ## Dashboard de Evaluación Prospectiva Activo vs Sombra (`shadow-eval-v1`)
 
