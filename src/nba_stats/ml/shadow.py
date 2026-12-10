@@ -7,7 +7,7 @@ import json
 import uuid
 from collections.abc import Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
 import duckdb
@@ -32,6 +32,7 @@ from nba_stats.data.prediction_history import (
     deterministic_prediction_id,
     publish_prediction_availability,
 )
+from nba_stats.data.storage import STORAGE_WRITE_LOCK
 from nba_stats.data.temporal_integrity import evaluate_game_pregame_policy
 from nba_stats.features.unified import PregameContext
 from nba_stats.ml.calibration import (
@@ -850,15 +851,16 @@ def run_shadow_comparison(
                 [] if eff_injury_cid else [str(inj_check.get("reason", "no_injury_capture_bound"))]
             ),
         }
-        con.begin()
-        try:
-            persisted = append_prediction_run(con, run_row, snapshots)
-            if persisted:
-                publish_prediction_availability(con, generated_at, run_ids=[run_id])
-            con.commit()
-        except Exception:
-            con.rollback()
-            raise
+        with STORAGE_WRITE_LOCK:
+            con.begin()
+            try:
+                persisted = append_prediction_run(con, run_row, snapshots)
+                if persisted:
+                    publish_prediction_availability(con, generated_at, run_ids=[run_id])
+                con.commit()
+            except Exception:
+                con.rollback()
+                raise
 
     return {
         "experimental": True,
@@ -3933,6 +3935,58 @@ def grade_prospective_shadow(
     }
 
 
+def _find_fresh_existing_shadow_run(
+    con: duckdb.DuckDBPyConnection,
+    *,
+    model_id: str,
+    active_model_id: str,
+    game_id: str,
+    game_date: date,
+    team_id: int,
+    injury_capture_id: str | None,
+    now_utc: datetime,
+) -> str | None:
+    """Return an existing prospective shadow run_id when the injury capture is unchanged."""
+    has_runs = con.execute(
+        "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'prediction_runs'"
+    ).fetchone()
+    if not has_runs or int(has_runs[0] or 0) == 0:
+        return None
+    row = con.execute(
+        """
+        SELECT run_id, generated_at, config_json, injury_capture_id
+        FROM prediction_runs
+        WHERE source = ?
+          AND model_version = ?
+          AND game_id = ?
+          AND game_date = ?
+          AND team_id = ?
+        ORDER BY generated_at DESC
+        LIMIT 1
+        """,
+        [SHADOW_SOURCE, model_id, game_id, game_date, int(team_id)],
+    ).fetchone()
+    if row is None:
+        return None
+    run_id = str(row[0])
+    gen_dt = _to_utc(row[1])
+    raw_cfg = row[2]
+    try:
+        cfg = json.loads(raw_cfg) if isinstance(raw_cfg, str) else dict(raw_cfg or {})
+    except (TypeError, ValueError):
+        return None
+    if cfg.get("prospective_eligible") is not True:
+        return None
+    if str(cfg.get("active_model_id") or "") != str(active_model_id):
+        return None
+    row_inj_cid = str(row[3]) if row[3] is not None else None
+    if injury_capture_id is not None:
+        return run_id if row_inj_cid == str(injury_capture_id) else None
+    if row_inj_cid is not None or gen_dt is None:
+        return None
+    return run_id if (now_utc - gen_dt) <= timedelta(minutes=15) else None
+
+
 def capture_slate_shadow_predictions(
     con: duckdb.DuckDBPyConnection,
     *,
@@ -3944,8 +3998,9 @@ def capture_slate_shadow_predictions(
     game_date_str: str,
     slate_meta: dict[str, Any] | None = None,
     injury_context: dict[str, Any] | None = None,
-    experimental_variant: str | None = "budget",
+    experimental_variant: str | None = None,
     storage_repo: str | None = None,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Operational pregame shadow capture for a full NBA slate reusing active projections and injuries."""
     from nba_stats.data.historical_context import HistoryBoundary
@@ -3957,6 +4012,7 @@ def capture_slate_shadow_predictions(
     by_name = (injury_context or {}).get("by_name") or {}
 
     captured_runs = 0
+    already_captured_runs = 0
     skipped_games: list[dict[str, Any]] = []
     team_results: list[dict[str, Any]] = []
 
@@ -3996,6 +4052,30 @@ def capture_slate_shadow_predictions(
         boundary = HistoryBoundary.build(game_date_str[:10], now_utc)
 
         for tid, opp_id, is_home in ((int(away_id), int(home_id), False), (int(home_id), int(away_id), True)):
+            if not force:
+                existing_run_id = _find_fresh_existing_shadow_run(
+                    con,
+                    model_id=candidate_entry.model_id,
+                    active_model_id=active_model_id,
+                    game_id=gid,
+                    game_date=boundary.game_date,
+                    team_id=tid,
+                    injury_capture_id=str(injury_capture_id) if injury_capture_id is not None else None,
+                    now_utc=now_utc,
+                )
+                if existing_run_id is not None:
+                    already_captured_runs += 1
+                    team_results.append({
+                        "game_id": gid,
+                        "team_id": tid,
+                        "run_id": existing_run_id,
+                        "persisted": False,
+                        "already_captured": True,
+                        "prospective_eligible": True,
+                        "players_count": 0,
+                    })
+                    continue
+
             b2b_key = "home_b2b" if is_home else "away_b2b"
             if b2b_key in game and game.get(b2b_key) is not None:
                 is_b2b = bool(game.get(b2b_key))
@@ -4086,7 +4166,9 @@ def capture_slate_shadow_predictions(
                 "players_count": len(players),
             })
 
-    captured_game_ids = {t["game_id"] for t in team_results if t.get("persisted")}
+    captured_game_ids = {
+        t["game_id"] for t in team_results if t.get("persisted") or t.get("already_captured")
+    }
     eligible_game_ids = {t["game_id"] for t in team_results}
     scheduled_count = len(games)
     return {
@@ -4096,6 +4178,7 @@ def capture_slate_shadow_predictions(
         "active_model_id": active_model_id,
         "game_date": game_date_str[:10],
         "captured_runs": captured_runs,
+        "already_captured_runs": already_captured_runs,
         "teams_processed": len(team_results),
         "scheduled_games_in_slate": scheduled_count,
         "eligible_games_in_slate": len(eligible_game_ids),

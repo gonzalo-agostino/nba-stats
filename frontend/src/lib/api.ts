@@ -876,6 +876,7 @@ export interface PropsSnapshotResponse {
 
 export interface ShadowCaptureResponse {
   captured_runs?: number;
+  already_captured_runs?: number;
   teams_processed?: number;
   scheduled_games_in_slate?: number;
   eligible_games_in_slate?: number;
@@ -901,12 +902,14 @@ export function fetchPropsPerformance(
 export function snapshotDailyProps(
   gameDate?: string,
   forceRefresh = false,
-  mode: "saver" | "full" = "saver"
+  mode: "saver" | "full" = "saver",
+  includeShadow = true
 ): Promise<PropsSnapshotResponse> {
   const params = new URLSearchParams();
   if (gameDate) params.set("game_date", gameDate);
   if (forceRefresh) params.set("force_refresh", "true");
   params.set("mode", mode);
+  if (!includeShadow) params.set("include_shadow", "false");
   const qs = params.toString() ? `?${params.toString()}` : "";
   return requestJson<PropsSnapshotResponse>(`/api/v1/props/snapshot${qs}`, {
     method: "POST",
@@ -2105,8 +2108,14 @@ export function fetchShadowGrade(params?: {
   return requestJson<ShadowGradeResponse>(`/api/v1/models/shadow/grade${suffix}`);
 }
 
-export function triggerShadowCapture(gameDate?: string): Promise<ShadowCaptureResponse> {
-  const suffix = gameDate ? `?game_date=${encodeURIComponent(gameDate)}` : "";
+export function triggerShadowCapture(
+  gameDate?: string,
+  force = false
+): Promise<ShadowCaptureResponse> {
+  const params = new URLSearchParams();
+  if (gameDate) params.set("game_date", gameDate);
+  if (force) params.set("force", "true");
+  const suffix = params.toString() ? `?${params.toString()}` : "";
   return requestJson<ShadowCaptureResponse>(`/api/v1/models/shadow/capture${suffix}`, {
     method: "POST",
   });

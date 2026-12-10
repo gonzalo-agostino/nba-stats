@@ -23,7 +23,9 @@ def compute_wowy_features(
 
     tables = {row[0] for row in con.execute("SHOW TABLES").fetchall()}
     required = {"injury_captures", "injury_capture_availability", "injury_observations"}
-    confirmed = """
+    scoped = game_id is not None
+    team_filter = "\n          AND tg.team_id IN (SELECT team_id FROM target_games)" if scoped else ""
+    confirmed = f"""
         SELECT tg.game_id, tg.team_id, o.nba_player_id AS player_id
         FROM team_games tg
         JOIN day_capture dc USING (game_id)
@@ -33,7 +35,7 @@ def compute_wowy_features(
           AND o.nba_player_id IS NOT NULL
           AND (dc.provider_updated_at IS NULL OR dc.provider_updated_at <= dc.observed_at)
           AND o.observed_at <= dc.observed_at
-          AND (o.provider_updated_at IS NULL OR o.provider_updated_at <= dc.observed_at)
+          AND (o.provider_updated_at IS NULL OR o.provider_updated_at <= dc.observed_at){team_filter}
         GROUP BY tg.game_id, tg.team_id, o.nba_player_id
         HAVING COUNT(*) = 1 AND bool_and(o.status = 'OUT')
     """ if required <= tables else """
@@ -51,10 +53,34 @@ def compute_wowy_features(
             WHERE game_id NOT IN (SELECT game_id FROM feature_cutoffs)
             UNION ALL SELECT game_id, team_id, player_id FROM feature_out_overrides
         """
+    dates_where = (
+        """
+        WHERE t.team_id IN (SELECT team_id FROM target_games)
+          AND t.game_date <= (SELECT MAX(game_date) FROM target_games)
+          AND (
+              t.game_id = $target_game_id
+              OR t.game_date BETWEEN (SELECT min_inj_date FROM injury_date_bounds)
+                                 AND (SELECT max_inj_date FROM injury_date_bounds)
+          )"""
+        if scoped
+        else ""
+    )
+    bounds_cte = (
+        """    injury_date_bounds AS (
+        SELECT
+            (CAST(MIN(observed_at) AS DATE) - INTERVAL 2 DAYS)::DATE AS min_inj_date,
+            (CAST(MAX(observed_at) AS DATE) + INTERVAL 2 DAYS)::DATE AS max_inj_date
+        FROM injury_captures
+        WHERE provider = 'espn_injuries'
+    ),
+"""
+        if scoped
+        else ""
+    )
     capture_ctes = f"""
-    dates AS (
+{bounds_cte}    dates AS (
         SELECT DISTINCT t.game_id, {cutoff} AS cutoff
-        FROM team_games t {cutoff_join}
+        FROM team_games t {cutoff_join}{dates_where}
     ),
     day_capture AS (
         SELECT d.game_id, c.capture_id, c.observed_at, c.completeness, c.provider_updated_at
@@ -69,8 +95,35 @@ def compute_wowy_features(
     ),
     """ if required <= tables else ""
 
+    candidate_cte = (
+        """    candidate_player_ids AS (
+        SELECT DISTINCT p2.player_id
+        FROM player_game_logs p2
+        JOIN target_games tg
+          ON p2.season = tg.season
+         AND p2.team_id = tg.team_id
+         AND p2.game_date < tg.game_date
+         AND DATEDIFF('day', p2.game_date, tg.game_date) <= 28
+    ),
+"""
+        if scoped
+        else ""
+    )
+    rolling_where = (
+        "\n        WHERE p.player_id IN (SELECT player_id FROM candidate_player_ids)"
+        if scoped
+        else ""
+    )
+
     query = f"""
-    WITH player_rolling_15 AS (
+    WITH team_games AS (
+        SELECT DISTINCT game_id, team_id, season, game_date
+        FROM team_game_logs
+    ),
+    target_games AS (
+        SELECT * FROM team_games {"WHERE game_id = $target_game_id" if scoped else ""}
+    ),
+{candidate_cte}    player_rolling_15 AS (
         SELECT
             p.player_id,
             p.team_id,
@@ -93,14 +146,7 @@ def compute_wowy_features(
                 ORDER BY p.game_date, p.game_id
                 ROWS BETWEEN 14 PRECEDING AND CURRENT ROW
             ) AS avg_stocks_15
-        FROM player_game_logs p
-    ),
-    team_games AS (
-        SELECT DISTINCT game_id, team_id, season, game_date
-        FROM team_game_logs
-    ),
-    target_games AS (
-        SELECT * FROM team_games {"WHERE game_id = ?" if game_id is not None else ""}
+        FROM player_game_logs p{rolling_where}
     ),
     prior_candidates AS (
         SELECT
@@ -209,7 +255,7 @@ def compute_wowy_features(
         JOIN primary_missing_star pms
           ON p.game_id = pms.game_id
          AND p.team_id = pms.team_id
-        WHERE p.player_id <> pms.primary_missing_star_id
+        WHERE p.player_id <> pms.primary_missing_star_id{" AND p.game_id = $target_game_id" if scoped else ""}
     ),
     wowy_history AS (
         SELECT
@@ -337,7 +383,7 @@ def compute_wowy_features(
     LEFT JOIN wowy_agg wa
       ON p.game_id = wa.game_id
      AND p.player_id = wa.player_id
-    {"WHERE p.game_id = ?" if game_id is not None else ""}
+    {"WHERE p.game_id = $target_game_id" if scoped else ""}
     """
-    params = [game_id, game_id] if game_id is not None else []
+    params = {"target_game_id": game_id} if scoped else {}
     return con.execute(query, params).fetchdf()

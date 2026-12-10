@@ -7,7 +7,7 @@ RUN rm -f /etc/apt/sources.list.d/debian.sources \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=uv /uv /usr/local/bin/uv
 RUN useradd -m -u 1000 user
-ENV HOME=/home/user PATH="/home/user/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 UV_PYTHON_DOWNLOADS=never PORT=8080
+ENV HOME=/home/user PATH="/home/user/app/.venv/bin:$PATH" PYTHONUNBUFFERED=1 UV_PYTHON_DOWNLOADS=never PORT=8080 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 LOKY_MAX_CPU_COUNT=1
 WORKDIR /home/user/app
 COPY pyproject.toml uv.lock README.md ./
 COPY src ./src

@@ -94,6 +94,7 @@ from nba_stats.data.cdn_sync import sync_finished_games_from_cdn
 from nba_stats.data.hf_sync import HFStorageSync
 from nba_stats.data.ingest import run_ingestion
 from nba_stats.data.storage import (
+    STORAGE_WRITE_LOCK,
     IdempotencyConflictError,
     IdempotencyContext,
     IdempotencyStore,
@@ -743,6 +744,7 @@ def create_app(
         allow_credentials=False,
         allow_methods=ALLOWED_CORS_METHODS,
         allow_headers=ALLOWED_CORS_HEADERS,
+        max_age=3600,
     )
 
     @app.middleware("http")
@@ -965,6 +967,10 @@ def create_app(
         force_refresh: bool = Query(default=False),
         mode: str = Query(default="saver", description="'saver' (PTS+AST+RA+PRA, 4 cred/partido) o 'full' (10 stats)."),
         min_edge: float | None = Query(default=None, ge=0.5, le=10.0),
+        include_shadow: bool = Query(
+            default=True,
+            description="Ejecutar captura sombra integrada (desactivar para ejecutarla en paso separado).",
+        ),
     ) -> dict[str, Any]:
         """Auto-fetch market prop lines, run ML projections, and register high-edge picks."""
         _assert_storage_writable()
@@ -1002,38 +1008,73 @@ def create_app(
 
             shadow_summary: dict[str, Any] | None = None
             shadow_date_str = str(result.get("game_date") or game_date or _now_nba_et().date().isoformat())[:10]
-            try:
-                shadow_summary = _run_shadow_capture_for_date(
-                    game_date_str=shadow_date_str,
-                    injury_context=state["injury_service"].get_injuries(force_refresh=False),
-                )
-                status_label = "skipped" if shadow_summary.get("skipped") else "ok"
-                _record_shadow_capture_event(
-                    trigger="props_snapshot",
-                    game_date_str=shadow_date_str,
-                    status=status_label,
-                    summary=shadow_summary,
-                )
-                if shadow_summary and shadow_summary.get("captured_runs", 0) > 0:
-                    shadow_gen = hf_sync.mark_dirty("shadow_capture", critical=False)
-                    op_gen = max(op_gen or 0, shadow_gen)
-            except Exception as exc:
-                logger.exception(
-                    "Non-blocking shadow capture failed during props_snapshot for %s",
-                    shadow_date_str,
-                )
-                _record_shadow_capture_event(
-                    trigger="props_snapshot",
-                    game_date_str=shadow_date_str,
-                    status="error",
-                    error=exc,
-                )
-                shadow_summary = {
-                    "ok": False,
-                    "skipped": True,
-                    "reason": "shadow_capture_error",
-                    "error_type": type(exc).__name__,
-                }
+            if include_shadow:
+                try:
+                    with in_flight.acquire(
+                        "shadow_capture",
+                        "Ya hay una captura sombra en curso. Esperá a que finalice.",
+                    ):
+                        shadow_summary = _run_shadow_capture_for_date(
+                            game_date_str=shadow_date_str,
+                            injury_context=state["injury_service"].get_injuries(force_refresh=False),
+                        )
+                    status_label = "skipped" if shadow_summary.get("skipped") else "ok"
+                    _record_shadow_capture_event(
+                        trigger="props_snapshot",
+                        game_date_str=shadow_date_str,
+                        status=status_label,
+                        summary=shadow_summary,
+                    )
+                    if shadow_summary and shadow_summary.get("captured_runs", 0) > 0:
+                        shadow_gen = hf_sync.mark_dirty("shadow_capture", critical=False)
+                        op_gen = max(op_gen or 0, shadow_gen)
+                except HTTPException as exc:
+                    if exc.status_code == 409:
+                        shadow_summary = {
+                            "ok": True,
+                            "skipped": True,
+                            "reason": "shadow_capture_in_flight",
+                        }
+                        _record_shadow_capture_event(
+                            trigger="props_snapshot",
+                            game_date_str=shadow_date_str,
+                            status="skipped",
+                            summary=shadow_summary,
+                        )
+                    else:
+                        logger.exception(
+                            "Non-blocking shadow capture failed during props_snapshot for %s",
+                            shadow_date_str,
+                        )
+                        _record_shadow_capture_event(
+                            trigger="props_snapshot",
+                            game_date_str=shadow_date_str,
+                            status="error",
+                            error=exc,
+                        )
+                        shadow_summary = {
+                            "ok": False,
+                            "skipped": True,
+                            "reason": "shadow_capture_error",
+                            "error_type": type(exc).__name__,
+                        }
+                except Exception as exc:
+                    logger.exception(
+                        "Non-blocking shadow capture failed during props_snapshot for %s",
+                        shadow_date_str,
+                    )
+                    _record_shadow_capture_event(
+                        trigger="props_snapshot",
+                        game_date_str=shadow_date_str,
+                        status="error",
+                        error=exc,
+                    )
+                    shadow_summary = {
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "shadow_capture_error",
+                        "error_type": type(exc).__name__,
+                    }
 
             persistence = _confirm_durable_sync(
                 commit_message=f"API snapshot ({result.get('game_date')})",
@@ -2706,6 +2747,7 @@ def create_app(
         game_date_str: str,
         injury_context: dict[str, Any] | None = None,
         model_id: str | None = None,
+        force: bool = False,
     ) -> dict[str, Any]:
         import duckdb
 
@@ -2728,7 +2770,7 @@ def create_app(
         )
 
         with duckdb.connect(str(cfg.duckdb_path)) as con:
-            return capture_slate_shadow_predictions(
+            summary = capture_slate_shadow_predictions(
                 con,
                 active_simulator=_get_simulator(),
                 candidate_simulator=cand_sim,
@@ -2738,8 +2780,17 @@ def create_app(
                 game_date_str=game_date_str[:10],
                 slate_meta=slate,
                 injury_context=inj_ctx,
+                experimental_variant=None,
                 storage_repo=cfg.hf_dataset_repo or None,
+                force=force,
             )
+            if summary.get("captured_runs", 0) > 0:
+                try:
+                    with STORAGE_WRITE_LOCK:
+                        con.execute("CHECKPOINT")
+                except duckdb.Error as exc:
+                    logger.debug("Post-shadow capture checkpoint skipped: %s", exc)
+            return summary
 
     @app.get(
         "/api/v1/models/registry",
@@ -2759,44 +2810,56 @@ def create_app(
     def capture_shadow_predictions(
         game_date: str | None = Query(default=None, description="Fecha YYYY-MM-DD opcional."),
         model_id: str | None = Query(default=None, description="ID del candidato sombra opcional."),
+        force: bool = Query(
+            default=False,
+            description="Recapturar incluso si ya existe captura vigente para el reporte de lesiones actual.",
+        ),
     ) -> dict[str, Any]:
         """Capture pregame shadow predictions alongside active model (0 paid API calls)."""
         _assert_storage_writable()
         ref_date = (game_date or nba_today().isoformat())[:10]
-        try:
-            summary = _run_shadow_capture_for_date(game_date_str=ref_date, model_id=model_id)
-        except FileNotFoundError as exc:
+        with in_flight.acquire(
+            "shadow_capture",
+            "Ya hay una captura sombra en curso. Esperá a que finalice.",
+        ):
+            try:
+                summary = _run_shadow_capture_for_date(
+                    game_date_str=ref_date,
+                    model_id=model_id,
+                    force=force,
+                )
+            except FileNotFoundError as exc:
+                _record_shadow_capture_event(
+                    trigger="manual_capture",
+                    game_date_str=ref_date,
+                    status="error",
+                    error=exc,
+                )
+                raise HTTPException(status_code=503, detail=str(exc)) from exc
+            except Exception as exc:
+                logger.exception("Manual shadow capture failed for %s", ref_date)
+                _record_shadow_capture_event(
+                    trigger="manual_capture",
+                    game_date_str=ref_date,
+                    status="error",
+                    error=exc,
+                )
+                raise
             _record_shadow_capture_event(
                 trigger="manual_capture",
                 game_date_str=ref_date,
-                status="error",
-                error=exc,
+                status="skipped" if summary.get("skipped") else "ok",
+                summary=summary,
             )
-            raise HTTPException(status_code=503, detail=str(exc)) from exc
-        except Exception as exc:
-            logger.exception("Manual shadow capture failed for %s", ref_date)
-            _record_shadow_capture_event(
-                trigger="manual_capture",
-                game_date_str=ref_date,
-                status="error",
-                error=exc,
+            op_gen = None
+            if summary.get("captured_runs", 0) > 0:
+                op_gen = hf_sync.mark_dirty("shadow_capture", critical=False)
+            persistence = _confirm_durable_sync(
+                commit_message=f"Shadow capture ({ref_date})",
+                target_generation=op_gen,
+                critical=False,
             )
-            raise
-        _record_shadow_capture_event(
-            trigger="manual_capture",
-            game_date_str=ref_date,
-            status="skipped" if summary.get("skipped") else "ok",
-            summary=summary,
-        )
-        op_gen = None
-        if summary.get("captured_runs", 0) > 0:
-            op_gen = hf_sync.mark_dirty("shadow_capture", critical=False)
-        persistence = _confirm_durable_sync(
-            commit_message=f"Shadow capture ({ref_date})",
-            target_generation=op_gen,
-            critical=False,
-        )
-        return {**summary, "persistence": persistence}
+            return {**summary, "persistence": persistence}
 
     @app.get(
         "/api/v1/models/shadow/compare",

@@ -2334,3 +2334,319 @@ def test_shadow_compare_incomplete_boxscore_and_missing_log_dnp_void(tmp_path: P
         assert grade_res["market_evaluation"]["coverage"]["dnp_matched_void_picks"] == 1
     finally:
         con.close()
+
+
+def test_shadow_capture_idempotent_skip_and_force_recapture(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Repeated shadow capture with the same injury capture skips already-captured teams unless forced."""
+    import time
+    from unittest.mock import patch
+
+    from nba_stats.api.injuries import InjuryService
+    from nba_stats.ml.registry import ModelRegistryEntry
+    from nba_stats.ml.shadow import capture_slate_shadow_predictions
+
+    settings = Settings(project_root=tmp_path, nba_stats_data_dir=tmp_path / "data")
+    settings.ensure_dirs()
+    features = FeaturesConfig()
+    with duckdb.connect(str(settings.duckdb_path)) as con:
+        _seed_synthetic_warehouse(con, n_games=20)
+        con.execute("UPDATE player_game_logs SET stl=1, blk=1, tov=1, pf=2, fga=10, ftm=2")
+        create_injury_history(con)
+        create_prediction_history(con)
+        train = training_frame(con, features)
+
+    train_and_backtest(
+        train,
+        settings,
+        TrainingConfig(
+            stage2_targets=["pts", "reb", "ast", "stl", "blk", "tov", "pf", "fga", "ftm"],
+            derived_targets={"pra": ["pts", "reb", "ast"], "pr": ["pts", "reb"], "pa": ["pts", "ast"]},
+            validation=ValidationConfig(n_splits=3, min_train_fraction=0.5, min_prior_games=2),
+            lightgbm={"n_estimators": 6, "min_child_samples": 2, "n_jobs": 1, "verbosity": -1},
+        ),
+    )
+
+    inj_svc = InjuryService(ttl_seconds=600, duckdb_path=settings.duckdb_path)
+    payload_1 = {
+        "injuries": [
+            {
+                "id": "7",
+                "displayName": "Denver Nuggets",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "shortComment": "Knee",
+                        "athlete": {
+                            "displayName": "Star Center",
+                            "team": {"abbreviation": "DEN", "displayName": "Denver Nuggets"},
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+    payload_2 = {
+        "injuries": [
+            {
+                "id": "7",
+                "displayName": "Denver Nuggets",
+                "injuries": [
+                    {
+                        "status": "Out",
+                        "shortComment": "Ankle",
+                        "athlete": {
+                            "displayName": "Star Center",
+                            "team": {"abbreviation": "DEN", "displayName": "Denver Nuggets"},
+                        },
+                    }
+                ],
+            }
+        ]
+    }
+    with patch.object(inj_svc, "_fetch_raw_json", return_value=payload_1):
+        inj_1 = inj_svc.get_injuries(force_refresh=True)
+    inj_cid_1 = inj_1["history_provenance"]["capture_id"]
+    assert inj_cid_1
+
+    active_sim = WhatIfSimulator(settings=settings, features_config=features)
+    cand_sim = WhatIfSimulator(settings=settings, features_config=features)
+    cand_entry = ModelRegistryEntry(
+        model_id="lgbm-v1-idemp-test",
+        status="shadow",
+        data_snapshot_commit="offline",
+        data_snapshot_sha256="0" * 64,
+        feature_contract="nba-pregame-v1",
+        artifact_location="local://models",
+        artifact_sha256={"metadata.json": "0" * 64},
+    )
+
+    tipoff_future = datetime.now(UTC) + timedelta(hours=3)
+    slate_date = tipoff_future.astimezone(ZoneInfo("America/New_York")).date().isoformat()
+    games = [
+        {
+            "game_id": "G-IDEMP-01",
+            "home_team_id": 1,
+            "away_team_id": 2,
+            "home_abbr": "DEN",
+            "away_abbr": "LAL",
+            "home_b2b": False,
+            "away_b2b": False,
+            "game_status": "7:30 PM EST",
+            "status_name": "STATUS_SCHEDULED",
+            "commence_time_utc": tipoff_future.isoformat(),
+            "game_state": "pre",
+            "schedule_source": "espn_scoreboard",
+        }
+    ]
+
+    monkeypatch.setattr("nba_stats.simulator.what_if.nba_today", lambda: date.fromisoformat(slate_date))
+    with duckdb.connect(str(settings.duckdb_path)) as con:
+        first = capture_slate_shadow_predictions(
+            con,
+            active_simulator=active_sim,
+            candidate_simulator=cand_sim,
+            candidate_entry=cand_entry,
+            active_model_id="legacy-prod-20261126",
+            games=games,
+            game_date_str=slate_date,
+            injury_context=inj_1,
+        )
+        assert first["captured_runs"] == 2
+        assert first["already_captured_runs"] == 0
+        assert first["captured_games_count"] == 1
+        snap_exp = con.execute(
+            "SELECT DISTINCT json_extract_string(intermediate_json, '$.experimental_variant') "
+            "FROM prediction_snapshots WHERE game_id = 'G-IDEMP-01'"
+        ).fetchall()
+        assert snap_exp == [(None,)]
+
+        second = capture_slate_shadow_predictions(
+            con,
+            active_simulator=active_sim,
+            candidate_simulator=cand_sim,
+            candidate_entry=cand_entry,
+            active_model_id="legacy-prod-20261126",
+            games=games,
+            game_date_str=slate_date,
+            injury_context=inj_1,
+        )
+        assert second["captured_runs"] == 0
+        assert second["already_captured_runs"] == 2
+        assert second["captured_games_count"] == 1
+        assert all(t["already_captured"] is True for t in second["teams"])
+
+        time.sleep(0.01)
+        forced = capture_slate_shadow_predictions(
+            con,
+            active_simulator=active_sim,
+            candidate_simulator=cand_sim,
+            candidate_entry=cand_entry,
+            active_model_id="legacy-prod-20261126",
+            games=games,
+            game_date_str=slate_date,
+            injury_context=inj_1,
+            force=True,
+        )
+        assert forced["captured_runs"] == 2
+        assert forced["already_captured_runs"] == 0
+
+        with patch.object(inj_svc, "_fetch_raw_json", return_value=payload_2):
+            inj_2 = inj_svc.get_injuries(force_refresh=True)
+        assert inj_2["history_provenance"]["capture_id"] != inj_cid_1
+
+        time.sleep(0.01)
+        refreshed = capture_slate_shadow_predictions(
+            con,
+            active_simulator=active_sim,
+            candidate_simulator=cand_sim,
+            candidate_entry=cand_entry,
+            active_model_id="legacy-prod-20261126",
+            games=games,
+            game_date_str=slate_date,
+            injury_context=inj_2,
+        )
+        assert refreshed["captured_runs"] == 2
+        assert refreshed["already_captured_runs"] == 0
+
+
+def test_shadow_capture_in_flight_lock_snapshot_include_shadow_and_cors_max_age(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify shadow_capture concurrency lock, props/snapshot include_shadow flag, and CORS max-age."""
+    import threading
+    from types import SimpleNamespace
+
+    from nba_stats.api.injuries import InjuryService
+    from nba_stats.api.odds import OddsService
+    from nba_stats.api.security import create_access_token
+    from nba_stats.api.slate import SlateService
+    from nba_stats.data.schema import init_schema
+    from nba_stats.ml import registry as reg_mod
+    from nba_stats.ml import shadow as shadow_mod
+
+    origin = "https://example.test"
+    auth_secret = "shadow-lock-and-cors-test-secret-123456"
+    settings = Settings(
+        project_root=tmp_path,
+        nba_stats_data_dir=tmp_path / "data",
+        nba_stats_artifacts_dir=tmp_path / "artifacts",
+        app_env="test",
+        auth_password="test-password",
+        auth_token_secret=auth_secret,
+        cors_origins=origin,
+        cron_api_token="test-cron-token-1234567890",
+        hf_dataset_repo="",
+        hf_token="",
+        storage_write_enabled=True,
+        storage_require_remote_durability=False,
+    )
+    settings.duckdb_path.parent.mkdir(parents=True, exist_ok=True)
+    with duckdb.connect(str(settings.duckdb_path)) as con:
+        init_schema(con)
+        create_prediction_history(con)
+
+    started = threading.Event()
+    release = threading.Event()
+
+    def _blocking_capture(*_args: object, **_kwargs: object) -> dict[str, object]:
+        started.set()
+        release.wait(timeout=5.0)
+        return {
+            "captured_runs": 0,
+            "already_captured_runs": 0,
+            "teams_processed": 0,
+            "scheduled_games_in_slate": 0,
+            "eligible_games_in_slate": 0,
+            "captured_games_count": 0,
+            "capture_coverage_pct": 0.0,
+            "skipped_games": [],
+            "teams": [],
+        }
+
+    cand_dir = settings.artifacts_dir / "candidates" / "lgbm-v1-phase14-20261123"
+    cand_dir.mkdir(parents=True, exist_ok=True)
+
+    monkeypatch.setattr(shadow_mod, "capture_slate_shadow_predictions", _blocking_capture)
+    monkeypatch.setattr(
+        reg_mod,
+        "load_registry",
+        lambda *_a, **_kw: SimpleNamespace(
+            active_model_id="legacy-prod-20261126",
+            shadow_model_ids=["lgbm-v1-phase14-20261123"],
+            get_model=lambda mid: SimpleNamespace(model_id=mid),
+        ),
+    )
+    monkeypatch.setattr(reg_mod, "verify_artifact_directory", lambda *_a, **_kw: {"ok": True})
+    monkeypatch.setattr(SlateService, "get_today_slate", lambda _self, game_date=None: {"games": []})
+    monkeypatch.setattr(
+        InjuryService,
+        "get_injuries",
+        lambda self, force_refresh=False: {"by_name": {}, "by_team": {}, "history_provenance": {}},
+    )
+    monkeypatch.setattr(
+        OddsService,
+        "snapshot_and_track_picks",
+        lambda self, *_a, **_kwargs: {"game_date": "2026-12-07", "picks_registered": 0},
+    )
+    class _DummySim:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+    monkeypatch.setattr("nba_stats.api.app.WhatIfSimulator", _DummySim)
+
+    app = create_app(settings=settings, enable_scheduler=False)
+    token, _, _ = create_access_token(auth_secret, ttl_minutes=60)
+    headers = {"Authorization": f"Bearer {token}", "Origin": origin}
+
+    with TestClient(app) as client:
+        preflight = client.options(
+            "/api/v1/models/shadow/grade",
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert preflight.status_code == 200
+        assert preflight.headers.get("access-control-max-age") == "3600"
+
+        first_res = []
+
+        def _worker() -> None:
+            first_res.append(
+                client.post("/api/v1/models/shadow/capture?game_date=2026-12-07", headers=headers)
+            )
+
+        t = threading.Thread(target=_worker)
+        t.start()
+        try:
+            assert started.wait(timeout=5.0)
+            dup = client.post("/api/v1/models/shadow/capture?game_date=2026-12-07", headers=headers)
+            assert dup.status_code == 409
+
+            snap_in_flight = client.post(
+                "/api/v1/props/snapshot?game_date=2026-12-07&include_shadow=true",
+                headers=headers,
+            )
+            assert snap_in_flight.status_code == 200, snap_in_flight.text
+            assert snap_in_flight.json()["shadow_capture"] == {
+                "ok": True,
+                "skipped": True,
+                "reason": "shadow_capture_in_flight",
+            }
+        finally:
+            release.set()
+            t.join(timeout=5.0)
+
+        assert len(first_res) == 1
+        assert first_res[0].status_code == 200
+
+        snap_no_shadow = client.post(
+            "/api/v1/props/snapshot?game_date=2026-12-07&include_shadow=false",
+            headers=headers,
+        )
+        assert snap_no_shadow.status_code == 200, snap_no_shadow.text
+        assert snap_no_shadow.json()["shadow_capture"] is None
