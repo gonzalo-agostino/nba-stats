@@ -30,6 +30,14 @@ def check_update_all(browser):
     payloads = {
         "/api/v1/auth/status": {"auth_required": False},
         "/api/v1/teams": [],
+        "/api/v1/usage/status": {
+            "odds_budget": {
+                "requests_remaining": 31,
+                "min_remaining_threshold": 25,
+                "hard_stop_enabled": True,
+                "status": "low",
+            }
+        },
         "/api/v1/slate/today": {
             "game_date": game_date,
             "games": [{"game_id": "synthetic", "game_state": "pre", "commence_time_utc": "2026-12-06T00:30Z"}],
@@ -46,6 +54,7 @@ def check_update_all(browser):
             "shadow_capture": {"captured_runs": 2},
         },
     }
+    legacy_snapshot = False
 
     def route_page(route):
         url = urlsplit(route.request.url)
@@ -57,6 +66,12 @@ def check_update_all(browser):
             payload = payloads.get(url.path, {})
             if url.path in {"/api/v1/slate/today", "/api/v1/props/board"}:
                 payload = {**payload, "game_date": params.get("game_date", ["2026-12-04"])[0]}
+            elif (
+                url.path == "/api/v1/props/snapshot"
+                and not legacy_snapshot
+                and params.get("include_shadow") == ["false"]
+            ):
+                payload = {"lines_available": 24, "picks_registered": 3, "shadow_capture": None}
             route.fulfill(json=payload)
         elif url.path == "/" or url.path.startswith("/assets/"):
             route.fulfill(path=ROOT / "frontend" / "dist" / (url.path.lstrip("/") or "index.html"))
@@ -93,23 +108,39 @@ def check_update_all(browser):
     requests.clear()
     update.click()
     expect(dialog).to_be_visible()
+    expect(dialog).to_contain_text("Créditos Odds API")
+    expect(dialog).to_contain_text("6 disponibles")
+    legacy_snapshot = False
+    payloads["/api/v1/models/shadow/capture"] = {"captured_runs": 2}
     dialog.get_by_role("button", name=re.compile(r"Ahorro")).click()
     expect(page.get_by_role("status")).to_contain_text("24 líneas disponibles (ahorro)")
     expect(page.get_by_role("status")).to_contain_text("2 capturas guardadas")
     assert mutations() == [
         ("/api/v1/sync", {}),
-        ("/api/v1/props/snapshot", {"game_date": [game_date], "mode": ["saver"], "force_refresh": ["true"]}),
+        ("/api/v1/props/snapshot", {
+            "game_date": [game_date],
+            "mode": ["saver"],
+            "force_refresh": ["true"],
+            "include_shadow": ["false"],
+        }),
+        ("/api/v1/models/shadow/capture", {"game_date": [game_date]}),
     ], requests
 
     requests.clear()
     update.click()
     expect(dialog).to_be_visible()
+    legacy_snapshot = True
     dialog.get_by_role("button", name=re.compile(r"Completo \(10 stats\)")).click()
     expect(page.get_by_role("status")).to_contain_text("24 líneas disponibles (completo)")
     expect(page.get_by_role("status")).to_contain_text("2 capturas guardadas")
     assert mutations() == [
         ("/api/v1/sync", {}),
-        ("/api/v1/props/snapshot", {"game_date": [game_date], "mode": ["full"], "force_refresh": ["true"]}),
+        ("/api/v1/props/snapshot", {
+            "game_date": [game_date],
+            "mode": ["full"],
+            "force_refresh": ["true"],
+            "include_shadow": ["false"],
+        }),
     ], requests
 
     requests.clear()
