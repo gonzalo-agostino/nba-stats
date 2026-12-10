@@ -2004,7 +2004,7 @@ def test_phase_c_and_phase_a_shadow_capture_injury_and_b2b_parity(tmp_path: Path
     active_sim.simulate_team = _spy_simulate_team  # type: ignore[method-assign]
 
     tipoff_future = datetime.now(UTC) + timedelta(hours=3)
-    slate_date = (tipoff_future.astimezone(ZoneInfo("America/New_York")) - timedelta(hours=4)).date().isoformat()
+    slate_date = tipoff_future.astimezone(ZoneInfo("America/New_York")).date().isoformat()
     games = [
         {
             "game_id": "G-PARITY-01",
