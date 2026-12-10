@@ -1,8 +1,19 @@
 # Handoff — Estado Actual del Proyecto
 
 > **Última actualización:** 2026-12-09 (UTC-3)
-> **Rama de integración controlada:** `integration/shadow-market-and-risk07` (sobre `main` @ `ce5b42b`: integra Fase C @ `a82fbbf` + Fase A @ `756032a` + remediaciones P0–P3 y preparación `DEPLOY-02`; **sin merge a `main` ni despliegue productivo sin autorización explícita**)
+> **Estado en producción (`origin/main` @ `c14c5037`, OCI `a0bc31c`):** **V2 DESPLEGADO Y VERIFICADO** (`nba-stats-api-v2-rw-a0bc31c` @ `sha256:1629427d...` + Vercel `J6HVWdeFvSftba1X9jQx2FAt5RGD`, scheduler activo `48389813362`, **`0` créditos Odds API**, `tracked_picks=879` intactos)
+> **Rama de seguimiento abierta (sin merge ni redeploy aún):** `feat/shadow-epoch-v2-and-release-docs` (separación formal Época V2 + runbook definitivo + informe de release)
 > **Repositorio remoto:** `https://github.com/gonzalo-agostino/nba-stats`
+
+## Release Controlado V2 en Producción — Fases A + C + Fix DuckDB (`2026-12-09 ART`)
+
+- **Despliegue y merge completados con autorización del propietario:**
+  - **PR `#23` (`fix/duckdb-unified-connection-mode` @ `5976fd8`, CI `48380134832`):** unificados 4 puntos de conexión DuckDB (`slate.py` y `what_if.py`) para eliminar el error HTTP `500` por modos mixtos `RO`/`RW` dentro del mismo proceso FastAPI; incorporado en `integration/shadow-market-and-risk07` (`a0bc31c`, CI `48384883751` 4/4 verde) y mergeado en `main` vía **PR `#22`** (`c14c50373a60da05d60fd459b1e571561336bad9` el `2026-12-09T19:45:12Z`; PR `#23` marcado automáticamente `MERGED` el `19:45:15Z`).
+  - **Cloud Run V2 (`nba-stats-api`):** imagen limpia `@sha256:1629427dfaa0b31e85cee70119449a02cc1259b04f12ba61b45d28445cf8bf26` validada primero en `nba-stats-api-v2-ro-a0bc31c` (mutaciones autenticadas rechazadas con **HTTP `503`**, memoria `29,87 %` de `2 GiB`, 3 cohortes sin fallback), usada luego como barrera `100 % RO` (`T_SWITCH=19:39:57Z`) verificando retiro positivo de `V1` (`nba-stats-api-00040-5x4` @ `sha256:b38c1cfe...` en `Active=False`, Monitoring `active=0/idle=0` a `19:41:00Z`, Logging `0` requests post-corte, HF `c372b945` intacto) antes de activar **`nba-stats-api-v2-rw-a0bc31c`** (`100 %`, `STORAGE_WRITE_ENABLED=true`).
+  - **Vercel V2 + Scheduler + Snapshot `2c4395d7`:** Vercel `J6HVWdeFvSftba1X9jQx2FAt5RGD` sirviendo `assets/index-BACxGGR3.js`; `keepalive-and-sync.yml` reactivado y verificado en Run `48389813362` (`success`, `run_shadow=true`, `run_snapshot=false`, `0` créditos pagos, memoria pico `34,85 %`, `0` errores DuckDB). Snapshot durable `2c4395d7` (`44.314.624` B, SHA-256 `849360c2...`, `verify_production_snapshot.py` `PASS`) preserva intactos `879` `tracked_picks` (`481W/367L/31V/0P`, `+27,01u`), `31.746` `odds_observations` y `8.322` `injury_observations` pre-V2; **`190/190` (`100 %`)** de nuevas `injury_observations` incluyen `team_abbreviation` (`25` equipos / `67` OUT IDs vía `confirmed_out_by_team`). Paridad aislada sobre `2026-12-10` comprobada con `max_abs_diff=0.0` (`8` runs, `1.090` filas, `19` OUTs bajo contexto PIT).
+- **Frontera metodológica Época V2 (`2026-12-09T19:44:57Z`) y rama de seguimiento (`feat/shadow-epoch-v2-and-release-docs`):**
+  - El historial Sombra previo (`v1_legacy`, `< 2026-12-09T19:44:57Z`) permanece intacto `append-only` en DuckDB pero queda excluido de decisiones de promoción por `RISK-07` y asimetría previa B2B/lesiones en `shadow_active_ref`. La nueva rama añade filtro `?epoch=v2|v1_legacy|all`, bloqueo automático `promotion_eligible=false` ante filas V1, selector/banner en `ShadowCompareView.tsx`, runbook definitivo en [docs/DEPLOYMENT.md](DEPLOYMENT.md) e [informe de release V2](reports/2026-12-09-release-v2-phases-a-c-and-duckdb-fix.md).
+  - **Próximo paso pendiente de autorización:** revisar/aprobar el Draft PR de `feat/shadow-epoch-v2-and-release-docs`; acumular al menos `14` jornadas NBA limpias en Época V2 (`2026-12-10+`) antes de evaluar promoción o iniciar Fase B (`lgbm-v1-prob-phase17-20261123`).
 
 ## Integración Controlada Fase C + Fase A (`integration/shadow-market-and-risk07`)
 

@@ -8,7 +8,7 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 
 **Estados:** planificada; en implementación; implementada; validada localmente; CI aprobada; integrada en rama; integrada en `main`; desplegada; cerrada operativamente. Un estado posterior requiere evidencia propia. Los resultados reportados por agentes no equivalen a una repetición independiente ni a mediciones de producción. Los criterios de aceptación de este documento desarrollan los objetivos acordados; no autorizan ampliar alcance, merge, deploy ni consumo pago.
 
-**Estado al 2026-12-04 ART.** Fase 0 cerrada por aceptación del propietario tras el despliegue de PR #8 y la CI verde de `main` posterior a PR #9. El propietario realizará la comprobación física desde Vercel. `DEPLOY-02` queda como deuda operativa aceptada y el scheduler pausado como incidencia pendiente. Fase 1 iniciada en diagnóstico, sin cambios al modelo productivo. Las 25 implementaciones principales y su trazabilidad se conservan. [Diagnóstico y orden propuesto](reports/2026-12-04-phase-1-ml-diagnostic.md).
+**Actualización operativa (2026-12-09 ART — V2 en Producción):** Integradas y desplegadas en producción vía PR `#22` (`c14c5037`, OCI `nba-stats-api-v2-rw-a0bc31c` `@sha256:1629427d...` y Vercel `J6HVWdeFvSftba1X9jQx2FAt5RGD`) **Fase C (`RISK-07`)**, **Fase A (`shadow-eval-v1` + `shadow-market-v1`)** y la unificación de conexión DuckDB (`PR #23` → `#22`), manteniendo intactos `legacy-prod-20261126`, `tracked_picks` (`879`) y `0` créditos adicionales de The Odds API. Iniciada **Época V2 (`2026-12-09T19:44:57Z`)** con PR independiente `feat/shadow-epoch-v2-and-release-docs` para separar en API/UI el historial V1 pre-paridad y documentar el runbook definitivo (`DEPLOY-02`). Fase B sigue diferida sin activar. Ver [informe de release V2](reports/2026-12-09-release-v2-phases-a-c-and-duckdb-fix.md).
 
 ## 2. Índice y trazabilidad
 
@@ -19,15 +19,15 @@ Evolucionar la aplicación NBA de estadísticas y proyecciones puntuales hacia u
 | 0.3 | Confiabilidad del Copiloto IA | Cerrada según informe; integrada | P1 |
 | 0.4 | Persistencia DuckDB + Hugging Face | Cerrada según informe; integrada | P0 |
 | 0.5 | Caché, rendimiento y consumo de APIs | Integrada y desplegada en Fase 0 | P1 |
-| 0.6 | Snapshots históricos Point-in-Time | 0.6a–0.6d integradas y desplegadas; esquema 001–007 durable y preservado, cohorte causal aún insuficiente | P0 |
+| 0.6 | Snapshots históricos Point-in-Time | 0.6a–0.6d integradas y desplegadas (`001`–`007` durable en HF `2c4395d7`); `RISK-07` corregido en producción (`190/190` nuevas `injury_observations` con `team_abbreviation`), cohorte causal Época V2 iniciando `2026-12-09T19:44:57Z` | P0 |
 | 0.7 | Testing, CI y Quality Gates | CI de `main` verde tras PR #9; evidencia automatizada y despliegue aceptados | P2 |
 | 1.1 | Corrección de What-If y WOWY | Integrada en `main` vía PR #13 (`a27355e`); ablaciones reales evaluadas en 1.4 | P1 |
 | 1.2 | Eliminación de Data Leakage | Integrada en `main` vía PR #11 (`fa57a37`); aproximación por fecha para boxscores legados | P0 |
 | 1.3 | Feature Builder unificado | Integrada en `main` vía PR #12 (`20eefe7`) con contrato `nba-pregame-v1`, lector legado y paridad sintética | P1 |
 | 1.4 | Validación temporal y baselines | Integrada en `main` (`9231ea8`) tras revisión focalizada y CI verde (`d9affcb`) | P1 |
-| 1.5 | Versionado y reentrenamiento | Implementada en `feat/ml-model-versioning`; candidato `lgbm-v1-phase14-20261123` publicado inmutablemente en HF privado (`50fffc83`), modo sombra operativo y vista experimental Vercel listos; despliegue Cloud Run pendiente de consola `gcloud` | P1 |
+| 1.5 | Versionado y reentrenamiento | Desplegada en producción V2 (`PR #22` @ `c14c5037`, `nba-stats-api-v2-rw-a0bc31c`): `legacy-prod-20261126` activo intacto, `lgbm-v1-phase14-20261123` en modo sombra por cohortes (7 props apostables + mercado causal + `RISK-07` resuelto); PR de separación Época V2 abierto, iniciando ventana limpia desde `2026-12-09T19:44:57Z` | P1 |
 | 1.6 | Distribuciones predictivas | Integrada en `main` (`3d86973`) tras revisión focalizada y CI verde (`c1f70aa`) | P1 |
-| 1.7 | Calibración de probabilidades | Implementada, revisada focalizadamente y preservada en HF privado (`lgbm-v1-prob-phase17-20261123` @ `7b781063`); pendiente de despliegue Cloud Run, validación prospectiva y activación oficial (sin declarar mejora de ROI) | P1 |
+| 1.7 | Calibración de probabilidades | Implementada, revisada focalizadamente y preservada en HF privado (`lgbm-v1-prob-phase17-20261123` @ `7b781063`, Fase B); diferida tras validación de Época V2 (sin activar ni declarar mejora de ROI) | P1 |
 | 2.1 | Backtesting Lab | Planificada | P2 |
 | 2.2 | Monitorización de salud del modelo | Planificada | P2 |
 | 2.3 | Correlaciones entre estadísticas y jugadores | Planificada | P2 |
@@ -247,7 +247,7 @@ MAE, RMSE, MedAE, Pinball Loss y otras métricas apropiadas para cada objetivo.
 
 ### 1.5 — Versionado y reentrenamiento
 
-**Estado al 2026-12-04.** Implementada en `feat/ml-model-versioning` sobre `main` @ `9231ea8`: registro versionado (`configs/model_registry.json`, `src/nba_stats/ml/registry.py`), empaquetado/verificación SHA-256 inmutable en seco (`scripts/package_candidate_model.py`), selección explícita por estadística (`lgbm_v1`, `median_l10` para `STL/BLK`, compuestos coherentes, `3PM` no evaluado), política `raw` por defecto, modo sombra sobre historial Point-in-Time existente (`src/nba_stats/ml/shadow.py`) y endpoints read-only autenticados (`/api/v1/models/registry`, `/api/v1/models/shadow/compare`). Modelo legado permanece activo; publicación privada en HF y despliegue pendientes de autorización. [Informe de Fase 1.5](reports/2026-12-04-phase-1.5-model-versioning.md).
+**Estado al 2026-12-09 (Desplegada V2 · Época V2 en curso).** Integrada en `main` (`c14c5037`, PR `#22`) y desplegada en Cloud Run (`nba-stats-api-v2-rw-a0bc31c` `@sha256:1629427d...`) y Vercel (`J6HVWdeFvSftba1X9jQx2FAt5RGD`) combinando el registro versionado (`configs/model_registry.json`, `lgbm-v1-phase14-20261123` en HF `50fffc83`), **Fase A (`feat/shadow-market-evaluation` @ `756032a`)**, **Fase C (`RISK-07` @ `a82fbbf`)** y unificación DuckDB (`PR #23` @ `5976fd8`). El modelo legado `legacy-prod-20261126` sigue activo e intacto (`auto_promotion_enabled=False`, `0` créditos extra). El historial Sombra previo (`< 2026-12-09T19:44:57Z`) queda aislado como `v1_legacy` (append-only, excluido de promoción) mientras la rama `feat/shadow-epoch-v2-and-release-docs` formaliza el filtro y bloqueo de Época V2. Ver [informe de Fase 1.5](reports/2026-12-04-phase-1.5-model-versioning.md) e [informe de release V2](reports/2026-12-09-release-v2-phases-a-c-and-duckdb-fix.md).
 
 **Prioridad: alta.**
 

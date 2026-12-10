@@ -318,7 +318,7 @@ La compatibilidad cruzada entre `ce5b42b` (`main`, V1) y `integration/shadow-mar
 Antes de autorizar el corte en Cloud Run, descargar el snapshot durable vigente en un directorio temporal aislado fuera de Git y ejecutar en modo **estrictamente solo lectura** (`APP_ENV=test`, sin credenciales de escritura ni llamadas pagas):
 
 ```bash
-uv run --no-sync python scripts/release/verify_production_snapshot.py --db /tmp/isolated/nba.duckdb --manifest /tmp/isolated/nba.duckdb.manifest.json
+uv run --no-sync python scripts/release/verify_production_snapshot.py /tmp/isolated/nba.duckdb /tmp/isolated/nba.duckdb.manifest.json
 uv run --no-sync python scripts/validate_shadow_isolated.py --db /tmp/isolated/nba.duckdb --manifest /tmp/isolated/nba.duckdb.manifest.json
 ```
 
@@ -342,3 +342,47 @@ Dado que Fase C y Fase A no introducen migraciones destructivas ni modifican `tr
 ```bash
 uv run --no-sync python scripts/rehearse_deploy02_rollback.py
 ```
+
+---
+
+## Runbook Definitivo de Producción — Exclusividad de Escritor entre Revisiones y Rollback `DEPLOY-02` (Validado en Release V2 · 2026-12-09)
+
+### 1. Invariantes críticos de arquitectura
+
+- **Por qué `maxScale=1` NO garantiza escritor único entre revisiones:** En Cloud Run, `--max-instances=1` limita a 1 instancia **por revisión**, no a nivel de servicio. Durante un despliegue directo de revisión escritora nueva, una revisión `V1` anterior con instancias activas o solicitudes en vuelo puede coexistir con `V2 RW` contra el mismo dataset HF; aunque CAS rechaza escritores con `parent_commit` vencido (`HTTP 412 / CONFLICT`), las mutaciones locales en disco antes del push remoto quedarían aisladas o perdidas sin un drenaje positivo mediante barrera `100 % RO`.
+- **Invariante DuckDB de modo unificado (`PR #23` → `PR #22`):** Dentro de un mismo proceso FastAPI (`app.py`, `slate.py`, `what_if.py`, `odds.py`), **todas** las conexiones a `nba.duckdb` deben abrirse con configuración compatible (`read_only=False` / `_connect()`). Abrir `duckdb.connect(..., read_only=True)` en un módulo auxiliar mientras el servidor mantiene conexiones RW provoca `Binder Error / IO Error` HTTP `500` intermitente en sincronizaciones y consultas.
+
+### 2. Secuencia validada de corte controlado (`0` ventanas dual-writer)
+
+1. **Pausar automatizaciones y cerrar acceso público:**
+   - Deshabilitar `.github/workflows/keepalive-and-sync.yml` (`gh workflow disable keepalive-and-sync.yml -R gonzalo-agostino/nba-stats`) y confirmar estado `disabled_manually` sin ejecuciones activas.
+   - Remover el binding público `allUsers` (`roles/run.invoker`) en Cloud Run y verificar propagación real sondeo tras sondeo hasta recibir **`HTTP 403`** en la URL pública (esperar ~45–60 s de propagación IAM).
+2. **Construir imagen OCI inmutable por digest:**
+   - Empaquetar únicamente archivos versionados (`git archive` del SHA auditado, sin `.env` ni DBs locales) y construir vía Cloud Build fijando el digest inmutable `@sha256:...`.
+3. **Ensayar `V2 RO` aislada con tag sin tráfico general:**
+   - Desplegar `--no-traffic --tag v2-ro-check --image <repo>@sha256:<digest>` conservando límites (`2 vCPU / 2 GiB`, `min=0`, `max=1`, `concurrency=80`, `timeout=300`) y flags de bloqueo (`STORAGE_WRITE_ENABLED=false,STORAGE_AUTO_PERSIST_MIGRATIONS=false,AUTO_SYNC_ENABLED=false`).
+   - Con IAM auth (`gcloud auth print-identity-token`) + sesión JWT autenticada (`getpass` local sin persistir secretos):
+     * Confirmar `GET /api/v1/storage/status` con `writes_enabled: false` y `remote_commit_sha` igual al HEAD HF fijado **antes** de probar mutaciones.
+     * Verificar que `POST /api/v1/storage/sync`, `POST /api/v1/models/shadow/capture` y `POST /api/v1/props/snapshot?mode=saver` devuelven **HTTP `503`** por bloqueo de almacenamiento (consumo Odds API `0`).
+     * Validar `/api/v1/models/registry`, `/api/v1/models/shadow/grade?cohort=market_lines|rotation|all` (zero fallback silencioso), `/api/v1/models/shadow/compare`, memoria Cloud Monitoring (< 2 GiB) y `0` errores DuckDB en Cloud Logging.
+4. **Barrera `100 % RO` y comprobación positiva del drenaje del escritor saliente (`V1`):**
+   - Retirar el tag temporal y conmutar el `100 %` del tráfico a la revisión `V2 RO` (`T_SWITCH`), impidiendo cualquier nueva escritura pública o interna en `V1`.
+   - Confirmar el retiro completo de la revisión saliente `V1` con **las tres señales positivas** (nunca interpretar ausencia inmediata de métricas en Monitoring como `0` instancias dado su retraso de publicación de ~60–120 s):
+     1. Cloud Run revision condition `Active=False` (`Retired`).
+     2. Cloud Monitoring `run.googleapis.com/container/instance_count` con puntos posteriores a `T_SWITCH` mostrando transición explícita a **`state=active: 0`** y **`state=idle: 0`**.
+     3. Cloud Logging con **`0`** peticiones HTTP atendidas por la revisión saliente después de `T_SWITCH`.
+5. **Verificación de durabilidad HF post-retiro:**
+   - Confirmar que el `commit_sha` HEAD de `gonzalo-agostino/nba-stats-data` permanece idéntico (o verificar `verify_production_snapshot.py` + SHA-256 si `V1` drenó una última escritura pendiente) antes de crear el escritor `V2 RW`.
+6. **Promoción controlada de `V2 RW` (Backend → Frontend → Scheduler):**
+   - Desplegar `V2 RW` usando exactamente el **mismo `@sha256:<digest>`** con `STORAGE_WRITE_ENABLED=true,STORAGE_AUTO_PERSIST_MIGRATIONS=false,AUTO_SYNC_ENABLED=false`, conmutar `100 %` del tráfico y validar salud privada (`/api/v1/health`, `/openapi.json`, `0` errores DuckDB).
+   - Restaurar `allUsers` en `roles/run.invoker` y comprobar `/api/v1/health` `200 OK` + cabecera CORS productiva (`https://nba-stats-blond-phi.vercel.app`).
+   - Hacer merge a `main` para disparar Vercel V2, comprobar activos PWA (`/manifest.webmanifest`, `/sw.js`), reactivar `keepalive-and-sync.yml` (`gh workflow enable`) y ejecutar corrida controlada `workflow_dispatch` (`run_shadow=true`, `run_snapshot=false`, `0` créditos pagos), auditando en solo lectura el nuevo snapshot durable HF resultante.
+
+### 3. Procedimiento exacto de Rollback `DEPLOY-02` (`V2 → V1`) usando barrera `100 % RO`
+
+Ante cualquier bloqueo operativo en producción, revertir de `V2` a `V1` (`nba-stats-api-00040-5x4` @ `sha256:b38c1cfe847b319285db89d9b1368bcbdabea3ffb39dd3267d9b8f3bda700b00`) aplicando el mismo principio de barrera RO (nunca conmutar tráfico directo de `V2 RW` → `V1 RW`):
+
+1. Pausar `keepalive-and-sync.yml` (`gh workflow disable`) y remover temporalmente `allUsers` (`HTTP 403`).
+2. Desplegar o conmutar `100 %` del tráfico a `V2 RO` (`STORAGE_WRITE_ENABLED=false`) con el digest de `V2` (`sha256:1629427dfaa0b31e85cee70119449a02cc1259b04f12ba61b45d28445cf8bf26`) — nunca eliminar ni truncar el dataset durable en Hugging Face.
+3. Esperar retiro positivo del escritor `V2 RW` en Cloud Run (`Active=False`), Monitoring (`active=0, idle=0`) y Logging (`0` requests post-corte), y verificar el último HEAD durable de HF con `verify_production_snapshot.py`.
+4. Conmutar `100 %` a la revisión preservada `V1` (`nba-stats-api-00040-5x4` @ `sha256:b38c1cfe847b319285db89d9b1368bcbdabea3ffb39dd3267d9b8f3bda700b00`), validar salud/almacenamiento, restaurar `allUsers` y, solo si es necesario revertir UI, promover el deployment previo en Vercel.

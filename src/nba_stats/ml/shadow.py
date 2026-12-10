@@ -51,6 +51,13 @@ from nba_stats.simulator.what_if import WhatIfSimulator
 SHADOW_SOURCE = "shadow_candidate"
 EVALUATION_PROTOCOL_VERSION = "shadow-eval-v1"
 MARKET_PROTOCOL_VERSION = "shadow-market-v1"
+SHADOW_EPOCH_V2_ID = "v2"
+SHADOW_EPOCH_V1_ID = "v1_legacy"
+VALID_EPOCHS: tuple[str, ...] = (SHADOW_EPOCH_V2_ID, SHADOW_EPOCH_V1_ID, "all")
+SHADOW_EPOCH_V2_START_UTC = datetime(2026, 12, 9, 19, 44, 57, tzinfo=UTC)
+SHADOW_EPOCH_V2_START_DATE = "2026-12-09"
+SHADOW_EPOCH_V2_RELEASE_COMMIT = "a0bc31c4b765f34f65421459bcd8d9d8af30370e"
+SHADOW_EPOCH_V2_MERGE_COMMIT = "c14c50373a60da05d60fd459b1e571561336bad9"
 PROSPECTIVE_MIN_DATES = 14
 PROSPECTIVE_TARGET_ROWS = 2000
 PRELIMINARY_MIN_GAMES = 10
@@ -555,6 +562,18 @@ def deterministic_shadow_run_id(
     return str(uuid.uuid5(_SHADOW_RUN_NAMESPACE, key))
 
 
+def _classify_snapshot_epoch(meta: Mapping[str, Any], cutoff_dt: datetime | None) -> str:
+    """Classify a shadow snapshot deterministically into Epoch V2 (parity + Phase C) vs V1 legacy."""
+    raw_epoch = str(meta.get("evaluation_epoch") or "").strip().lower()
+    if raw_epoch == SHADOW_EPOCH_V2_ID:
+        return SHADOW_EPOCH_V2_ID
+    if raw_epoch in {SHADOW_EPOCH_V1_ID, "v1"}:
+        return SHADOW_EPOCH_V1_ID
+    if cutoff_dt is not None and cutoff_dt >= SHADOW_EPOCH_V2_START_UTC:
+        return SHADOW_EPOCH_V2_ID
+    return SHADOW_EPOCH_V1_ID
+
+
 def verify_injury_capture_at_cutoff(
     con: duckdb.DuckDBPyConnection,
     injury_capture_id: str | None,
@@ -757,6 +776,8 @@ def run_shadow_comparison(
             intermediate = {
                 "experimental": True,
                 "not_included_in_official_picks": True,
+                "evaluation_epoch": SHADOW_EPOCH_V2_ID,
+                "epoch_v2_start_utc": SHADOW_EPOCH_V2_START_UTC.isoformat(),
                 "model_id": candidate_entry.model_id,
                 "model_status": candidate_entry.status,
                 "active_model_id": active_model_id,
@@ -829,6 +850,8 @@ def run_shadow_comparison(
                 {
                     "experimental": True,
                     "not_included_in_official_picks": True,
+                    "evaluation_epoch": SHADOW_EPOCH_V2_ID,
+                    "epoch_v2_start_utc": SHADOW_EPOCH_V2_START_UTC.isoformat(),
                     "model_id": candidate_entry.model_id,
                     "model_status": candidate_entry.status,
                     "active_model_id": active_model_id,
@@ -1687,6 +1710,8 @@ def _evaluate_weighted_group_status(
     min_practical_improvement_pct: float,
     stage_key: str = "evaluation_stage",
     status_key: str = "evaluation_status",
+    allow_formal_promotion: bool = True,
+    promotion_blocked_reason: str | None = None,
 ) -> dict[str, Any]:
     """Classify formal and exploratory evaluation status for a stat group without auto-promotion."""
     present = [s for s in stats_tuple if s in by_stat]
@@ -1772,11 +1797,22 @@ def _evaluate_weighted_group_status(
                 else "exploratory_ci_crosses_zero"
             )
 
+    if not allow_formal_promotion:
+        is_formal_ready = False
+        if meets_formal:
+            stage = "preliminary"
+            status = "insufficient_sample"
+            reason = f"promotion_blocked:{promotion_blocked_reason or 'non_v2_epoch'}"
+    else:
+        is_formal_ready = meets_formal
+
     return {
         "formal_stage": stage,
         "status": status,
         "status_reason": reason,
-        "is_formal_ready": meets_formal,
+        "is_formal_ready": is_formal_ready,
+        "promotion_eligible": bool(allow_formal_promotion and is_formal_ready),
+        "promotion_blocked_reason": promotion_blocked_reason,
         "exploratory_status": exploratory_status,
         "exploratory_reason": exploratory_reason,
         "superior_stats": superior_stats,
@@ -2106,12 +2142,15 @@ def read_shadow_comparisons(
     game_date: str | None = None,
     model_id: str | None = None,
     stat: str | None = None,
+    epoch: str = "all",
     prospective_only: bool = False,
     only_with_line: bool = False,
     disagreements_only: bool = False,
     limit: int = 200,
 ) -> dict[str, Any]:
     """Read canonically deduplicated persisted experimental shadow predictions (with actuals & causal market lines)."""
+    if epoch not in VALID_EPOCHS:
+        raise ValueError(f"Época inválida: {epoch}. Opciones: {', '.join(VALID_EPOCHS)}")
     table_check = con.execute(
         "SELECT COUNT(*) FROM information_schema.tables WHERE table_name = 'prediction_snapshots'"
     ).fetchone()
@@ -2119,6 +2158,9 @@ def read_shadow_comparisons(
         return {
             "experimental": True,
             "not_included_in_official_picks": True,
+            "epoch_requested": epoch,
+            "epoch_applied": epoch,
+            "epoch_v2_start_utc": SHADOW_EPOCH_V2_START_UTC.isoformat(),
             "available_dates": [],
             "count": 0,
             "rows": [],
@@ -2150,9 +2192,11 @@ def read_shadow_comparisons(
         g_s = str(d_raw or "")[:10]
         if not g_s:
             continue
-        if prospective_only:
+        if prospective_only or epoch != "all":
             meta_d = json.loads(meta_raw) if meta_raw else {}
-            if not _is_strictly_prospective(meta_d, c_raw, g_raw, a_raw):
+            if prospective_only and not _is_strictly_prospective(meta_d, c_raw, g_raw, a_raw):
+                continue
+            if epoch != "all" and _classify_snapshot_epoch(meta_d, _to_utc(c_raw)) != epoch:
                 continue
         avail_dates_set.add(g_s)
     available_dates = sorted(avail_dates_set, reverse=True)
@@ -2206,6 +2250,9 @@ def read_shadow_comparisons(
             "experimental": True,
             "not_included_in_official_picks": True,
             "dedup_rule": DEDUP_RULE,
+            "epoch_requested": epoch,
+            "epoch_applied": epoch,
+            "epoch_v2_start_utc": SHADOW_EPOCH_V2_START_UTC.isoformat(),
             "available_dates": available_dates,
             "count": 0,
             "rows": [],
@@ -2231,9 +2278,13 @@ def read_shadow_comparisons(
         pid = int(rec[5])
         stat_key = str(rec[9])
         model_ver = str(rec[12])
-        cutoff_dt = _to_utc(rec[14]) or datetime.min.replace(tzinfo=UTC)
+        cutoff_dt_raw = _to_utc(rec[14])
+        cutoff_dt = cutoff_dt_raw or datetime.min.replace(tzinfo=UTC)
         avail_dt = _to_utc(rec[16]) or datetime.min.replace(tzinfo=UTC)
         meta = json.loads(rec[19]) if rec[19] else {}
+        snap_epoch = _classify_snapshot_epoch(meta, cutoff_dt_raw)
+        if epoch != "all" and snap_epoch != epoch:
+            continue
 
         strictly_prospective = _is_strictly_prospective(meta, rec[14], rec[15], rec[16])
         if prospective_only and not strictly_prospective:
@@ -2258,6 +2309,9 @@ def read_shadow_comparisons(
             "experimental": True,
             "not_included_in_official_picks": True,
             "dedup_rule": DEDUP_RULE,
+            "epoch_requested": epoch,
+            "epoch_applied": epoch,
+            "epoch_v2_start_utc": SHADOW_EPOCH_V2_START_UTC.isoformat(),
             "available_dates": available_dates,
             "count": 0,
             "rows": [],
@@ -2387,6 +2441,7 @@ def read_shadow_comparisons(
             "feature_contract": rec[13],
             "prediction_cutoff": rec[14].isoformat() if hasattr(rec[14], "isoformat") else str(rec[14]),
             "tipoff_utc": meta.get("tipoff_utc"),
+            "evaluation_epoch": _classify_snapshot_epoch(meta, _to_utc(rec[14])),
             "prospective_eligible": strictly_prospective,
             "injury_capture_id": rec[17],
             "injury_capture_verified": bool(meta.get("injury_capture_verified", False)),
@@ -2426,6 +2481,9 @@ def read_shadow_comparisons(
         "experimental": True,
         "not_included_in_official_picks": True,
         "dedup_rule": DEDUP_RULE,
+        "epoch_requested": epoch,
+        "epoch_applied": epoch,
+        "epoch_v2_start_utc": SHADOW_EPOCH_V2_START_UTC.isoformat(),
         "available_dates": available_dates,
         "count": len(ordered),
         "rows": ordered,
@@ -2848,6 +2906,7 @@ def grade_prospective_shadow(
     active_model_id: str | None = None,
     rotation_policy: str | None = None,
     cohort: str = "all",
+    epoch: str = "all",
     window_start_date: str | None = None,
     window_end_date: str | None = None,
     bootstrap_replicas: int = BOOTSTRAP_REPLICAS,
@@ -2857,6 +2916,8 @@ def grade_prospective_shadow(
     """Grade strictly prospective, canonically deduplicated shadow predictions under shadow-eval-v1."""
     if cohort not in VALID_COHORTS:
         raise ValueError(f"Cohorte inválida: {cohort}. Opciones: {', '.join(VALID_COHORTS)}")
+    if epoch not in VALID_EPOCHS:
+        raise ValueError(f"Época inválida: {epoch}. Opciones: {', '.join(VALID_EPOCHS)}")
 
     where = ["r.source = ?", "s.model_version = ?"]
     params: list[Any] = [SHADOW_SOURCE, model_id]
@@ -2903,8 +2964,11 @@ def grade_prospective_shadow(
     player_logs: dict[tuple[str, int], dict[str, float | None]] = game_index["player_logs"]
     games_by_date: dict[str, set[str]] = game_index["games_by_date"]
 
-    # Step 1: Filter strictly prospective snapshots and discover experiment cohorts
+    # Step 1: Filter strictly prospective snapshots, classify evaluation epoch, and discover experiment cohorts
     excluded_non_prospective = 0
+    excluded_other_epoch = 0
+    v1_prospective_count = 0
+    v2_prospective_count = 0
     prospective_parsed: list[tuple[tuple[Any, ...], dict[str, Any], datetime, datetime, str, str]] = []
     cohort_stats: dict[tuple[str, str], dict[str, Any]] = {}
 
@@ -2917,6 +2981,15 @@ def grade_prospective_shadow(
             excluded_non_prospective += 1
             continue
         assert cutoff_dt is not None and avail_dt is not None
+
+        snap_epoch = _classify_snapshot_epoch(meta, cutoff_dt)
+        if snap_epoch == SHADOW_EPOCH_V2_ID:
+            v2_prospective_count += 1
+        else:
+            v1_prospective_count += 1
+        if epoch != "all" and snap_epoch != epoch:
+            excluded_other_epoch += 1
+            continue
 
         row_active_id = str(meta.get("active_model_id") or "unknown")
         row_rot_policy = str(meta.get("rotation_policy") or "raw")
@@ -3052,6 +3125,7 @@ def grade_prospective_shadow(
         "eligible_paired": 0,
     }
 
+    selected_v1_count = 0
     for _rank_key, rec, meta, resolved in eligible_entries:
         gdate = str(rec[1])[:10] if rec[1] is not None else ""
         tid = int(rec[2]) if rec[2] is not None else -1
@@ -3060,6 +3134,8 @@ def grade_prospective_shadow(
         pid, stat = int(rec[5]), str(rec[6])
         pred_val = float(rec[7])
         decision_cutoff = _to_utc(rec[8])
+        if _classify_snapshot_epoch(meta, decision_cutoff) == SHADOW_EPOCH_V1_ID:
+            selected_v1_count += 1
         tipoff_dt = _to_utc(meta.get("tipoff_utc"))
         inj_status = str(rec[12] or "")
         team_abbr = str(rec[14]) if rec[14] is not None else None
@@ -3685,6 +3761,15 @@ def grade_prospective_shadow(
         cohort_evaluable_pg = len(cohort_pg_set)
         cohort_consecutive_dates = _longest_consecutive_nba_dates(cohort_dates, cal_dates)
 
+    includes_contaminated_v1_history = (epoch != SHADOW_EPOCH_V2_ID) and (selected_v1_count > 0)
+    epoch_promotion_eligible = (epoch == SHADOW_EPOCH_V2_ID) and (not includes_contaminated_v1_history)
+    if includes_contaminated_v1_history:
+        promotion_blocked_reason: str | None = "contains_v1_pre_parity_history"
+    elif epoch != SHADOW_EPOCH_V2_ID:
+        promotion_blocked_reason = "non_v2_epoch_selected"
+    else:
+        promotion_blocked_reason = None
+
     # Step 7: Global formal vs exploratory evaluation status (pre-specified criteria, zero auto-promotion)
     core_eval_res = _evaluate_weighted_group_status(
         stats_tuple=CORE_EVAL_STATS,
@@ -3694,6 +3779,8 @@ def grade_prospective_shadow(
         consecutive_dates=cohort_consecutive_dates,
         evaluable_pg=cohort_evaluable_pg,
         min_practical_improvement_pct=float(min_practical_improvement_pct),
+        allow_formal_promotion=epoch_promotion_eligible,
+        promotion_blocked_reason=promotion_blocked_reason,
     )
     bettable_eval_res = _evaluate_weighted_group_status(
         stats_tuple=BETTABLE_CORE_STATS,
@@ -3705,6 +3792,8 @@ def grade_prospective_shadow(
         min_practical_improvement_pct=float(min_practical_improvement_pct),
         stage_key="bettable_evaluation_stage",
         status_key="bettable_evaluation_status",
+        allow_formal_promotion=epoch_promotion_eligible,
+        promotion_blocked_reason=promotion_blocked_reason,
     )
 
     core_decided = core_h2h_totals["candidate_wins"] + core_h2h_totals["active_wins"]
@@ -3773,6 +3862,27 @@ def grade_prospective_shadow(
             "cohort_evaluable_player_games": cohort_evaluable_pg,
             "cohort_consecutive_nba_dates": cohort_consecutive_dates,
         },
+        "epoch_info": {
+            "current_epoch": SHADOW_EPOCH_V2_ID,
+            "epoch_requested": epoch,
+            "epoch_applied": epoch,
+            "silent_fallback_occurred": False,
+            "epoch_v2_start_utc": SHADOW_EPOCH_V2_START_UTC.isoformat(),
+            "epoch_v2_start_date": SHADOW_EPOCH_V2_START_DATE,
+            "epoch_v2_release_commit": SHADOW_EPOCH_V2_RELEASE_COMMIT,
+            "epoch_v2_merge_commit": SHADOW_EPOCH_V2_MERGE_COMMIT,
+            "promotion_eligible_epoch": SHADOW_EPOCH_V2_ID,
+            "v1_legacy_prospective_snapshots": v1_prospective_count,
+            "v2_prospective_snapshots": v2_prospective_count,
+            "excluded_other_epoch_snapshots": excluded_other_epoch,
+            "includes_contaminated_v1_history": includes_contaminated_v1_history,
+            "promotion_eligible": epoch_promotion_eligible,
+            "promotion_blocked_reason": promotion_blocked_reason,
+            "contamination_note": (
+                "La época V1 (< 2026-12-09 19:44 UTC) carece de lesiones por equipo (RISK-07) y paridad B2B/lesiones "
+                "en shadow_active_ref; se conserva append-only para trazabilidad y queda excluida de promoción."
+            ),
+        },
         "cohort_summary_counts": cohort_summary_counts,
         "experiment": {
             "active_model_id": selected_active_id,
@@ -3817,6 +3927,7 @@ def grade_prospective_shadow(
             "auxiliary_driver_stats": list(AUXILIARY_DRIVER_STATS),
             "auxiliary_secondary_stats": list(AUXILIARY_SECONDARY_STATS),
             "rotation_min_projected_minutes": ROTATION_MIN_PROJECTED_MINUTES,
+            "epoch_v2_start_utc": SHADOW_EPOCH_V2_START_UTC.isoformat(),
             "capture_dedup_policy": DEDUP_RULE,
             "market_line_selection_policy": MARKET_LINE_SELECTION_POLICY,
             "edge_thresholds_used": {s: DEFAULT_MIN_EDGE_BY_STAT[s] for s in BETTABLE_CORE_STATS if s in DEFAULT_MIN_EDGE_BY_STAT},
@@ -3833,6 +3944,8 @@ def grade_prospective_shadow(
             "status": core_eval_res["status"],
             "status_reason": core_eval_res["status_reason"],
             "is_formal_ready": core_eval_res["is_formal_ready"],
+            "promotion_eligible": core_eval_res["promotion_eligible"],
+            "promotion_blocked_reason": core_eval_res["promotion_blocked_reason"],
             "exploratory_status": core_eval_res["exploratory_status"],
             "exploratory_reason": core_eval_res["exploratory_reason"],
             "weighted_core_relative": core_weighted,
@@ -3861,6 +3974,8 @@ def grade_prospective_shadow(
                 "status": bettable_eval_res["status"],
                 "status_reason": bettable_eval_res["status_reason"],
                 "is_formal_ready": bettable_eval_res["is_formal_ready"],
+                "promotion_eligible": bettable_eval_res["promotion_eligible"],
+                "promotion_blocked_reason": bettable_eval_res["promotion_blocked_reason"],
                 "exploratory_status": bettable_eval_res["exploratory_status"],
                 "exploratory_reason": bettable_eval_res["exploratory_reason"],
                 "bettable_stats_superior": bettable_eval_res["superior_stats"],
@@ -3882,6 +3997,7 @@ def grade_prospective_shadow(
         "counts": {
             "raw_snapshots": len(raw_rows),
             "excluded_non_prospective_snapshots": excluded_non_prospective,
+            "excluded_other_epoch_snapshots": excluded_other_epoch,
             "excluded_other_experiments_snapshots": excluded_other_experiments,
             "deduplicated_prospective_snapshots": len(eligible_entries),
             "captured_player_games": total_pg,
