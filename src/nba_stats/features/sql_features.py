@@ -411,8 +411,61 @@ ORDER BY pb.game_date, pb.game_id, pb.player_id
 """
 
 
+def _build_base_sql_features_query(*, scoped: bool) -> str:
+    """Build the anti-leakage SQL feature query, optionally scoped to a single game_id."""
+    if not scoped:
+        return BASE_SQL_FEATURES_QUERY
+
+    scoped_prefix = """WITH target_player_ids AS (
+    SELECT DISTINCT player_id
+    FROM player_game_logs
+    WHERE game_id = $target_game_id
+),
+target_team_ids AS (
+    SELECT DISTINCT team_id
+    FROM team_game_logs
+    WHERE game_id = $target_game_id
+    UNION
+    SELECT DISTINCT opp_team_id AS team_id
+    FROM team_game_logs
+    WHERE game_id = $target_game_id
+      AND opp_team_id IS NOT NULL
+),
+"""
+    query = BASE_SQL_FEATURES_QUERY.replace("WITH team_schedule AS (", f"{scoped_prefix}team_schedule AS (", 1)
+    query = query.replace(
+        "    FROM team_game_logs t\n),\nteam_allowed AS (",
+        "    FROM team_game_logs t\n    WHERE t.team_id IN (SELECT team_id FROM target_team_ids)\n),\nteam_allowed AS (",
+        1,
+    )
+    query = query.replace(
+        "    JOIN team_game_logs opp\n      ON t.game_id = opp.game_id\n     AND t.opp_team_id = opp.team_id\n),",
+        "    JOIN team_game_logs opp\n      ON t.game_id = opp.game_id\n     AND t.opp_team_id = opp.team_id\n    WHERE t.team_id IN (SELECT team_id FROM target_team_ids)\n),",
+        1,
+    )
+    query = query.replace(
+        "    FROM last_home_date r\n),",
+        "    FROM last_home_date r\n    WHERE r.game_id = $target_game_id\n),",
+        1,
+    )
+    query = query.replace(
+        "    FROM player_game_logs p\n    WINDOW",
+        "    FROM player_game_logs p\n    WHERE p.player_id IN (SELECT player_id FROM target_player_ids)\n    WINDOW",
+        1,
+    )
+    query = query.replace(
+        "ORDER BY pb.game_date, pb.game_id, pb.player_id",
+        "WHERE pb.game_id = $target_game_id\nORDER BY pb.game_date, pb.game_id, pb.player_id",
+        1,
+    )
+    return query
+
+
 def compute_base_sql_features(con: duckdb.DuckDBPyConnection, *, game_id: str | None = None) -> pd.DataFrame:
     """Execute the anti-leakage SQL feature query against DuckDB."""
     if game_id is not None:
-        return con.execute(f"SELECT * FROM ({BASE_SQL_FEATURES_QUERY}) WHERE game_id = ?", [game_id]).fetchdf()
+        return con.execute(
+            _build_base_sql_features_query(scoped=True),
+            {"target_game_id": game_id},
+        ).fetchdf()
     return con.execute(BASE_SQL_FEATURES_QUERY).fetchdf()

@@ -467,7 +467,8 @@ class WhatIfSimulator:
                         finally:
                             if self.on_prediction_commit is not None:
                                 self.on_prediction_commit()
-                    con.execute("CHECKPOINT")
+                    if source != "shadow_active_ref":
+                        con.execute("CHECKPOINT")
                 self.acknowledge_non_warehouse_db_write()
                 return {
                     "run_id": run_id,

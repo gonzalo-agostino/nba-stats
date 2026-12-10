@@ -323,11 +323,19 @@ export function ShadowCompareView({
     try {
       const res = await triggerShadowCapture(activeDate);
       const runs = Number(res.captured_runs ?? 0);
+      const existing = Number(res.already_captured_runs ?? 0);
       const sched = Number(res.scheduled_games_in_slate ?? 0);
       const elig = Number(res.eligible_games_in_slate ?? 0);
-      setCaptureNotice(
-        `Captura ejecutada: ${runs} corridas nuevas (${elig}/${sched || elig} partidos prepartido elegibles).`
-      );
+      const capturedGames = Number(res.captured_games_count ?? elig);
+      if (runs === 0 && existing > 0) {
+        setCaptureNotice(
+          `Sin cambios: los ${capturedGames}/${sched || elig || capturedGames} partidos ya estaban capturados con el reporte de lesiones actual.`
+        );
+      } else {
+        setCaptureNotice(
+          `Captura ejecutada: ${runs} corridas nuevas (${elig}/${sched || elig} partidos prepartido elegibles).`
+        );
+      }
       await Promise.all([loadGrade(), loadComparisons()]);
     } catch (err) {
       setError(err instanceof Error ? err.message : "No se pudo ejecutar la captura sombra.");

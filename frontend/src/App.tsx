@@ -30,6 +30,7 @@ import {
   fetchHealth,
   fetchTeams,
   fetchTodaySlate,
+  fetchUsageStatus,
   searchPlayers,
   simulateGame,
   snapshotDailyProps,
@@ -46,6 +47,7 @@ import {
   type TeamBoxscoreRow,
   type TeamItem,
   type TeamSimulationResponse,
+  type UsageStatusResponse,
 } from "@/lib/api";
 import {
   clearAuthSession,
@@ -90,11 +92,18 @@ function currentNbaDate() {
 function describeShadow(result: ShadowCaptureResponse) {
   if (result.reason === "shadow_unavailable") return "Sombra: la captura falló en el servidor.";
   if (result.reason === "no_shadow_model_configured") return "Sombra: falta configurar el candidato.";
-  if ((result.captured_runs ?? 0) > 0) {
-    const count = result.captured_runs;
+  if (result.reason === "shadow_capture_in_flight") return "Sombra: ya había una captura en curso.";
+  const freshCount = result.captured_runs ?? 0;
+  const existingCount = result.already_captured_runs ?? 0;
+  if (freshCount > 0) {
+    const existingSuffix = existingCount > 0 ? ` (${existingCount} ya vigentes)` : "";
     return result.persistence?.mode === "ephemeral_only"
-      ? `Sombra: ${count} capturas con guardado durable pendiente.`
-      : `Sombra: ${count} capturas guardadas.`;
+      ? `Sombra: ${freshCount} capturas con guardado durable pendiente${existingSuffix}.`
+      : `Sombra: ${freshCount} capturas guardadas${existingSuffix}.`;
+  }
+  if (existingCount > 0) {
+    const gamesCount = result.captured_games_count ?? result.eligible_games_in_slate ?? existingCount;
+    return `Sombra: al día (${gamesCount} partidos ya capturados con el reporte actual).`;
   }
   if (result.teams_processed) return "Sombra: no se generaron capturas nuevas.";
   const reasons = result.skipped_games?.map((game) => game.reason) ?? [];
@@ -117,6 +126,9 @@ export function App() {
   const [syncing, setSyncing] = useState(false);
   const [updateStatus, setUpdateStatus] = useState<string | null>(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
+  const [usageBudget, setUsageBudget] = useState<UsageStatusResponse["odds_budget"] | null | undefined>(
+    undefined
+  );
   const updateInFlight = useRef(false);
   const manualSlateDate = useRef<string | undefined>(undefined);
 
@@ -322,11 +334,24 @@ export function App() {
 
   useEffect(() => {
     if (!updateModalOpen) return;
+    const controller = new AbortController();
+    void fetchUsageStatus(controller.signal)
+      .then((res) => {
+        if (!controller.signal.aborted) {
+          setUsageBudget(res.odds_budget ?? null);
+        }
+      })
+      .catch(() => {
+        // Non-blocking: modal still works even if usage telemetry fails to load
+      });
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === "Escape") setUpdateModalOpen(false);
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      controller.abort();
+      window.removeEventListener("keydown", onKeyDown);
+    };
   }, [updateModalOpen]);
 
   function handleOpenUpdateModal() {
@@ -368,29 +393,36 @@ export function App() {
         game.game_state === "pre" && Date.parse(game.commence_time_utc ?? "") > Date.now()
       );
       let shadow: ShadowCaptureResponse | null | undefined;
+      let linesTimedOut = false;
       if (linesChoice !== "free") {
         if (!slate.fallback && upcoming.length) {
           const modeLabel = linesChoice === "full" ? "completo (10 stats)" : "ahorro";
-          setUpdateStatus(`Actualizando líneas de mercado (${modeLabel}) y Sombra…`);
+          setUpdateStatus(`Actualizando líneas de mercado (${modeLabel})…`);
           try {
-            const snapshot = await snapshotDailyProps(targetDate, true, linesChoice);
+            const snapshot = await snapshotDailyProps(targetDate, true, linesChoice, false);
             messages.push(
               `${snapshot.lines_available} líneas disponibles (${linesChoice === "full" ? "completo" : "ahorro"}) · ${snapshot.picks_registered} picks nuevos.`
             );
             shadow = snapshot.shadow_capture;
           } catch (err) {
-            messages.push(`Líneas: ${err instanceof Error ? err.message : "falló la captura."}`);
+            const msg = err instanceof Error ? err.message : "falló la captura.";
+            linesTimedOut = /504|timeout|gateway|timed out/i.test(msg);
+            messages.push(`Líneas: ${msg}`);
           }
         } else {
           messages.push("Líneas: sin partidos prepartido elegibles (0 créditos).");
         }
       }
       step = "Sombra";
-      if (!shadow) {
-        setUpdateStatus("Capturando Sombra…");
-        shadow = await triggerShadowCapture(targetDate);
+      if (linesTimedOut) {
+        messages.push("Sombra: omitida por timeout previo; reintentá en unos segundos.");
+      } else {
+        if (!shadow) {
+          setUpdateStatus("Capturando Sombra…");
+          shadow = await triggerShadowCapture(targetDate);
+        }
+        messages.push(describeShadow(shadow));
       }
-      messages.push(describeShadow(shadow));
     } catch (err) {
       messages.push(`${step}: ${err instanceof Error ? err.message : "no se pudo completar."}`);
     } finally {
@@ -1644,6 +1676,16 @@ export function App() {
                     (g) => g.game_state === "pre" && Date.parse(g.commence_time_utc ?? "") > Date.now()
                   ).length
                 : 0;
+            const remainingCredits = usageBudget?.requests_remaining ?? null;
+            const floorCredits = usageBudget?.min_remaining_threshold ?? 25;
+            const spendableCredits =
+              remainingCredits !== null ? Math.max(0, remainingCredits - floorCredits) : null;
+            const saverNeeded = upcomingCount * 4;
+            const fullNeeded = upcomingCount * 10;
+            const saverShort =
+              upcomingCount > 0 && spendableCredits !== null && spendableCredits < saverNeeded;
+            const fullShort =
+              upcomingCount > 0 && spendableCredits !== null && spendableCredits < fullNeeded;
             return (
               <div
                 className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs"
@@ -1678,6 +1720,19 @@ export function App() {
                     actualizar las líneas de The Odds API:
                   </p>
 
+                  {remainingCredits !== null && spendableCredits !== null ? (
+                    <div className="mt-2.5 flex items-center justify-between rounded-lg border border-[var(--border-hairline)] bg-[var(--bg-subtle)] px-3 py-1.5 text-[11px] text-[var(--text-secondary)]">
+                      <span>
+                        Créditos Odds API:{" "}
+                        <strong className="text-[var(--text-primary)]">{remainingCredits}</strong>{" "}
+                        <span className="text-[var(--text-muted)]">(piso {floorCredits})</span>
+                      </span>
+                      <span className="font-medium text-[var(--text-primary)]">
+                        {spendableCredits} disponibles
+                      </span>
+                    </div>
+                  ) : null}
+
                   <div className="mt-4 flex flex-col gap-2">
                     <button
                       type="button"
@@ -1688,8 +1743,13 @@ export function App() {
                         Ahorro (PTS + AST + RA + PRA)
                       </span>
                       <span className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                        4 créd/partido{upcomingCount > 0 ? ` · ~${upcomingCount * 4} créd.` : ""} · Líneas principales + Sombra
+                        4 créd/partido{upcomingCount > 0 ? ` · ~${saverNeeded} créd.` : ""} · Líneas principales + Sombra
                       </span>
+                      {saverShort ? (
+                        <span className="mt-1 text-[10px] font-medium text-amber-400">
+                          Créditos insuficientes para jornada completa · frenará en el piso de {floorCredits}
+                        </span>
+                      ) : null}
                     </button>
 
                     <button
@@ -1701,8 +1761,13 @@ export function App() {
                         Completo (10 stats)
                       </span>
                       <span className="mt-0.5 text-[11px] text-[var(--text-secondary)]">
-                        10 créd/partido{upcomingCount > 0 ? ` · ~${upcomingCount * 10} créd.` : ""} · Todas las estadísticas + Sombra
+                        10 créd/partido{upcomingCount > 0 ? ` · ~${fullNeeded} créd.` : ""} · Todas las estadísticas + Sombra
                       </span>
+                      {fullShort ? (
+                        <span className="mt-1 text-[10px] font-medium text-amber-400">
+                          Créditos insuficientes para jornada completa · frenará en el piso de {floorCredits}
+                        </span>
+                      ) : null}
                     </button>
 
                     <button
