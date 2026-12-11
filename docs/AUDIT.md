@@ -1,5 +1,10 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Fallos de CI detectados en PR #28 (2026-12-11 ART)
+
+- **Prueba de paridad de Sombra.** La [CI del commit `a0b5610`](https://github.com/gonzalo-agostino/nba-stats/actions/runs/48707088038/job/149720881785) obtuvo 0 capturas de 2 esperadas. El fixture restaba cuatro horas al tipoff para etiquetar el partido. Entre medianoche y las 04:00 de Nueva York, esa etiqueta quedaba en el día anterior y difería de la fecha que exige `evaluate_game_pregame_policy`. El fixture usa ahora la fecha local del tipoff, igual que la política de producción.
+- **Auditoría de Python.** `pip-audit` identificó cuatro avisos para `orjson 3.13.0` en el [informe de CI](https://github.com/gonzalo-agostino/nba-stats/actions/runs/48707088038/job/149720881843). `langgraph-sdk 0.4.16` y `langsmith 0.16.12` migran a `meteorjson 3.13.0`. El nuevo lock elimina `orjson` del árbol de dependencias. El fork de Trail of Bits es temporal y tiene mantenimiento anunciado hasta el 31 de mayo de 2027. [Aviso y migración](https://blog.trailofbits.com/2026/12/10/unpatched-critical-vulnerabilities-in-orjson/).
+
 ## Captura directa de Betano en Brave (2026-12-11 ART)
 
 - La solicitud HTTP directa al evento Betano `96530133` devolvió 403. La extensión de [`scripts/betano_capture`](../scripts/betano_capture) observa las selecciones cargadas por Betano en la pestaña, conserva sus IDs y precios en IndexedDB, y exporta el historial en JSON. Las capturas representan el DOM observado y requieren asociar la identidad oficial y el corte prepartido antes de evaluar ROI en Sombra.

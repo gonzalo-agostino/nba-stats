@@ -10,7 +10,7 @@ dependencies = [
     "huggingface-hub>=0.26.0",
     "langchain-google-vertexai>=3.3.0",
     "langgraph>=1.2.24",
-    "langsmith>=0.16.2",
+    "langsmith>=0.16.11",
     "lightgbm>=4.7.0",
     "nba-api>=1.5.0",
     "pandas>=2.2.0",
@@ -83,6 +83,8 @@ directory = "reports/htmlcov"
 
 [tool.uv]
 require-build-hashes = true
+# These releases migrate the LangGraph transport from orjson to meteorjson.
+constraint-dependencies = ["langgraph-sdk>=0.4.16"]
 build-constraint-dependencies = [
     { requirement = "editables==0.6", hashes = ["sha256:d70e4698078a1d033e7786d9c64e5be070d058a67c21417024d38a58ac20aa43"] },
     { requirement = "hatchling==1.33.0", hashes = ["sha256:415290b84f464d2884303fca8974d38e7b85579069fab02a15db0828fbb1446d"] },
