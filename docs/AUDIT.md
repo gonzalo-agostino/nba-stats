@@ -1,5 +1,10 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Viabilidad de captura de cuotas de Betano (2026-12-11 ART)
+
+- En una consulta de solo lectura del [evento 96941236 de Betano Argentina](https://www.betano.bet.ar/cuotas-de-partido/boston-celtics-san-antonio-spurs/96941236/?bt=1&option=market&filter=points), `curl.exe` recibió HTTP 403. El árbol de accesibilidad de la pestaña en Brave (`orca computer get-app-state --app brave --no-screenshot --json`) mostró seis filas de «Puntos Más/Menos» con jugador, línea y cuota decimal de ambos lados. La misma página mostraba mercados de hitos, primer período y duelos H2H. La comprobación se limita al mercado de puntos de partido completo de ese evento.
+- Viabilidad comprobada para leer cuotas visibles en el navegador. Integración pendiente de aprobación. En `main` @ `3132ae8`, el ajuste manual de línea conserva la cuota original y el evaluador de Sombra filtra `provider = 'the_odds_api'`. Una importación requeriría identificar partido, jugador, estadística y período, conservar ambas cuotas y registrar disponibilidad prepartido con la procedencia Betano. Los términos de captura automatizada de Betano Argentina quedan sin verificar.
+
 ## Seguimiento Evaluación Sombra (`shadow-eval-v1`, 2026-12-07 ART)
 
 - **Integridad de captura/resolución y protocolo estadístico (`feat/shadow-evaluation-dashboard`):** auditoría en solo lectura sobre el snapshot durable `d1ef6a6d` (SHA-256 `59d871ab...`, `40.120.320` B, 25 tablas PASS). Se corrigieron el hook silencioso `get_today_injuries` → `get_injuries` en `/api/v1/props/snapshot` con observabilidad explícita, la resolución canónica *fail-closed* de IDs sintéticos `espn_*` a IDs oficiales NBA sin mutar tablas append-only, la deduplicación por enfrentamiento, el backfill CDN de corridas sombra pendientes y el bootstrap agrupado por partido (2.000 réplicas, semilla `20261204`, umbral práctico MAE 2 %, Holm-Bonferroni y agregación relativa ponderada sin mezclar escalas). Modelo activo intacto y sin autopromoción. [Informe y protocolo](reports/2026-12-07-shadow-evaluation-dashboard.md).
