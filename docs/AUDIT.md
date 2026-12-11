@@ -1,5 +1,10 @@
 # Auditoría Técnica — Hallazgos Confirmados, Correcciones y Riesgos Pendientes
 
+## Captura directa de Betano en Brave (2026-12-11 ART)
+
+- La solicitud HTTP directa al evento Betano `96530133` devolvió 403. La extensión de [`scripts/betano_capture`](../scripts/betano_capture) observa las selecciones cargadas por Betano en la pestaña, conserva sus IDs y precios en IndexedDB, y exporta el historial en JSON. Las capturas representan el DOM observado y requieren asociar la identidad oficial y el corte prepartido antes de evaluar ROI en Sombra.
+- Prueba reproducible en un perfil descartable con `uv run --no-sync python scripts/check_betano_capture.py`. El runner sirve una página local mediante Playwright y comprueba la captura automática, exclusión de primer cuarto y cuotas deshabilitadas, el guardado de cambios y la descarga JSON. Acepta `--browser`, `--html` y `--expected-selections` para repetir con HTML local. Se verificaron 54 selecciones de puntos en una reproducción offline del HTML de Clippers–Rockets, evento Betano `96530133`, con cambios de precio simulados y exportación local.
+
 ## Seguimiento Evaluación Sombra (`shadow-eval-v1`, 2026-12-07 ART)
 
 - **Integridad de captura/resolución y protocolo estadístico (`feat/shadow-evaluation-dashboard`):** auditoría en solo lectura sobre el snapshot durable `d1ef6a6d` (SHA-256 `59d871ab...`, `40.120.320` B, 25 tablas PASS). Se corrigieron el hook silencioso `get_today_injuries` → `get_injuries` en `/api/v1/props/snapshot` con observabilidad explícita, la resolución canónica *fail-closed* de IDs sintéticos `espn_*` a IDs oficiales NBA sin mutar tablas append-only, la deduplicación por enfrentamiento, el backfill CDN de corridas sombra pendientes y el bootstrap agrupado por partido (2.000 réplicas, semilla `20261204`, umbral práctico MAE 2 %, Holm-Bonferroni y agregación relativa ponderada sin mezclar escalas). Modelo activo intacto y sin autopromoción. [Informe y protocolo](reports/2026-12-07-shadow-evaluation-dashboard.md).
