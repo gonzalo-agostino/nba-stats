@@ -1,0 +1,13 @@
+{
+  "manifest_version": 3,
+  "name": "NBA Stats — Captura Betano",
+  "version": "0.1.0",
+  "description": "Guarda las props de NBA que Betano muestra en el navegador.",
+  "background": {"service_worker": "background.js"},
+  "action": {"default_popup": "popup.html"},
+  "content_scripts": [{
+    "matches": ["https://www.betano.bet.ar/*", "https://betano.bet.ar/*"],
+    "js": ["markets.js", "capture.js"],
+    "run_at": "document_idle"
+  }]
+}

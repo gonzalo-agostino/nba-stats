@@ -103,6 +103,14 @@ Compara en paralelo las proyecciones del modelo activo en producción (`legacy-p
 
 ---
 
+### 6. Capturador local de Betano para Brave
+
+1. Abrí `brave://extensions`, activá **Modo desarrollador** y elegí **Cargar descomprimida**.
+2. Seleccioná la carpeta [`scripts/betano_capture`](scripts/betano_capture) y abrí un partido en Betano Argentina. Si ya estaba abierto, recargá la pestaña una vez.
+3. Al aparecer un mercado de jugador compatible, la extensión guarda automáticamente sus selecciones y los cambios de cuota en ese perfil. El menú **Captura Betano** muestra el historial y permite **Exportar JSON**.
+
+La extensión observa los mercados que Betano carga en la pestaña y conserva la línea, el jugador, el lado, el precio decimal, el identificador de selección y la hora de lectura. Los hitos como `20+` quedan identificados como tales. El historial se guarda en el navegador y la integración con el ROI de Sombra está pendiente de vincular cada evento al partido oficial y validar el corte prepartido.
+
 ## Flujo Diario Recomendado
 
 Al abrir la app o volver del segundo plano, se muestra la jornada NBA vigente. La fecha cambia a las 04:00 de Nueva York. Podés consultar otras fechas durante el uso de la app.
